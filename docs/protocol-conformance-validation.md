@@ -1,7 +1,7 @@
 # 协议服务端符合性测试验证方案
 
-- **文档版本**：v1.0（2026-11-10 起草；**2026-12-08 状态更新**：MQTT 外部 conformance 已部分落地——用公开 Paho 客户端库驱动的 L3 套件，见 §4.3.4；Kafka / AMQP 等其余协议仍为规划）
-- **状态**：**设计 / 落地规划**（MQTT 的第三方客户端驱动部分已于 2026-12-08 落地，其余仍待实现）——本文件描述「如何借助第三方测试资源验证自研 Broker 六个协议的服务端实现」，本身不是已完成的测试套件，后续由 `test/conformance/` 下的代码实现（S8 的三个新协议不在本文范围，见 §0 补注）
+- **文档版本**：v1.0（2026-11-10 起草；**2026-12-08 状态更新**：四个协议的公开客户端库驱动外部套件已落地——MQTT（Paho，§4.3.4）、AMQP（RabbitMQ Java 客户端，§5.3.1）、Pulsar（`pulsar-client-go`，§6.3.1）、Kafka（`IBM/sarama`，§3.3.4）；官方 `paho.mqtt.testing` 脚本、`kafkatest` 仍因离线环境未接）
+- **状态**：**设计 / 落地规划**（四个协议的第三方客户端驱动部分已于 2026-12-08 落地，Kafka 的 `kafkatest` 与 MQTT 的官方测试脚本仍待网络可达）——本文件描述「如何借助第三方测试资源验证自研 Broker 六个协议的服务端实现」，本身不是已完成的测试套件，后续由 `test/conformance/` 下的代码实现（S8 的三个新协议不在本文范围，见 §0 补注）
 - **读者**：负责协议层、CI 与质量保障的工程师；需要判断「某个协议该用什么外部资源做符合性验证」的评审人
 - **对应**：`docs/protocol-compatibility.md`（六协议能力矩阵与已实现证据）、`docs/architecture.md` §1、`docs/roadmap.md` §9、`docs/security.md` §2.1/§5.1
 - **证据口径**：本文中的「已实测能力」引用自 `docs/protocol-compatibility.md` 的基线（起草时为 **673/673、43 套件**；**当前为 823/823、52 套件**，S8-D 收尾，2026-11-11）；「外部资源」为本文开头汇总的公开仓库，未经本仓库本地验证，**不可直接当作官方标准认证**
@@ -115,7 +115,7 @@ test/
 
 S5 已用 `kafka-clients 3.7.1` 实测 12/12 用例，已实现：
 
-- Produce 8、Fetch 11、ListOffsets 5、Metadata 8、OffsetCommit 7、OffsetFetch 5、FindCoordinator 2、JoinGroup 5、Heartbeat 3、LeaveGroup 3、SyncGroup 3、InitProducerId 0
+- ApiVersions 广告 `{Key, Min, Max}` 诚实区间：Produce 7–8、Fetch 11、ListOffsets 5、Metadata 7–8、OffsetCommit 7、OffsetFetch 5、FindCoordinator 2、JoinGroup 5、Heartbeat 3、LeaveGroup 2–3、SyncGroup 3、InitProducerId 0
 - RecordBatch v2（**无压缩**）；经典消费组；单节点协调器；offset 内存态
 
 **已知限制（直接决定 §3.3 的取舍）**：无压缩、无事务、无幂等、无 Admin API。
@@ -163,6 +163,16 @@ func (h *UnifiedMQHarness) LatestOffset(ctx context.Context, topic string, parti
 - `RunProducerConformance` + `RunConsumerConformance` 全绿 ⇒ Kafka L3 验证通过。
 - 报告须含：跑过的断言数、SKIP 项及理由、`guest/guest` 身份下的行为。
 - 与 `test/protocol-compatibility/kafka/` 的 L2 结果交叉核对，差异即缺陷。
+
+#### 3.3.4 已落地（2026-12-08）：`IBM/sarama` 第二个客户端家族 12 例
+
+§3.1 的 `kafkatest` 在本机离线拿不到（Go 模块缓存里没有 `faustbrian/golib`），本增量的落地动作因此与 Pulsar §6.3.1 / AMQP §5.3.1 一致：在 §3.2 的 Java 客户端 12 例之外，新增 `test/conformance/kafka/external/`，用 **Go `github.com/IBM/sarama` v1.50.3**（依赖图钉死在 `go.mod`/`go.sum`，`GOPROXY=off` 离线可构建）驱动真实 ranch Kafka listener，**12/12 PASS**，随 `rebar3 ct` 自动发现。执行模型同 §4.3.1：`kafka_sarama_conformance_SUITE.erl` 每个 case 启一次真实内核 + 真实 listener（`port => 0`，2 个分区）+ 一个 Go 驱动进程（`--broker` / `--case`，180 s 预算，stdout/stderr 全部进 CT 日志）；`go` 缺失或离线模块缓存满足不了钉死依赖图时整包 `{skip, _}`（已实测：去掉 `go` 的 PATH 下 12 例全部 SKIPPED、不判失败），`run.sh` 以退出码 2 表示 skip。
+
+12 个 case（逐条对账 `docs/protocol-compatibility.md` §4.8）：`metadata_and_partitions`、`produce_consume`、`key_roundtrip`、`headers_roundtrip`、`offsets_are_sequential`（0..9 连续、newest=10）、`consume_from_newest`、`consumer_group_delivers`、`consumer_group_commits_and_resumes`、`consumer_group_two_members`（各一个分区、3/3 不重复）、`leave_group_frees_membership`、`sasl_plain_auth`（正确口令通过、错误口令被拒，broker 以 `require_auth = [<<"kafka">>]` 启动）、`compression_is_refused`。
+
+**这套件发现并已修复一个真实缺陷**：ApiVersions 把每个 API 的 `min` 都广告成 0（等于承诺 0..max 全部支持），而 dispatch 只认最高版本。sarama 在 `config.Version = V2_3_0_0` 下按区间选出 Metadata **v7** / Produce **v7** / LeaveGroup **v2**，第一条请求即被 `{unsupported_api, _}` 关连接。修复见 `docs/protocol-compatibility.md` §4.8「实现期修复」#15：`?SUPPORTED` 改为 `{Key, Min, Max}` 三元组，并为 Metadata 7|8、Produce 7|8、LeaveGroup 2|3 分别编码（差异都在尾部字段）。仓内守卫是 `kafka_conn_SUITE` 新增的 4 例：`api_versions_advertises_implemented_ranges`、`metadata_v7_stops_before_authorized_operations`、`produce_v7_stops_before_record_errors`、`leave_group_v2_reply_is_throttle_and_error`。
+
+**边界如实**：这**不是** `kafkatest`、**不是**标准符合性认证，也**不替代** Java 客户端 12 例与 `apps/broker_proto_kafka/test/` 的帧级/负向语义；`consumer_group_two_members` 按正常部署形态**每个成员一个 client**（两条连接）——sarama 的 `Broker.sendAndReceive` 在整条请求/响应期间持有连接锁，同一 client 里两个成员无法并发加入组（客户端库的连接级串行化，broker 无法规避）。服务端这一侧**保持响应按连接先进先出**：本增量曾尝试「挂起 JoinGroup 先返回、结果后送」，实测同连接上随后的 `LeaveGroup` 会抢在挂起 join 前面发出，Java `kafka-clients` 的 `NetworkClient` 因 `inFlightRequests` 先进先出直接抛 `CorrelationIdMismatchException`（`kafka-consumer-group` 的 `close()` 失败），因此回滚为同步等待，与真实 Kafka 的可观察行为一致。压缩 case 只断言「压缩 Produce 从未成功」（sarama 把服务端错误呈现为 `Message contents does not match its CRC`），不假装客户端拿到结构化错误。
 
 ---
 

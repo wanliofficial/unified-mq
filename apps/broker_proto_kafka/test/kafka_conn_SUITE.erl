@@ -23,6 +23,13 @@
 all() ->
     [api_versions_v3,
      api_versions_v0,
+     %% Multi-version support: the advertised range must be exactly what the
+     %% dispatcher implements, and the older wire shapes must not carry the
+     %% newer tails (sarama pins Metadata v7 / Produce v7 / LeaveGroup v2).
+     api_versions_advertises_implemented_ranges,
+     metadata_v7_stops_before_authorized_operations,
+     produce_v7_stops_before_record_errors,
+     leave_group_v2_reply_is_throttle_and_error,
      metadata_lists_partitions,
      produce_then_fetch,
      produce_offsets_are_topic_relative,
@@ -261,6 +268,75 @@ api_versions_v0(Config) ->
     {ok, Versions} = parse_api_versions(Resp, 0),
     ?assertEqual(8, proplists:get_value(0, Versions)),
     ?assertEqual(11, proplists:get_value(1, Versions)),
+    ok.
+
+%% A client that honours the advertised minimum must never be steered into a
+%% version the dispatcher rejects. sarama at `V2_3_0_0' selects Metadata v7 /
+%% Produce v7 / LeaveGroup v2 purely from these bounds, so `min' has to be the
+%% lowest version actually implemented -- advertising `min = 0' promised
+%% versions that answered `{unsupported_api, _}'.
+api_versions_advertises_implemented_ranges(Config) ->
+    C = connect(Config),
+    Body = iolist_to_binary(
+             [kafka_codec:compact_string(<<"ct">>),
+              kafka_codec:compact_string(<<"1">>),
+              kafka_codec:tagged_fields(#{})]),
+    Resp = request(C, 18, 3, Body),
+    {ok, Ranges} = parse_api_version_ranges(Resp, 3),
+    ?assertEqual({7, 8}, proplists:get_value(0, Ranges)),    % Produce
+    ?assertEqual({11, 11}, proplists:get_value(1, Ranges)),  % Fetch
+    ?assertEqual({5, 5}, proplists:get_value(2, Ranges)),    % ListOffsets
+    ?assertEqual({7, 8}, proplists:get_value(3, Ranges)),    % Metadata
+    ?assertEqual({5, 5}, proplists:get_value(11, Ranges)),   % JoinGroup
+    ?assertEqual({2, 3}, proplists:get_value(13, Ranges)),   % LeaveGroup
+    ?assertEqual({0, 0}, proplists:get_value(22, Ranges)),   % InitProducerID
+    ?assertEqual({0, 3}, proplists:get_value(18, Ranges)),   % ApiVersions
+    ok.
+
+%% Metadata v8 ends with the cluster's authorized operations; v7 does not. An
+%% extra field leaves the client with bytes it reads as the next response.
+metadata_v7_stops_before_authorized_operations(Config) ->
+    C = connect(Config),
+    Body = iolist_to_binary(
+             [kafka_codec:nullable_array(fun kafka_codec:string/1,
+                                         [<<"ct.meta7">>]),
+              <<1>>]),
+    {ok, Meta7, <<>>} = parse_metadata_v7(request(C, 3, 7, Body)),
+    ?assertEqual(2, maps:get(partition_count, Meta7)),
+    %% v8 carries the tails -- per-topic authorized operations (4 bytes for the
+    %% one topic) plus the cluster's (4) -- and the v7 shape must leave them
+    %% behind.
+    {ok, Meta8, Tail} = parse_metadata_v7(request(C, 3, 8, Body)),
+    ?assertEqual(2, maps:get(partition_count, Meta8)),
+    ?assertEqual(8, byte_size(Tail)),
+    ok.
+
+%% Produce v8 adds `record_errors' and `error_message' per partition; v7 ends
+%% at `log_start_offset'.
+produce_v7_stops_before_record_errors(Config) ->
+    C = connect(Config),
+    Records = [#{offset => 0, timestamp => 0, key => undefined,
+                 value => <<"v7">>, headers => []}],
+    Batch = iolist_to_binary(kafka_codec:encode_record_batch(0, Records)),
+    Body = produce_body(<<"ct.produce7">>, 0, Batch),
+    {[#{name := <<"ct.produce7">>,
+        partitions := [#{partition := 0, error := 0, base_offset := 0}]}], <<>>} =
+        parse_produce_v7(request(C, 0, 7, Body)),
+    {_, Tail} = parse_produce_v7(request(C, 0, 8, Body)),
+    ?assertEqual(6, byte_size(Tail)),       % empty record_errors (4) + null message (2)
+    ok.
+
+%% LeaveGroup v2's reply is `throttle_time + error_code'; v3 adds one result
+%% record per member. Sharing the v3 encoder here shifts every later field.
+leave_group_v2_reply_is_throttle_and_error(Config) ->
+    C = connect(Config),
+    Group = <<"ct-leave-v2">>,
+    #{error := 79, member_id := MemberId} = join_group(C, Group, <<>>, []),
+    #{error := 0, generation := 1} = join_group(C, Group, MemberId, []),
+    Body = iolist_to_binary([kafka_codec:string(Group),
+                             kafka_codec:string(MemberId)]),
+    ?assertEqual(<<0:32/signed, 0:16/signed>>, request(C, 13, 2, Body)),
+    ?assertEqual(25, heartbeat(C, Group, 1, MemberId)),   % UNKNOWN_MEMBER_ID
     ok.
 
 metadata_lists_partitions(Config) ->
@@ -1240,26 +1316,28 @@ produce_one(C, Topic, Partition, Key, Value) ->
     produce_batch(C, Topic, Partition, Batch).
 
 produce_batch(C, Topic, Partition, Batch) ->
-    Body = iolist_to_binary(
-             [kafka_codec:nullable_string(undefined),
-              kafka_codec:int16(1),                    % acks
-              kafka_codec:int32(5000),
-              kafka_codec:array(
-                fun({T, P}) ->
-                        iolist_to_binary(
-                          [kafka_codec:string(T),
-                           kafka_codec:array(
-                             fun({Part, Records}) ->
-                                     iolist_to_binary(
-                                       [kafka_codec:int32(Part),
-                                        kafka_codec:nullable_bytes(Records)])
-                             end, [{P, Batch}])])
-                end, [{Topic, Partition}])]),
-    Resp = request(C, 0, 8, Body),
+    Resp = request(C, 0, 8, produce_body(Topic, Partition, Batch)),
     {ok, [#{name := Topic, partitions := [#{error := Error,
                                             base_offset := Base}]}]} =
         parse_produce(Resp),
     {Error, Base}.
+
+produce_body(Topic, Partition, Batch) ->
+    iolist_to_binary(
+      [kafka_codec:nullable_string(undefined),
+       kafka_codec:int16(1),                    % acks
+       kafka_codec:int32(5000),
+       kafka_codec:array(
+         fun({T, P}) ->
+                 iolist_to_binary(
+                   [kafka_codec:string(T),
+                    kafka_codec:array(
+                      fun({Part, Records}) ->
+                              iolist_to_binary(
+                                [kafka_codec:int32(Part),
+                                 kafka_codec:nullable_bytes(Records)])
+                      end, [{P, Batch}])])
+         end, [{Topic, Partition}])]).
 
 fetch(C, Topic, Partition, Offset) ->
     Resp = request(C, 1, 11, fetch_body(Topic, Partition, Offset)),
@@ -1457,6 +1535,29 @@ parse_api_versions(Bin, Version) ->
     _ = Error,
     {ok, [{Key, Max} || {Key, _Min, Max} <- Entries]}.
 
+%% The same decode, keeping the minimum: the advertised range is the contract a
+%% version-negotiating client relies on.
+parse_api_version_ranges(Bin, Version) ->
+    {_Error, R1} = kafka_codec:get_int16(Bin),
+    {Entries, R2} =
+        case Version >= 3 of
+            true ->
+                kafka_codec:get_compact_array(fun parse_api_entry_flexible/1, R1);
+            false ->
+                kafka_codec:get_array(fun parse_api_entry_plain/1, R1)
+        end,
+    {_Throttle, R3} =
+        case Version of
+            0 -> {0, R2};
+            _ -> kafka_codec:get_int32(R2)
+        end,
+    {_Tags, _R4} =
+        case Version >= 3 of
+            true -> kafka_codec:get_tagged_fields(R3);
+            false -> {#{}, R3}
+        end,
+    {ok, [{Key, {Min, Max}} || {Key, Min, Max} <- Entries]}.
+
 parse_api_entry_plain(Bin) ->
     {Key, R1} = kafka_codec:get_int16(Bin),
     {Min, R2} = kafka_codec:get_int16(R1),
@@ -1488,6 +1589,28 @@ parse_broker(Bin) ->
     {Port, R3} = kafka_codec:get_int32(R2),
     {Rack, _R4} = kafka_codec:get_nullable_string(R3),
     {#{id => Id, host => Host, port => Port, rack => Rack}, _R4}.
+
+%% Metadata v7: same body as v8 except the trailing cluster_authorized_operations,
+%% which is deliberately left in the returned rest so a shape mismatch shows up
+%% as leftover bytes instead of a silently shifted parse.
+parse_metadata_v7(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    {Brokers, R2} = kafka_codec:get_array(fun parse_broker/1, R1),
+    {_ClusterId, R3} = kafka_codec:get_nullable_string(R2),
+    {_Controller, R4} = kafka_codec:get_int32(R3),
+    {Topics, R5} = kafka_codec:get_array(fun parse_metadata_topic_v7/1, R4),
+    [Broker | _] = Brokers,
+    [{_Name, Partitions, _TopicError} | _] = Topics,
+    {ok, #{host => maps:get(host, Broker),
+           port => maps:get(port, Broker),
+           partition_count => length(Partitions)}, R5}.
+
+parse_metadata_topic_v7(Bin) ->
+    {Error, R1} = kafka_codec:get_int16(Bin),
+    {Name, R2} = kafka_codec:get_string(R1),
+    {_Internal, R3} = kafka_codec:get_int8(R2),
+    {Partitions, R4} = kafka_codec:get_array(fun parse_metadata_partition/1, R3),
+    {{Name, Partitions, Error}, R4}.
 
 parse_metadata_topic(Bin) ->
     {Error, R1} = kafka_codec:get_int16(Bin),
@@ -1532,6 +1655,26 @@ parse_record_error(Bin) ->
     {Index, R1} = kafka_codec:get_int32(Bin),
     {Message, R2} = kafka_codec:get_nullable_string(R1),
     {{Index, Message}, R2}.
+
+%% Produce v7: the same prefix as v8, stopping at log_start_offset. Anything
+%% newer is returned as leftover bytes so the v8 tail cannot hide in a v7 reply.
+parse_produce_v7(Bin) ->
+    {Topics, R1} = kafka_codec:get_array(fun parse_produce_topic_v7/1, Bin),
+    {_Throttle, R2} = kafka_codec:get_int32(R1),
+    {Topics, R2}.
+
+parse_produce_topic_v7(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Parts, R2} = kafka_codec:get_array(fun parse_produce_partition_v7/1, R1),
+    {#{name => Name, partitions => Parts}, R2}.
+
+parse_produce_partition_v7(Bin) ->
+    {Partition, R1} = kafka_codec:get_int32(Bin),
+    {Error, R2} = kafka_codec:get_int16(R1),
+    {Base, R3} = kafka_codec:get_int64(R2),
+    {_LogAppendTime, R4} = kafka_codec:get_int64(R3),
+    {_LogStart, R5} = kafka_codec:get_int64(R4),
+    {#{partition => Partition, error => Error, base_offset => Base}, R5}.
 
 parse_fetch(Bin) ->
     {_Throttle, R1} = kafka_codec:get_int32(Bin),

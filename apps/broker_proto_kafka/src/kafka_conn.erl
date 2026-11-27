@@ -50,12 +50,17 @@
 -define(SASL_AUTHENTICATE, 36).
 
 %% Advertised versions: exactly what this module implements.
+%% Advertised `{ApiKey, MinVersion, MaxVersion}'. Every range is the honest set
+%% of versions this adapter actually dispatches: advertising `min = 0' for a
+%% single-version API (the old shape) made clients negotiate versions the
+%% adapter then closed the connection over.
 -define(SUPPORTED,
-        [{?PRODUCE, 8}, {?FETCH, 11}, {?LIST_OFFSETS, 5}, {?METADATA, 8},
-         {?OFFSET_COMMIT, 7}, {?OFFSET_FETCH, 5}, {?FIND_COORDINATOR, 2},
-         {?JOIN_GROUP, 5}, {?HEARTBEAT, 3}, {?LEAVE_GROUP, 3},
-         {?SYNC_GROUP, 3}, {?INIT_PRODUCER_ID, 0},
-         {?SASL_HANDSHAKE, 1}, {?SASL_AUTHENTICATE, 1}]).
+        [{?PRODUCE, 7, 8}, {?FETCH, 11, 11}, {?LIST_OFFSETS, 5, 5},
+         {?METADATA, 7, 8}, {?OFFSET_COMMIT, 7, 7}, {?OFFSET_FETCH, 5, 5},
+         {?FIND_COORDINATOR, 2, 2}, {?JOIN_GROUP, 5, 5},
+         {?HEARTBEAT, 3, 3}, {?LEAVE_GROUP, 2, 3}, {?SYNC_GROUP, 3, 3},
+         {?INIT_PRODUCER_ID, 0, 0},
+         {?SASL_HANDSHAKE, 1, 1}, {?SASL_AUTHENTICATE, 1, 1}]).
 
 -record(st, {
     ref :: term(),
@@ -203,10 +208,12 @@ dispatch(_ApiKey, _Version, _Corr, _Body,
 dispatch(ApiKey, Version, Corr, Body, St) ->
     dispatch_authenticated(ApiKey, Version, Corr, Body, St).
 
-dispatch_authenticated(?METADATA, 8, Corr, Body, St) ->
-    handle_metadata(Corr, Body, St);
-dispatch_authenticated(?PRODUCE, 8, Corr, Body, St) ->
-    handle_produce(Corr, Body, St);
+dispatch_authenticated(?METADATA, Version, Corr, Body, St)
+  when Version =:= 7; Version =:= 8 ->
+    handle_metadata(Version, Corr, Body, St);
+dispatch_authenticated(?PRODUCE, Version, Corr, Body, St)
+  when Version =:= 7; Version =:= 8 ->
+    handle_produce(Version, Corr, Body, St);
 dispatch_authenticated(?FETCH, 11, Corr, Body, St) ->
     handle_fetch(Corr, Body, St);
 dispatch_authenticated(?LIST_OFFSETS, 5, Corr, Body, St) ->
@@ -219,8 +226,9 @@ dispatch_authenticated(?SYNC_GROUP, 3, Corr, Body, St) ->
     handle_sync_group(Corr, Body, St);
 dispatch_authenticated(?HEARTBEAT, 3, Corr, Body, St) ->
     handle_heartbeat(Corr, Body, St);
-dispatch_authenticated(?LEAVE_GROUP, 3, Corr, Body, St) ->
-    handle_leave_group(Corr, Body, St);
+dispatch_authenticated(?LEAVE_GROUP, Version, Corr, Body, St)
+  when Version =:= 2; Version =:= 3 ->
+    handle_leave_group(Version, Corr, Body, St);
 dispatch_authenticated(?OFFSET_COMMIT, 7, Corr, Body, St) ->
     handle_offset_commit(Corr, Body, St);
 dispatch_authenticated(?OFFSET_FETCH, 5, Corr, Body, St) ->
@@ -349,7 +357,7 @@ do_api_versions(Version, Corr, Body, St) ->
     %% non-flexible, v3+ are flexible. The request body (software name and
     %% version) is opaque here.
     _ = Body,
-    Entries = lists:sort([{Key, 0, Ver} || {Key, Ver} <- ?SUPPORTED] ++
+    Entries = lists:sort([{Key, Min, Max} || {Key, Min, Max} <- ?SUPPORTED] ++
                          [{?API_VERSIONS, 0, 3}]),
     BodyOut =
         case Version >= 3 of
@@ -379,30 +387,40 @@ do_api_versions(Version, Corr, Body, St) ->
 
 %%%_* Metadata ------------------------------------------------------------
 
-handle_metadata(Corr, Body, St) ->
+handle_metadata(Version, Corr, Body, St) ->
     {Topics, R1} = kafka_codec:get_nullable_array(fun kafka_codec:get_string/1, Body),
     {_AllowAuto, _R2} = kafka_codec:get_bool(R1),
     Names = case Topics of
                 undefined -> [];
                 List -> List
             end,
-    TopicEntries = [metadata_topic(Name, St) || Name <- Names],
+    TopicEntries = [metadata_topic(Version, Name, St) || Name <- Names],
     Brokers = [iolist_to_binary([<<?NODE_ID:32/signed>>,
                                  kafka_codec:string(?HOST),
                                  <<(St#st.port):32/signed>>,
                                  kafka_codec:nullable_string(undefined)])],
+    %% v8 adds per-topic and cluster authorized operations; v7 does not carry
+    %% them at all, and an extra field there makes the client misparse the tail.
+    ClusterOps = case Version >= 8 of
+                     true -> [<<-2147483648:32/signed>>];
+                     false -> []
+                 end,
     BodyOut = iolist_to_binary(
                 [<<0:32/signed>>,                    % throttle
                  kafka_codec:array(fun(B) -> B end, Brokers),
                  kafka_codec:nullable_string(<<"unified-mq">>),
                  <<?NODE_ID:32/signed>>,
-                 kafka_codec:array(fun(B) -> B end, TopicEntries),
-                 <<-2147483648:32/signed>>]),        % cluster_authorized_operations
+                 kafka_codec:array(fun(B) -> B end, TopicEntries)]
+                ++ ClusterOps),
     send_response(Corr, BodyOut, St).
 
 %% Metadata is a read-side channel too. Deny before looking at partitions or
 %% touching storage, and omit all partition metadata for the denied topic.
-metadata_topic(Name, St) ->
+metadata_topic(Version, Name, St) ->
+    AuthorizedOps = case Version >= 8 of
+                        true -> [<<-1:32/signed>>];
+                        false -> []
+                    end,
     case acl_consume_allowed(Name, St) of
         true ->
             Partitions = partition_count(),
@@ -411,16 +429,16 @@ metadata_topic(Name, St) ->
                kafka_codec:string(Name),
                <<0:8>>,
                kafka_codec:array(fun(P) -> partition_entry(P) end,
-                                 lists:seq(0, Partitions - 1)),
-               <<-1:32/signed>>]);
+                                 lists:seq(0, Partitions - 1))]
+              ++ AuthorizedOps);
         false ->
             deny_consume(Name, St),
             iolist_to_binary(
               [<<29:16/signed>>,                     % TOPIC_AUTHORIZATION_FAILED
                kafka_codec:string(Name),
                <<0:8>>,
-               kafka_codec:array(fun(_P) -> <<>> end, []),
-               <<-1:32/signed>>])
+               kafka_codec:array(fun(_P) -> <<>> end, [])]
+              ++ AuthorizedOps)
     end.
 
 partition_entry(P) ->
@@ -435,7 +453,7 @@ partition_entry(P) ->
 
 %%%_* Produce -------------------------------------------------------------
 
-handle_produce(Corr, Body, St) ->
+handle_produce(Version, Corr, Body, St) ->
     {_TransactionalId, R1} = kafka_codec:get_nullable_string(Body),
     {Acks, R2} = kafka_codec:get_int16(R1),
     {_Timeout, R3} = kafka_codec:get_int32(R2),
@@ -443,7 +461,7 @@ handle_produce(Corr, Body, St) ->
     Responses =
         [begin
              {Name, Partitions} = Topic,
-             Parts = [produce_partition(Name, P, St) || P <- Partitions],
+             Parts = [produce_partition(Version, Name, P, St) || P <- Partitions],
              iolist_to_binary([kafka_codec:string(Name),
                                kafka_codec:array(fun(X) -> X end, Parts)])
          end || Topic <- Topics],
@@ -465,10 +483,10 @@ get_produce_partition(Bin) ->
     {Records, R2} = kafka_codec:get_nullable_bytes(R1),
     {{Index, Records}, R2}.
 
-produce_partition(Topic, {Index, Records}, St) ->
+produce_partition(Version, Topic, {Index, Records}, St) ->
     case Index >= 0 andalso Index < partition_count() of
         false ->
-            produce_error(Index, 3);                    % UNKNOWN_TOPIC_OR_PARTITION
+            produce_error(Version, Index, 3);           % UNKNOWN_TOPIC_OR_PARTITION
         true ->
             %% ACL gate on the topic a record would be written to. The
             %% destination is the same `kafka/<topic>' form routing and
@@ -484,13 +502,13 @@ produce_partition(Topic, {Index, Records}, St) ->
                     broker_metrics:inc(authz_failures),
                     logger:warning("kafka produce not authorized topic=~p "
                                    "principal=~p", [Topic, St#st.principal]),
-                    produce_error(Index, 29);            % TOPIC_AUTHORIZATION_FAILED
+                    produce_error(Version, Index, 29);  % TOPIC_AUTHORIZATION_FAILED
                 true ->
                     case kafka_codec:decode_record_batches(Records) of
                         {ok, Batches, _Tail} ->
-                            append_batches(Topic, Index, Batches, St);
+                            append_batches(Version, Topic, Index, Batches, St);
                         {error, _Reason} ->
-                            produce_error(Index, 2)         % CORRUPT_MESSAGE
+                            produce_error(Version, Index, 2) % CORRUPT_MESSAGE
                     end
             end
     end.
@@ -525,25 +543,26 @@ deny_consume(Topic, St) ->
 %% is shared by every topic, so the Kafka offset of a record is its index
 %% among that topic's records in the partition; Produce returns that index as
 %% `base_offset' and Fetch/ListOffsets translate back the same way.
-append_batches(Topic, Partition, Batches, St) ->
+append_batches(Version, Topic, Partition, Batches, St) ->
     Destination = destination(Topic),
     Refs = route_refs(Destination, St),
     Records = lists:append([Records || #{records := Records} <- Batches]),
     case prepare_records(Topic, Partition, Records, Destination, St, []) of
         {error, _Reason} = Error ->
-            produce_failure(Partition, Error);
+            produce_failure(Version, Partition, Error);
         {ok, Accepted} ->
             case broker_queue:append_batch(Partition, Accepted, fsync) of
                 {ok, []} ->
-                    produce_ok(Partition, topic_count(Partition, Destination));
+                    produce_ok(Version, Partition,
+                               topic_count(Partition, Destination));
                 {ok, [FirstPhysical | _] = Offsets} ->
                     %% Later appends may already be visible; only this batch's
                     %% predecessors contribute to its logical base offset.
                     Base = topic_count_before(Partition, Destination, FirstPhysical),
                     dispatch_records(lists:zip(Accepted, Offsets), Partition, Refs),
-                    produce_ok(Partition, Base);
+                    produce_ok(Version, Partition, Base);
                 {error, _Reason} = Error ->
-                    produce_failure(Partition, Error)
+                    produce_failure(Version, Partition, Error)
             end
     end.
 
@@ -584,19 +603,21 @@ dispatch_records([{Msg, Offset} | Rest], Partition, Refs) ->
         end,
     dispatch_records(Rest, Partition, Refs).
 
-produce_ok(Partition, BaseOffset) ->
+%% Produce response partition entry. v8 adds the per-record error list and the
+%% error message; v7 ends at log_start_offset. Emitting the v8 tail for a v7
+%% request leaves the client with bytes it reads as the next partition.
+produce_ok(Version, Partition, BaseOffset) ->
     iolist_to_binary(
       [<<Partition:32/signed, 0:16/signed>>,
        <<BaseOffset:64/signed>>,
        <<-1:64/signed>>,                        % log_append_time
-       <<0:64/signed>>,                         % log_start_offset
-       kafka_codec:array(fun(X) -> X end, []),  % record_errors
-       kafka_codec:nullable_string(undefined)]).
+       <<0:64/signed>>]                         % log_start_offset
+      ++ produce_error_tail(Version)).
 
-produce_failure(Partition, {error, {cloudevent_rejected, _}}) ->
-    produce_error(Partition, 87);                      % INVALID_RECORD
-produce_failure(Partition, {error, _Reason}) ->
-    produce_error(Partition, 2).                       % CORRUPT_MESSAGE
+produce_failure(Version, Partition, {error, {cloudevent_rejected, _}}) ->
+    produce_error(Version, Partition, 87);             % INVALID_RECORD
+produce_failure(Version, Partition, {error, _Reason}) ->
+    produce_error(Version, Partition, 2).              % CORRUPT_MESSAGE
 
 value_of(Record) ->
     case maps:get(value, Record, undefined) of
@@ -608,14 +629,19 @@ headers_of(Record) ->
     maps:from_list([{K, V} || {K, V} <- maps:get(headers, Record, []),
                               K =/= undefined, V =/= undefined]).
 
-produce_error(Partition, Code) ->
+produce_error(Version, Partition, Code) ->
     iolist_to_binary(
       [<<Partition:32/signed, Code:16/signed>>,
        <<-1:64/signed>>,
        <<-1:64/signed>>,
-       <<-1:64/signed>>,
-       kafka_codec:array(fun(X) -> X end, []),
-       kafka_codec:nullable_string(undefined)]).
+       <<-1:64/signed>>]
+      ++ produce_error_tail(Version)).
+
+produce_error_tail(Version) when Version >= 8 ->
+    [kafka_codec:array(fun(X) -> X end, []),     % record_errors
+     kafka_codec:nullable_string(undefined)];    % error_message
+produce_error_tail(_Version) ->
+    [].
 
 %%%_* Fetch ---------------------------------------------------------------
 
@@ -974,7 +1000,17 @@ handle_heartbeat(Corr, Body, St) ->
            end,
     send_response(Corr, iolist_to_binary([<<0:32/signed>>, <<Code:16/signed>>]), St).
 
-handle_leave_group(Corr, Body, St) ->
+%% LeaveGroup v2 (and v0/v1, which share its request shape): the client names
+%% itself and the reply is throttle time plus the bare error code. v3+ adds the
+%% per-member results, so sharing the v3 encoder here would shift every field
+%% after the error code.
+handle_leave_group(2, Corr, Body, St) ->
+    {Group, R1} = kafka_codec:get_string(Body),
+    {MemberId, _R2} = kafka_codec:get_string(R1),
+    kafka_group:leave(St#st.tenant, Group, MemberId),
+    send_response(Corr, <<0:32/signed, 0:16/signed>>,
+                  St#st{groups = maps:remove(Group, St#st.groups)});
+handle_leave_group(3, Corr, Body, St) ->
     {Group, R1} = kafka_codec:get_string(Body),
     {Members, _R2} = kafka_codec:get_array(fun get_leave_member/1, R1),
     Results =
