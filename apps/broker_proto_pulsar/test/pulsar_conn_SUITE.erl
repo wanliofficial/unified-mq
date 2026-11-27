@@ -120,6 +120,8 @@ all() ->
      seek_timeout_reports_the_committed_seek,
     seek_barrier_prunes_a_departed_connection,
     seek_barrier_prunes_a_closed_consumer,
+    seek_orphan_monitors_are_pruned_per_consumer,
+    seek_detach_monitors_are_released_with_the_subscription,
      negative_ack_without_ids_redelivers_all_pending,
      stale_ack_deadline_does_not_block_newer_expiration,
      ack_prunes_deadline_tombstones,
@@ -478,6 +480,8 @@ seek_replays_from_entry(Config) ->
     send_simple(C, command(28, 28, [varint(1, 10), varint(2, 30),
                                     msg(3, message_id(0))])),
     #{type := success, request_id := 30} = recv(C),
+    #{type := close_consumer, consumer_id := 10} = recv(C),
+    resubscribe(C, <<"t">>, <<"s">>, 10, 31),
     flow(C, 10, 10),
     Again = [recv_message(C) || _ <- [1, 2, 3]],
     ?assertEqual([0, 1, 2], [Id || {Id, _} <- Again]),
@@ -716,6 +720,7 @@ cross_tenant_ack_and_seek_cannot_touch_the_other_subscription(Config) ->
     ?assertEqual(1, wait_unacked(<<"t2">>, Topic, <<"same-sub">>, 1)),
     %% Bob's seek replays only Bob's B=1 and leaves Alice's B=0 cursor alone.
     seek(B, 10, 0, 30),
+    resubscribe(B, Topic, <<"same-sub">>, 10, 31),
     flow(B, 10, 1),
     ?assertEqual({1, <<"b1">>}, recv_message(B)),
     flow(A, 10, 1),
@@ -1614,7 +1619,9 @@ seek_fences_deliveries_queued_before_it(Config) ->
     Conn ! {pulsar_deliver, 10, Topic, <<"s">>, OldRegistration, 0, Msg, 0},
     sys:resume(Conn),
     #{type := success, request_id := 91} = recv(C),
+    #{type := close_consumer, consumer_id := 10} = recv(C),
     assert_no_message(C),
+    resubscribe(C, Topic, <<"s">>, 10, 92),
     flow(C, 10, 1),
     ?assertEqual({0, <<"m0">>}, recv_message(C)),
     ok.
@@ -1641,19 +1648,27 @@ shared_seek_rotates_every_consumer_registration(Config) ->
     send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
                                     msg(3, message_id(0))])),
     #{type := success, request_id := 91} = recv(A),
+    #{type := close_consumer, consumer_id := 10} = recv(A),
     assert_no_message(A),
     assert_no_message(B),
+    {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
+    After = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs1)),
+    %% The seeking consumer is detached (it is about to resubscribe); every
+    %% other consumer keeps its place with a fresh registration so deliveries
+    %% queued before the seek are fenced out.
+    ?assertNot(maps:is_key(10, After)),
+    ?assertNotEqual(maps:get(registration, maps:get(11, Before)),
+                    maps:get(registration, maps:get(11, After))),
+    resubscribe(A, Topic, <<"s">>, 10, 92, shared),
     flow(A, 10, 1),
     flow(B, 11, 1),
     ?assertEqual(2, wait_unacked(<<"t0">>, Topic, <<"s">>, 2)),
     ?assertEqual([{0, <<"m0">>}, {1, <<"m1">>}],
                  lists:sort([recv_message(A), recv_message(B)])),
-    {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
-    After = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs1)),
-    lists:foreach(fun(Id) ->
-                          ?assertNotEqual(maps:get(registration, maps:get(Id, Before)),
-                                          maps:get(registration, maps:get(Id, After)))
-                  end, maps:keys(Before)),
+    {st, Subs2, _, _, _} = sys:get_state(pulsar_subscriptions),
+    AfterSubscribe = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs2)),
+    ?assertNotEqual(maps:get(registration, maps:get(10, Before)),
+                    maps:get(registration, maps:get(10, AfterSubscribe))),
     ok.
 
 shared_seek_waits_for_every_connection_registration(Config) ->
@@ -1678,6 +1693,8 @@ shared_seek_waits_for_every_connection_registration(Config) ->
         ok = sys:resume(BConn)
     end,
     #{type := success, request_id := 91} = recv(A),
+    #{type := close_consumer, consumer_id := 10} = recv(A),
+    resubscribe(A, Topic, <<"s">>, 10, 92, shared),
     flow(A, 10, 1),
     ?assertEqual({0, <<"m0">>}, recv_message(A)),
     ok.
@@ -1706,11 +1723,13 @@ concurrent_shared_seeks_do_not_circular_wait(Config) ->
                                     msg(3, message_id(0))])),
     ok = sys:resume(BConn),
     #{type := success, request_id := 94} = recv(A),
-    #{type := ResultB, request_id := 95} = ResponseB = recv(B),
-    ?assert(lists:member(ResultB, [success, error])),
-    case ResultB of
-        success -> ok;
-        error -> ?assertEqual(13, maps:get(error, ResponseB))
+    #{type := close_consumer, consumer_id := 10} = recv(A),
+    case recv(B) of
+        #{type := success, request_id := 95} ->
+            #{type := close_consumer, consumer_id := 11} = recv(B);
+        #{type := error, request_id := 95, error := 13} ->
+            %% The other seek may observe the rotated generation as stale.
+            ok
     end,
     ok.
 
@@ -1735,8 +1754,10 @@ seek_timeout_reports_the_committed_seek(Config) ->
     after
         ok = sys:resume(BConn)
     end,
+    #{type := close_consumer, consumer_id := 10} = recv(A),
     send_simple(B, command(16, 16, [varint(1, 11), varint(2, 93)])),
     #{type := success, request_id := 93} = recv(B),
+    resubscribe(A, Topic, <<"s">>, 10, 94, shared),
     flow(A, 10, 1),
     ?assertEqual({0, <<"m0">>}, recv_message(A)),
     ok.
@@ -1760,6 +1781,8 @@ seek_barrier_prunes_a_departed_connection(Config) ->
     ok = wait_seek_participant(BConn, 100),
     exit(BConn, kill),
     #{type := success, request_id := 96} = recv(A),
+    #{type := close_consumer, consumer_id := 10} = recv(A),
+    resubscribe(A, Topic, <<"s">>, 10, 97, shared),
     flow(A, 10, 1),
     ?assertEqual({0, <<"m0">>}, recv_message(A)),
     ok.
@@ -1787,9 +1810,75 @@ seek_barrier_prunes_a_closed_consumer(Config) ->
     ok = pulsar_subscriptions:close_consumer(<<"t0">>, Topic, <<"s">>, 11,
                                              Registration, BConn),
     #{type := success, request_id := 97} = recv(A),
+    #{type := close_consumer, consumer_id := 10} = recv(A),
+    resubscribe(A, Topic, <<"s">>, 10, 98, shared),
     flow(A, 10, 1),
     ?assertEqual({0, <<"m0">>}, recv_message(A)),
     ok.
+
+seek_orphan_monitors_are_pruned_per_consumer(_Config) ->
+    Topic = <<"seek.orphans">>, Sub = <<"s">>,
+    Authorize = fun() -> true end,
+    {ok, R10} = pulsar_subscriptions:subscribe(
+                  <<"t0">>, Topic, Sub, shared, 10, self(), false, earliest,
+                  Authorize),
+    {ok, _} = pulsar_subscriptions:subscribe(
+                <<"t0">>, Topic, Sub, shared, 11, self(), false, earliest,
+                Authorize),
+    {ok, _Gen1, #{11 := R11}} =
+        pulsar_subscriptions:seek(<<"t0">>, Topic, Sub, 10, 0, R10, self()),
+    {ok, _Gen2, _} =
+        pulsar_subscriptions:seek(<<"t0">>, Topic, Sub, 11, 0, R11, self()),
+    %% Both consumers were seek-detached from the same connection, so the
+    %% subscription keeps one orphan monitor per detached consumer id.
+    ?assertEqual(#{}, maps:get(consumers, sub_state(Topic, Sub))),
+    [{_Ref11, Owner, 11}, {_Ref10, Owner, 10}] = orphans(Topic, Sub),
+    ?assertEqual(self(), Owner),
+    %% Pruning is keyed by consumer id: resubscribing 10 must release only its
+    %% own detach monitor, leaving 11's alive so a connection that never comes
+    %% back still drops the non-durable subscription.
+    {ok, _} = pulsar_subscriptions:subscribe(
+                <<"t0">>, Topic, Sub, shared, 10, self(), false, earliest,
+                Authorize),
+    ?assertEqual([11], [Id || {_Ref, _Pid, Id} <- orphans(Topic, Sub)]),
+    {ok, _} = pulsar_subscriptions:subscribe(
+                <<"t0">>, Topic, Sub, shared, 11, self(), false, earliest,
+                Authorize),
+    ?assertEqual([], orphans(Topic, Sub)),
+    ?assertEqual([10, 11],
+                 lists:sort(maps:keys(maps:get(consumers, sub_state(Topic, Sub))))),
+    ok.
+
+seek_detach_monitors_are_released_with_the_subscription(_Config) ->
+    Topic = <<"seek.orphan.release">>, Sub = <<"s">>,
+    Authorize = fun() -> true end,
+    {ok, R10} = pulsar_subscriptions:subscribe(
+                  <<"t0">>, Topic, Sub, shared, 10, self(), false, earliest,
+                  Authorize),
+    {ok, _} = pulsar_subscriptions:subscribe(
+                <<"t0">>, Topic, Sub, shared, 11, self(), false, earliest,
+                Authorize),
+    {ok, _Gen, #{11 := R11}} =
+        pulsar_subscriptions:seek(<<"t0">>, Topic, Sub, 10, 0, R10, self()),
+    %% Two monitors remain: consumer 11's attach monitor and consumer 10's
+    %% detach (orphan) monitor.
+    ?assertEqual(2, length(registry_monitors(self()))),
+    ok = pulsar_subscriptions:unsubscribe(<<"t0">>, Topic, Sub, 11, R11),
+    %% The subscription is gone, so the orphan monitor is released rather than
+    %% held against a connection that may outlive it.
+    ?assertEqual([], registry_monitors(self())),
+    ok.
+
+registry_monitors(Pid) ->
+    {monitors, Monitors} = process_info(whereis(pulsar_subscriptions), monitors),
+    [M || {process, P} = M <- Monitors, P =:= Pid].
+
+sub_state(Topic, Sub) ->
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    maps:get({<<"t0">>, Topic, Sub}, Subs).
+
+orphans(Topic, Sub) ->
+    maps:get(orphans, sub_state(Topic, Sub)).
 
 negative_ack_without_ids_redelivers_all_pending(Config) ->
     C = connect(Config),
@@ -2375,6 +2464,27 @@ ack(C, ConsumerId, EntryId) ->
 seek(C, ConsumerId, EntryId, RequestId) ->
     send_simple(C, command(28, 28, [varint(1, ConsumerId), varint(2, RequestId),
                                     msg(3, message_id(EntryId))])),
+    #{type := success, request_id := RequestId} = recv(C),
+    %% A committed SEEK closes the consumer (the Pulsar handshake real clients
+    %% rely on): SUCCESS, then CommandCloseConsumer for the same consumer. The
+    %% subscription stays with its cursor at the seeked position.
+    #{type := close_consumer, consumer_id := ConsumerId} = recv(C),
+    ok.
+
+%% Resubscribe the consumer a SEEK just closed, keeping its id, topic and
+%% subscription. Like the real clients, no initial position matters here: the
+%% durable subscription already exists, so the broker resumes its cursor.
+resubscribe(C, Topic, Sub, ConsumerId, RequestId) ->
+    resubscribe(C, Topic, Sub, ConsumerId, RequestId, exclusive).
+
+resubscribe(C, Topic, Sub, ConsumerId, RequestId, Type) ->
+    TypeId = case Type of shared -> 1; failover -> 2; exclusive -> 0 end,
+    send_simple(C, command(4, 4, [str(1, Topic), str(2, Sub),
+                                  varint(3, TypeId),
+                                  varint(4, ConsumerId),
+                                  varint(5, RequestId),
+                                  str(6, <<"consumer">>),
+                                  varint(13, 1)])),
     #{type := success, request_id := RequestId} = recv(C),
     ok.
 
@@ -2962,6 +3072,8 @@ seek_latest_starts_after_existing_messages(Config) ->
     send_simple(C, command(28, 28, [varint(1, 10), varint(2, 91),
                                     msg(3, message_id(9223372036854775807))])),
     #{type := success} = recv(C),
+    #{type := close_consumer, consumer_id := 10} = recv(C),
+    resubscribe(C, Topic, <<"s">>, 10, 92),
     send_one(C, 1, 1, <<"new">>),
     flow(C, 10, 1),
     ?assertEqual({1, <<"new">>}, recv_message(C)).
@@ -2981,9 +3093,13 @@ pending_seek_rejects_close_and_unsubscribe(Config) ->
     #{type := error, error := 5} = recv(C),
     sys:resume(Registry),
     #{type := success, request_id := 91} = recv(C),
+    #{type := close_consumer, consumer_id := 10} = recv(C),
+    resubscribe(C, Topic, <<"s">>, 10, 92),
     send_simple(C, command(28, 28, [varint(1, 10), varint(2, 94),
                                     msg(3, message_id(9223372036854775807))])),
     #{type := success, request_id := 94} = recv(C),
+    #{type := close_consumer, consumer_id := 10} = recv(C),
+    resubscribe(C, Topic, <<"s">>, 10, 93),
     send_simple(C, command(16, 16, [varint(1, 10), varint(2, 95)])),
     #{type := success, request_id := 95} = recv(C).
 
@@ -2994,35 +3110,35 @@ shared_unsubscribe_cancels_a_rotated_seek(Config) ->
     #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
     #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
     {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
-    AConn = maps:get(pid, maps:get(10, maps:get(consumers,
-                           maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
-    BConn = maps:get(pid, maps:get(11, maps:get(consumers,
-                           maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
-    BRegistration = maps:get(registration, maps:get(11, maps:get(consumers,
-                                    maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
-    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
-                                    msg(3, message_id(0))])),
-    wait_seek_registration(AConn, 10, Topic),
-    wait_registration_changed(BConn, 11, Topic, BRegistration),
-    send_simple(B, command(12, 12, [varint(1, 11), varint(2, 75)])),
-    #{type := success, request_id := 75} = recv(B),
-    send_simple(A, command(18, 18, [])),
-    Responses = [recv(A), recv(A)],
-    ?assertEqual([pong], [maps:get(type, R) || R <- Responses,
-                                      maps:get(type, R) =:= pong]),
-    SeekResponse = hd([R || R <- Responses,
-                            maps:get(request_id, R, undefined) =:= 91]),
-    case SeekResponse of
-        #{type := success} -> ok;
-        #{type := error, error := 12} -> ok
+    Consumers = maps:get(consumers,
+                         maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    ok = sys:suspend(BConn),
+    try
+        send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
+                                        msg(3, message_id(0))])),
+        %% The barrier waits for B's connection, which cannot apply the rotated
+        %% registration while suspended. That keeps the seek pending, so the
+        %% unsubscribe below hits the cancellation path instead of racing a
+        %% committed seek.
+        ok = wait_seek_participant(BConn, 100),
+        %% The seek already rotated B's registry-side registration; the
+        %% unsubscribe must present that incarnation, not the stale local one.
+        {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
+        Rotated = maps:get(registration,
+                           maps:get(11, maps:get(consumers,
+                                                 maps:get({<<"t0">>, Topic, <<"s">>},
+                                                          Subs1)))),
+        ok = pulsar_subscriptions:unsubscribe(<<"t0">>, Topic, <<"s">>, 11,
+                                              Rotated),
+        #{type := error, request_id := 91, error := 12} = recv(A)
+    after
+        ok = sys:resume(BConn)
     end,
-    wait_consumer_removed(AConn, 10, Topic),
-    #{type := success} = subscribe_type(A, Topic, 10, 3, shared, earliest),
-    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 92),
-                                    msg(3, message_id(9223372036854775807))])),
-    #{type := success, request_id := 92} = recv(A),
-    send_simple(A, command(16, 16, [varint(1, 10), varint(2, 93)])),
-    #{type := success, request_id := 93} = recv(A).
+    %% A cancelled seek never sends CommandCloseConsumer: the client keeps its
+    %% consumer, which is why the reply is an error rather than a close.
+    assert_no_message(A),
+    ok.
 
 wait_consumer_removed(Conn, ConsumerId, Topic) ->
     wait_consumer_removed(Conn, ConsumerId, Topic, 100).

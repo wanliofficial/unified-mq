@@ -170,6 +170,7 @@ handle_call({unsubscribe, Tenant, Topic, Sub, ConsumerId, ExpectedRegistration},
                                   fun(C) ->
                                           erlang:demonitor(maps:get(ref, C), [flush])
                                   end, maps:values(Consumers)),
+                            demonitor_orphans(S),
                             {reply, ok,
                              St#st{subs = maps:remove(Key, Subs),
                                     identity_bytes = St#st.identity_bytes -
@@ -251,41 +252,65 @@ handle_call({seek, Tenant, Topic, Sub, ConsumerId, EntryId,
                                     case seek_position(EntryId, maps:get(destination, S)) of
                                         {ok, {Scan1, Index1, Next1}} ->
                                             Consumers = maps:get(consumers, S),
-                                    Registrations = maps:map(
-                                                      fun(_Id, _C) -> make_ref() end, Consumers),
-                                    Generation = maps:get(generation, S, 0) + 1,
-                                    Barrier = make_ref(),
-                                    maps:foreach(
-                                      fun(Id, C) ->
-                                              maps:get(pid, C) !
-                                                {pulsar_registration, Id, Topic, Sub,
-                                                 maps:get(registration, C),
-                                                 maps:get(Id, Registrations), Barrier}
-                                      end, Consumers),
-                                    Consumers1 = maps:map(
-                                                   fun(Id, C) ->
-                                                           C#{registration := maps:get(Id, Registrations)}
-                                                   end, Consumers),
-                                    S1 = S#{consumers := Consumers1,
-                                            generation => Generation,
-                                            scan := Scan1, index := Index1, next := Next1,
-                                            unacked := #{}, redeliver := [], deadlines := queue:new()},
-                                    Pids = lists:foldl(
-                                              fun(C, Acc) ->
-                                                      Pid = maps:get(pid, C),
-                                                      case Pid =:= CallerPid of
-                                                          true -> Acc;
-                                                          false -> maps:update_with(Pid,
-                                                                                     fun(N) -> N + 1 end,
-                                                                                     1, Acc)
-                                                      end
-                                              end, #{}, maps:values(Consumers)),
-                                    erlang:send_after(2000, self(), {seek_barrier_timeout, Barrier}),
-                                    Wait = #{from => From, pids => Pids,
-                                             reply => {ok, Generation, Registrations},
-                                             key => Key},
-                                    {noreply, St#st{subs = (Subs#{Key := S1}),
-                                                    seek_waits = (Waits#{Barrier => Wait})}};
+                                            %% The seeking consumer is detached instead of
+                                            %% re-registered. The adapter answers SUCCESS and a
+                                            %% CommandCloseConsumer; the client then drops the
+                                            %% consumer and resubscribes from the cursor reset
+                                            %% below. Every *other* consumer keeps its place and
+                                            %% gets a fresh registration so deliveries already
+                                            %% queued before the seek are fenced out.
+                                            Others = maps:remove(ConsumerId, Consumers),
+                                            Registrations = maps:map(
+                                                              fun(_Id, _C) -> make_ref() end,
+                                                              Others),
+                                            Consumers1 = maps:map(
+                                                           fun(Id, C) ->
+                                                                   C#{registration :=
+                                                                          maps:get(Id, Registrations)}
+                                                           end, Others),
+                                            Generation = maps:get(generation, S, 0) + 1,
+                                            S1 = detach_consumer(
+                                                   ConsumerId, Info,
+                                                   S#{consumers := Consumers1,
+                                                      generation => Generation,
+                                                      scan := Scan1, index := Index1,
+                                                      next := Next1,
+                                                      unacked := #{}, redeliver := [],
+                                                      deadlines := queue:new()}),
+                                            Pids = lists:foldl(
+                                                     fun(C, Acc) ->
+                                                             Pid = maps:get(pid, C),
+                                                             case Pid =:= CallerPid of
+                                                                 true -> Acc;
+                                                                 false ->
+                                                                     maps:update_with(Pid,
+                                                                                      fun(N) -> N + 1 end,
+                                                                                      1, Acc)
+                                                             end
+                                                     end, #{}, maps:values(Consumers1)),
+                                            Reply = {ok, Generation, Registrations},
+                                            case map_size(Pids) of
+                                                0 ->
+                                                    {reply, Reply,
+                                                     St#st{subs = (Subs#{Key := S1})}};
+                                                _ ->
+                                                    Barrier = make_ref(),
+                                                    maps:foreach(
+                                                      fun(Id, C) ->
+                                                              maps:get(pid, C) !
+                                                                {pulsar_registration, Id, Topic, Sub,
+                                                                 maps:get(registration, C),
+                                                                 maps:get(Id, Registrations), Barrier}
+                                                      end, Others),
+                                                    erlang:send_after(
+                                                      2000, self(),
+                                                      {seek_barrier_timeout, Barrier}),
+                                                    Wait = #{from => From, pids => Pids,
+                                                             reply => Reply, key => Key},
+                                                    {noreply,
+                                                     St#st{subs = (Subs#{Key := S1}),
+                                                           seek_waits = (Waits#{Barrier => Wait})}}
+                                            end;
                                         {error, _Reason} ->
                                             {reply, {error, 0}, St}
                                     end
@@ -378,15 +403,19 @@ handle_info(sweep, #st{subs = Subs, sweep_after = After} = St) ->
                    max_scanned_per_sweep(), max_expirations_per_sweep(), Subs, After),
     schedule_sweep(),
     {noreply, St#st{subs = Subs1, sweep_after = After1}};
-handle_info({'DOWN', _Ref, process, Pid, _Reason},
+handle_info({'DOWN', Ref, process, Pid, _Reason},
             #st{subs = Subs, identity_bytes = IdentityBytes,
                 seek_waits = Waits} = St) ->
     Subs1 = maps:fold(
               fun(Key, S0, Acc) ->
-                      S1 = drop_pid(S0, Pid),
+                      S1 = drop_orphan(Ref, drop_pid(S0, Pid)),
                       case map_size(maps:get(consumers, S1)) =:= 0 andalso
                            maps:get(durable, S1) =:= false of
-                          true -> Acc;
+                          true ->
+                              %% Other detach monitors of this subscription
+                              %% belong to connections that may outlive it.
+                              demonitor_orphans(S1),
+                              Acc;
                           false -> Acc#{Key => S1}
                       end
               end, #{}, Subs),
@@ -418,6 +447,12 @@ new_sub(Tenant, Topic, Sub, Type, Durable, InitialPosition) ->
                    type => Type,
                    durable => Durable,
                    consumers => #{},
+                   %% Monitor refs kept for consumers that a SEEK detached:
+                   %% the subscription survives the detach, but the ref still
+                   %% has to fire so a dead connection drops a non-durable
+                   %% subscription. `{Ref, Pid, ConsumerId}'; pruned per consumer
+                   %% on resubscribe, and by ref on DOWN.
+                   orphans => [],
                    active => undefined,
                    unacked => #{},
                    deadlines => queue:new(),
@@ -454,7 +489,8 @@ can_join(#{type := Existing, consumers := Consumers}, Type) ->
     end.
 
 add_consumer(S, ConsumerId, Pid, Authorize) ->
-    Consumers = maps:get(consumers, S),
+    S0 = prune_orphans(Pid, ConsumerId, S),
+    Consumers = maps:get(consumers, S0),
     case maps:is_key(ConsumerId, Consumers) of
         true -> {error, 5};
         false ->
@@ -465,7 +501,7 @@ add_consumer(S, ConsumerId, Pid, Authorize) ->
                      registration => Registration,
                      permits => 0,
                      authorize => Authorize},
-            S1 = S#{consumers := Consumers#{ConsumerId => Info}},
+            S1 = S0#{consumers := Consumers#{ConsumerId => Info}},
             {ok, Registration, elect_active(S1)}
     end.
 
@@ -889,7 +925,8 @@ do_close_consumer(Tenant, Topic, Sub, ConsumerId, St) ->
             Subs = St#st.subs,
             case map_size(maps:get(consumers, S1)) =:= 0 andalso
                  maps:get(durable, S1) =:= false of
-                true -> St#st{subs = (maps:remove(Key, Subs)),
+                true -> demonitor_orphans(S1),
+                        St#st{subs = (maps:remove(Key, Subs)),
                                identity_bytes = St#st.identity_bytes -
                                                  subscription_identity_bytes(Topic, Sub),
                                seek_waits = Waits1};
@@ -917,6 +954,41 @@ close_consumer_state(S, ConsumerId) ->
                                             unacked := Unacked,
                                             redeliver := Redeliver}))
     end.
+
+%% A SEEK detaches its consumer: the record is gone from `consumers', but the
+%% subscription (cursor and all) stays because the client is expected to
+%% resubscribe. The monitor is kept in `orphans' so the DOWN of a connection
+%% that never comes back still drops a non-durable subscription. Entries carry
+%% the consumer id so a resubscribe prunes only its own monitor: another
+%% consumer detached from the same connection must keep its orphan monitor.
+detach_consumer(ConsumerId, #{ref := Ref, pid := Pid}, S) ->
+    elect_active(prune_deadlines(
+                   S#{orphans := [{Ref, Pid, ConsumerId} |
+                                  maps:get(orphans, S, [])]})).
+
+%% The connection resubscribed its consumer id: that detach monitor is no longer
+%% needed. Monitors of other consumers on the same connection stay.
+prune_orphans(Pid, ConsumerId, S) ->
+    Orphans = maps:get(orphans, S, []),
+    {Keep, Drop} = lists:partition(
+                     fun({_Ref, Owner, Id}) ->
+                             not (Owner =:= Pid andalso Id =:= ConsumerId)
+                     end, Orphans),
+    lists:foreach(fun({Ref, _Owner, _Id}) -> erlang:demonitor(Ref, [flush]) end,
+                  Drop),
+    S#{orphans := Keep}.
+
+drop_orphan(Ref, S) ->
+    Orphans = [O || O = {R, _Pid, _Id} <- maps:get(orphans, S, []), R =/= Ref],
+    S#{orphans := Orphans}.
+
+%% The subscription itself is going away: its orphan monitors have nothing
+%% left to protect, so release them instead of holding refs on connections
+%% that may live much longer than the subscription.
+demonitor_orphans(S) ->
+    lists:foreach(fun({Ref, _Pid, _Id}) -> erlang:demonitor(Ref, [flush]) end,
+                  maps:get(orphans, S)),
+    ok.
 
 %%%_* Queue helpers -------------------------------------------------------
 

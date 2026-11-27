@@ -44,6 +44,7 @@ all() ->
      redelivery_after_close,
      two_subscriptions_each_receive,
      explicit_producer_name,
+     seek_replays_from_latest_acked,
      compression_is_refused].
 
 %%%_* CT scaffolding -----------------------------------------------------------
@@ -149,6 +150,8 @@ redelivery_after_close(Config) -> run_case(redelivery_after_close, Config).
 two_subscriptions_each_receive(Config) ->
     run_case(two_subscriptions_each_receive, Config).
 explicit_producer_name(Config) -> run_case(explicit_producer_name, Config).
+seek_replays_from_latest_acked(Config) ->
+    run_case(seek_replays_from_latest_acked, Config).
 compression_is_refused(Config) -> run_case(compression_is_refused, Config).
 
 run_case(Case, Config) ->

@@ -310,15 +310,17 @@ S5 用**官方 Pulsar Java Client 3.3.1** 实测 8/8 用例，已实现：Connec
 
 Pulsar 不构成独立 conformance 套件接入。落地动作是**扩展 `test/protocol-compatibility/pulsar/` 的官方 Java Client 实测脚本**，覆盖更多场景（更多订阅类型、batch 边界、seek 精度等），并以 `conformance_pulsar.rs` 为语义对照参考，不引入该 Rust 依赖。
 
-#### 6.3.1 已落地（2026-12-08）：`pulsar-client-go` 第二个客户端家族 11 例
+#### 6.3.1 已落地（2026-12-08）：`pulsar-client-go` 第二个客户端家族 12 例
 
-在 §6.2 的 Java 客户端 8 例之外，新增 `test/conformance/pulsar/external/`：用 **Apache 官方 `pulsar-client-go` v0.17.0**（依赖图钉死在 `go.mod`/`go.sum`，`GOPROXY=off` 离线可构建）驱动真实 ranch Pulsar listener，**11/11 PASS**，并随 `rebar3 ct` 自动发现。执行模型与 §4.3.1 / §5.3.1 一致：`pulsar_go_conformance_SUITE.erl` 每个 case 启一次真实内核 + 真实 listener（`port => 0`）+ 一个 Go 驱动进程（`--service-url` / `--case`，120 s 预算，stdout/stderr 全部进 CT 日志）；`go` 缺失或离线模块缓存满足不了钉死依赖图时整包 `{skip, _}`，`run.sh` 以退出码 2 表示 skip。
+在 §6.2 的 Java 客户端 8 例之外，新增 `test/conformance/pulsar/external/`：用 **Apache 官方 `pulsar-client-go` v0.17.0**（依赖图钉死在 `go.mod`/`go.sum`，`GOPROXY=off` 离线可构建）驱动真实 ranch Pulsar listener，**12/12 PASS**，并随 `rebar3 ct` 自动发现。执行模型与 §4.3.1 / §5.3.1 一致：`pulsar_go_conformance_SUITE.erl` 每个 case 启一次真实内核 + 真实 listener（`port => 0`）+ 一个 Go 驱动进程（`--service-url` / `--case`，120 s 预算，stdout/stderr 全部进 CT 日志）；`go` 缺失或离线模块缓存满足不了钉死依赖图时整包 `{skip, _}`，`run.sh` 以退出码 2 表示 skip。
 
-11 个 case（逐条对账 `docs/protocol-compatibility.md` §4.9）：`produce_consume`、`properties`、`key_roundtrip`、`batch_ten`、`single_message_batch_framing`、`delivery_order`、`ack_then_no_redelivery`、`redelivery_after_close`、`two_subscriptions_each_receive`、`explicit_producer_name`、`compression_is_refused`。
+12 个 case（逐条对账 `docs/protocol-compatibility.md` §4.9）：`produce_consume`、`properties`、`key_roundtrip`、`batch_ten`、`single_message_batch_framing`、`delivery_order`、`ack_then_no_redelivery`、`redelivery_after_close`、`two_subscriptions_each_receive`、`explicit_producer_name`、`seek_replays_from_latest_acked`、`compression_is_refused`。
 
 **这套件发现并已修复一个真实缺陷**：`pulsar-client-go` 默认对**单条**消息也做批封装（`num_messages_in_batch = 1` + `[metadata_size][SingleMessageMetadata][payload]`），旧 `pulsar_conn:split_records/3` 对 `NumMessages = 1` 原样存储，于是封装字节（含 SingleMessageMetadata）变成消息值，任何消费者读到的都是 `\x00\x00\x00\x16…`。修复为「仅在严格解析成功且整段被消费时拆包」，裸 payload 分支（只置计数、不用封装）保持不变；守卫在 `pulsar_conn_SUITE:single_message_batch_payload_is_unwrapped`（存储 + 投递）与本套件 `single_message_batch_framing`（客户端视角）。
 
-**边界如实**：这**不是** Apache Pulsar 官方 conformance 工具，**不是**标准符合性认证，也**不替代** Java 客户端 8 例与 `apps/broker_proto_pulsar/test/` 的帧级/负向语义；**seek 未纳入**——`pulsar-client-go` 的派发器要求 seek 后 broker 走「关闭 consumer → 客户端重连重订阅」的握手才会恢复派发，本适配器是原地重投，Java 客户端接受而 Go 客户端持续跳过，已作为真实差异记入 `docs/todo.md`「当前真缺口」#10；压缩 case 只断言「6 s 窗口内从未成功」（Go 客户端对 `SEND_ERROR` 走重试而不把错误抛给调用方）。
+**SEEK 的真实修复（缺口 #10 结案）**：`pulsar-client-go` 的派发器在 Seek 后置 `isSeeking` 并暂停派发，只在 `reconnectToBroker` 清除；旧适配器原地重投，实测失败形态为 `replay receive 0: context deadline exceeded`。适配器改为 Pulsar 的真实握手：SEEK 成功后重置 cursor、把发起 SEEK 的 consumer 从订阅上摘除（订阅与 cursor 保留，非 durable 订阅靠孤儿 monitor 兜底清理），先回 SUCCESS 再发 `CommandCloseConsumer`（type 16），客户端重连并以同一 consumer id 重订阅后从 seeked 位置继续派发。`seek_replays_from_latest_acked` 因此由红转绿；Java `pulsar-seek` 在同一修改后复跑仍绿（8/8）。case 注释记录了两个客户端细节：`EarliestMessageID()` 的 partition -1 被非分区 consumer 拒绝，故 seek 目标是实际首条记录 ID；默认 `StartMessageIDInclusive=false` 会丢弃 seek 目标，故该 case 以 inclusive 订阅观察重放。
+
+**边界如实**：这**不是** Apache Pulsar 官方 conformance 工具，**不是**标准符合性认证，也**不替代** Java 客户端 8 例与 `apps/broker_proto_pulsar/test/` 的帧级/负向语义；seek case 只覆盖 exclusive consumer + durable 订阅的「ack 后回放」；压缩 case 只断言「6 s 窗口内从未成功」（Go 客户端对 `SEND_ERROR` 走重试而不把错误抛给调用方）。
 
 ---
 

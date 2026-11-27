@@ -150,8 +150,18 @@ handle_info({seek_result, Worker, Result},
         {ok, _Generation, Registrations} ->
             case IsCurrent of
                 true ->
-                    send(pulsar_codec:encode_success(RequestId),
-                         update_seek_registrations(Topic, Sub, Registrations, St1));
+                    %% The registry detached this consumer and kept the
+                    %% subscription cursor at the seeked position. Tell the
+                    %% client to drop the consumer and resubscribe: that is the
+                    %% Pulsar SEEK handshake (pulsar-client-go only clears its
+                    %% dispatch pause on the reconnect that follows
+                    %% CommandCloseConsumer). SUCCESS comes first so the pending
+                    %% seek request completes before the close.
+                    St2 = update_seek_registrations(Topic, Sub, Registrations, St1),
+                    St3 = remove_consumer(ConsumerId, St2),
+                    {noreply, St4} = send(pulsar_codec:encode_success(RequestId), St3),
+                    send(pulsar_codec:encode_close_consumer(ConsumerId, RequestId),
+                         St4);
                 false ->
                     send(pulsar_codec:encode_success(RequestId), St1)
             end;
@@ -1050,6 +1060,13 @@ update_seek_registrations(Topic, Sub, Registrations,
                            end
                    end, Consumers),
     St#st{consumers = Consumers1}.
+
+%% A successful SEEK detaches the consumer: the registry dropped it and kept
+%% the subscription, so the connection must forget it too (its registration is
+%% stale and the client is about to resubscribe with the same id).
+remove_consumer(ConsumerId, #st{consumers = Consumers} = St) ->
+    St#st{consumers = maps:filter(fun({Id, _Req}, _V) -> Id =/= ConsumerId end,
+                                  Consumers)}.
 
 unsubscribe(ConsumerId, RequestId, St) ->
     case find_consumer(ConsumerId, St) of

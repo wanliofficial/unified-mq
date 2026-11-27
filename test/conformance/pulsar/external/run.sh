@@ -28,6 +28,7 @@ CASES=(
   redelivery_after_close
   two_subscriptions_each_receive
   explicit_producer_name
+  seek_replays_from_latest_acked
   compression_is_refused
 )
 if [ -n "$ONLY" ]; then

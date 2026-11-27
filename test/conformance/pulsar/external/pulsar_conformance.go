@@ -39,6 +39,7 @@ var registry = []struct {
 	{"redelivery_after_close", redeliveryAfterClose},
 	{"two_subscriptions_each_receive", twoSubscriptionsEachReceive},
 	{"explicit_producer_name", explicitProducerName},
+	{"seek_replays_from_latest_acked", seekReplaysFromLatestAcked},
 	{"compression_is_refused", compressionIsRefused},
 }
 
@@ -528,6 +529,92 @@ func explicitProducerName(addr string) (string, error) {
 	}
 	cons.Ack(m)
 	return fmt.Sprintf(`{"producer_name":%q}`, name), nil
+}
+
+// seekReplaysFromLatestAcked is the Go side of the documented SEEK contract.
+// The client sends `CommandSeek`; the broker resets the durable subscription
+// cursor, answers SUCCESS and then sends `CommandCloseConsumer`, and the client
+// resubscribes. pulsar-client-go is strict about that handshake: on Seek it
+// pauses dispatch and only clears the pause in reconnectToBroker, so a broker
+// that replays in-band on the same consumer leaves this client waiting
+// forever.
+//
+// Two client details shape the assertions:
+//   - `EarliestMessageID()' carries partition index -1 and this client rejects
+//     it on a non-partitioned consumer, so the seek target is the first record
+//     actually received.
+//   - with the default `StartMessageIDInclusive = false' the client discards
+//     the seek target itself after the reconnect. The case asks for inclusive
+//     start so the broker's replay is observable from the target record.
+func seekReplaysFromLatestAcked(addr string) (string, error) {
+	ctx, cancel := ctxFor(40 * time.Second)
+	defer cancel()
+	c, err := client(addr)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+
+	topic := unique("conformance-seek")
+	p, err := c.CreateProducer(pulsar.ProducerOptions{Topic: topic})
+	if err != nil {
+		return "", fmt.Errorf("create producer: %w", err)
+	}
+	const n = 3
+	for i := 0; i < n; i++ {
+		if _, err := p.Send(ctx, &pulsar.ProducerMessage{
+			Payload: []byte(fmt.Sprintf("s%d", i)),
+		}); err != nil {
+			p.Close()
+			return "", fmt.Errorf("send %d: %w", i, err)
+		}
+	}
+	p.Close()
+
+	cons, err := c.Subscribe(pulsar.ConsumerOptions{
+		Topic:                       topic,
+		SubscriptionName:            "sub",
+		Type:                        pulsar.Exclusive,
+		SubscriptionInitialPosition: pulsar.SubscriptionPositionEarliest,
+		StartMessageIDInclusive:     true,
+	})
+	if err != nil {
+		return "", fmt.Errorf("subscribe: %w", err)
+	}
+	defer cons.Close()
+
+	receiveAll := func(phase string) (*pulsar.Message, error) {
+		var first *pulsar.Message
+		for i := 0; i < n; i++ {
+			m, err := receiveOne(ctx, cons)
+			if err != nil {
+				return nil, fmt.Errorf("%s receive %d: %w", phase, i, err)
+			}
+			if want := fmt.Sprintf("s%d", i); string(m.Payload()) != want {
+				return nil, fmt.Errorf("%s record %d = %q, want %q", phase, i, m.Payload(), want)
+			}
+			cons.Ack(m)
+			if i == 0 {
+				first = &m
+			}
+		}
+		return first, nil
+	}
+	first, err := receiveAll("first")
+	if err != nil {
+		return "", err
+	}
+	if first == nil {
+		return "", errors.New("no first record received")
+	}
+
+	if err := cons.Seek((*first).ID()); err != nil {
+		return "", fmt.Errorf("seek: %w", err)
+	}
+	if _, err := receiveAll("replay"); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`{"replayed":%d,"after_seek":true}`, n), nil
 }
 
 // compressionIsRefused pins the documented boundary: the adapter has no

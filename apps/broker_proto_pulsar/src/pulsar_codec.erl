@@ -16,6 +16,7 @@
          encode_connected/2, encode_partitioned_metadata_response/2,
          encode_lookup_response/3, encode_producer_success/3,
          encode_send_receipt/4, encode_success/1, encode_error/3,
+         encode_close_consumer/2,
          encode_message/4, encode_pong/0,
          encode_last_message_id_response/2, encode_ack_response/2,
          encode_ack_response_error/4,
@@ -549,6 +550,16 @@ encode_error(RequestId, Code, Message) ->
     frame(?ERROR, enc_msg(14, [enc_varint(1, RequestId),
                                enc_varint(2, Code),
                                enc_str(3, Message)])).
+
+%% @doc Broker-initiated consumer close (Pulsar `CommandCloseConsumer', type
+%% 16). The server sends this after a successful SEEK: the client drops the
+%% consumer and resubscribes from the seeked position. The command is exactly
+%% `consumer_id' (1) + `request_id' (2); unlike `CommandCloseProducer' it has
+%% no assigned-broker URL field, so the client reconnects here.
+encode_close_consumer(ConsumerId, RequestId) ->
+    frame(?CLOSE_CONSUMER,
+          enc_msg(16, [enc_varint(1, ConsumerId),
+                       enc_varint(2, RequestId)])).
 
 encode_message(ConsumerId, EntryId, RedeliveryCount, Payload) ->
     B = base(?MESSAGE,

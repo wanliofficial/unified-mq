@@ -48,11 +48,14 @@ test/conformance/pulsar/external/run.sh 127.0.0.1 <port> [case]
 
 Exit code 2 means skip (toolchain or offline module cache absent).
 
-## Known divergence
+## SEEK semantics (shared with the Go suite)
 
-`pulsar-client-go` seek is not covered. Its dispatcher sets `isSeeking` on
-`Seek` and only clears it in `reconnectToBroker`, i.e. it requires the
-"close consumer → client reconnect/resubscribe" handshake. This adapter replays
-in-band on the same consumer, which the Java client accepts but the Go client
-skips. Recorded as a real gap in `docs/todo.md` and
-`docs/protocol-compatibility.md` §4.9 (known limitation 7).
+`pulsar-client-go` sets `isSeeking` on `Seek` and only clears it in
+`reconnectToBroker`, i.e. it requires the "close consumer → client
+reconnect/resubscribe" handshake. The adapter now implements exactly that: a
+successful SEEK resets the subscription cursor, detaches the requesting consumer
+(the subscription and its cursor survive), replies `SUCCESS` and then sends
+`CommandCloseConsumer`; the client resubscribes with the same consumer id and
+delivery resumes at the seeked position. The Java `pulsar-seek` case and the Go
+`seek_replays_from_latest_acked` case both exercise this path. See
+`docs/protocol-compatibility.md` §4.9.
