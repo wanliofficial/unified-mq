@@ -283,8 +283,6 @@ handle_call({seek, Tenant, Topic, Sub, ConsumerId, EntryId,
                                     erlang:send_after(2000, self(), {seek_barrier_timeout, Barrier}),
                                     Wait = #{from => From, pids => Pids,
                                              reply => {ok, Generation, Registrations},
-                                             registration => Registrations,
-                                             generation => Generation,
                                              key => Key},
                                     {noreply, St#st{subs = (Subs#{Key := S1}),
                                                     seek_waits = (Waits#{Barrier => Wait})}};
@@ -324,6 +322,29 @@ cancel_seek_waits(Key, Waits) ->
               maps:put(Barrier, Wait, Acc)
       end, #{}, Waits).
 
+prune_seek_pid(Pid, Waits, Count) ->
+    maps:fold(
+      fun(Barrier, #{pids := Pids} = Wait, Acc) ->
+              case maps:find(Pid, Pids) of
+                  error ->
+                      Acc#{Barrier => Wait};
+                  {ok, Pending} ->
+                      Rest = case Count of
+                                 all -> #{};
+                                 _ when Pending =< Count -> #{};
+                                 _ -> Pids#{Pid := Pending - Count}
+                             end,
+                      case map_size(Rest) of
+                          0 ->
+                              gen_server:reply(maps:get(from, Wait),
+                                               maps:get(reply, Wait)),
+                              Acc;
+                          _ ->
+                              Acc#{Barrier => Wait#{pids := Rest}}
+                      end
+              end
+      end, #{}, Waits).
+
 handle_info({pulsar_registration_applied, Barrier, Pid},
             #st{seek_waits = Waits} = St) ->
     case maps:find(Barrier, Waits) of
@@ -345,8 +366,8 @@ handle_info({pulsar_registration_applied, Barrier, Pid},
     end;
 handle_info({seek_barrier_timeout, Barrier}, #st{seek_waits = Waits} = St) ->
     case maps:take(Barrier, Waits) of
-        {#{from := From, registration := Registration, generation := Generation}, Waits1} ->
-            gen_server:reply(From, {error, 5, Generation, Registration}),
+        {#{from := From, reply := Reply}, Waits1} ->
+            gen_server:reply(From, Reply),
             {noreply, St#st{seek_waits = Waits1}};
         error ->
             {noreply, St}
@@ -358,7 +379,8 @@ handle_info(sweep, #st{subs = Subs, sweep_after = After} = St) ->
     schedule_sweep(),
     {noreply, St#st{subs = Subs1, sweep_after = After1}};
 handle_info({'DOWN', _Ref, process, Pid, _Reason},
-            #st{subs = Subs, identity_bytes = IdentityBytes} = St) ->
+            #st{subs = Subs, identity_bytes = IdentityBytes,
+                seek_waits = Waits} = St) ->
     Subs1 = maps:fold(
               fun(Key, S0, Acc) ->
                       S1 = drop_pid(S0, Pid),
@@ -372,7 +394,8 @@ handle_info({'DOWN', _Ref, process, Pid, _Reason},
                               {Key = {_Tenant, Topic, Sub}, _S} <- maps:to_list(Subs),
                               not maps:is_key(Key, Subs1)]),
     {noreply, St#st{subs = Subs1,
-                    identity_bytes = IdentityBytes - RemovedBytes}};
+                    identity_bytes = IdentityBytes - RemovedBytes,
+                    seek_waits = prune_seek_pid(Pid, Waits, all)}};
 handle_info(_Other, St) ->
     {noreply, St}.
 
@@ -856,13 +879,22 @@ do_close_consumer(Tenant, Topic, Sub, ConsumerId, St) ->
             St;
         {ok, S} ->
             S1 = close_consumer_state(S, ConsumerId),
+            Waits1 = case maps:find(ConsumerId, maps:get(consumers, S)) of
+                         {ok, Info} ->
+                             prune_seek_pid(maps:get(pid, Info),
+                                            St#st.seek_waits, 1);
+                         error ->
+                             St#st.seek_waits
+                     end,
             Subs = St#st.subs,
             case map_size(maps:get(consumers, S1)) =:= 0 andalso
                  maps:get(durable, S1) =:= false of
                 true -> St#st{subs = (maps:remove(Key, Subs)),
                                identity_bytes = St#st.identity_bytes -
-                                                 subscription_identity_bytes(Topic, Sub)};
-                false -> St#st{subs = (Subs#{Key := S1})}
+                                                 subscription_identity_bytes(Topic, Sub),
+                               seek_waits = Waits1};
+                false -> St#st{subs = (Subs#{Key := S1}),
+                                seek_waits = Waits1}
             end
     end.
 

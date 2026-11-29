@@ -116,7 +116,9 @@ all() ->
      shared_seek_rotates_every_consumer_registration,
      shared_seek_waits_for_every_connection_registration,
      concurrent_shared_seeks_do_not_circular_wait,
-     seek_timeout_keeps_the_local_registration_synchronized,
+     seek_timeout_reports_the_committed_seek,
+    seek_barrier_prunes_a_departed_connection,
+    seek_barrier_prunes_a_closed_consumer,
      negative_ack_without_ids_redelivers_all_pending,
      stale_ack_deadline_does_not_block_newer_expiration,
      ack_prunes_deadline_tombstones,
@@ -1686,7 +1688,7 @@ concurrent_shared_seeks_do_not_circular_wait(Config) ->
     end,
     ok.
 
-seek_timeout_keeps_the_local_registration_synchronized(Config) ->
+seek_timeout_reports_the_committed_seek(Config) ->
     A = connect(Config),
     B = connect(Config),
     connect_ok(A),
@@ -1703,12 +1705,62 @@ seek_timeout_keeps_the_local_registration_synchronized(Config) ->
     try
         send_simple(A, command(28, 28, [varint(1, 10), varint(2, 92),
                                         msg(3, message_id(0))])),
-        #{type := error, request_id := 92, error := 5} = recv(A)
+        #{type := success, request_id := 92} = recv(A)
     after
         ok = sys:resume(BConn)
     end,
     send_simple(B, command(16, 16, [varint(1, 11), varint(2, 93)])),
     #{type := success, request_id := 93} = recv(B),
+    flow(A, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(A)),
+    ok.
+
+seek_barrier_prunes_a_departed_connection(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.departed">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    send_one(A, 1, 0, <<"m0">>),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    ok = sys:suspend(BConn),
+    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 96),
+                                    msg(3, message_id(0))])),
+    ok = wait_seek_participant(BConn, 100),
+    exit(BConn, kill),
+    #{type := success, request_id := 96} = recv(A),
+    flow(A, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(A)),
+    ok.
+
+seek_barrier_prunes_a_closed_consumer(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.closed">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    send_one(A, 1, 0, <<"m0">>),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    ok = sys:suspend(BConn),
+    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 97),
+                                    msg(3, message_id(0))])),
+    ok = wait_seek_participant(BConn, 100),
+    {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers1 = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs1)),
+    #{registration := Registration} = maps:get(11, Consumers1),
+    ok = pulsar_subscriptions:close_consumer(<<"t0">>, Topic, <<"s">>, 11,
+                                             Registration, BConn),
+    #{type := success, request_id := 97} = recv(A),
     flow(A, 10, 1),
     ?assertEqual({0, <<"m0">>}, recv_message(A)),
     ok.
@@ -2638,6 +2690,15 @@ wait_seek_worker(Conn, N) when N > 0 ->
         _ -> timer:sleep(20), wait_seek_worker(Conn, N - 1)
     end;
 wait_seek_worker(_Conn, 0) -> error(seek_worker_timeout).
+
+wait_seek_participant(Pid, N) when N > 0 ->
+    {st, _Subs, _IdentityBytes, _After, Waits} = sys:get_state(pulsar_subscriptions),
+    case lists:any(fun(#{pids := Pids}) -> maps:is_key(Pid, Pids) end,
+                   maps:values(Waits)) of
+        true -> ok;
+        false -> timer:sleep(20), wait_seek_participant(Pid, N - 1)
+    end;
+wait_seek_participant(_Pid, 0) -> error(seek_participant_timeout).
 
 stale_seek_registration_cannot_overwrite_reused_consumer_id(Config) ->
     C = connect(Config),
