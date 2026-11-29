@@ -23,6 +23,7 @@ all() ->
      payload_checksum_detects_corruption,
      payload_without_magic,
      batch_payload_roundtrip,
+     batch_message_with_empty_payload,
      message_metadata_roundtrip,
      simple_metadata_roundtrip,
      connected_frame].
@@ -201,6 +202,42 @@ batch_payload_roundtrip(_Config) ->
     ?assertEqual(<<"bb">>, Payload2),
     ?assertEqual(1, maps:get(payload_size, Single1)),
     ?assertEqual(2, maps:get(payload_size, Single2)),
+    ok.
+
+%% A batch message with a zero-byte body is legal: the single metadata's
+%% payload_size is 0, so after the metadata there are no payload bytes. The
+%% split <<Payload:PSize/binary, Rest/binary>> must yield an empty Payload
+%% and leave the following message's [meta_size] header intact in Rest. The
+%% batch case above only carries non-empty single payloads; an empty one
+%% inside a batch was untested (it is the batch-level analogue of the
+%% empty-payload-body case, but here the boundary is the per-message split,
+%% not the outer payload section).
+batch_message_with_empty_payload(_Config) ->
+    One = single(<<>>, 1, 0),           %% zero-byte message body
+    Two = single(<<"bb">>, 2, 2),
+    Meta = pulsar_codec:encode_message_metadata(
+             #{num_messages_in_batch => 2, uncompressed_size => 2}),
+    Frame = iolist_to_binary(
+              pulsar_codec:encode_payload_frame(
+                command(6, 6, [varint(1, 1), varint(3, 2)]),
+                Meta, <<One/binary, Two/binary>>)),
+    <<CmdSize:32/signed, Rest/binary>> = Frame,
+    <<_Cmd:CmdSize/binary, Payload/binary>> = Rest,
+    {ok, Outer, Batch} = pulsar_codec:decode_payload(Payload),
+    ?assertEqual(2, maps:get(num_messages_in_batch, Outer)),
+    <<S1:32/signed, R1/binary>> = Batch,
+    <<M1:S1/binary, P1/binary>> = R1,
+    Single1 = pulsar_codec:decode_single_metadata(M1),
+    ?assertEqual(0, maps:get(payload_size, Single1)),
+    PSize1 = maps:get(payload_size, Single1),
+    <<Payload1:PSize1/binary, R2/binary>> = P1,
+    ?assertEqual(<<>>, Payload1),
+    %% The empty first message must not eat into the second's header.
+    <<S2:32/signed, R3/binary>> = R2,
+    <<M2:S2/binary, Payload2/binary>> = R3,
+    Single2 = pulsar_codec:decode_single_metadata(M2),
+    ?assertEqual(2, maps:get(payload_size, Single2)),
+    ?assertEqual(<<"bb">>, Payload2),
     ok.
 
 message_metadata_roundtrip(_Config) ->
