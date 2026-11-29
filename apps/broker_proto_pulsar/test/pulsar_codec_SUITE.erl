@@ -15,6 +15,7 @@ all() ->
      connect_decodes,
      producer_decodes,
      subscribe_decodes,
+     subscribe_java_client_fields_decode,
      send_decodes,
      ack_decodes,
      ack_response_decodes,
@@ -98,6 +99,24 @@ subscribe_decodes(_Config) ->
     ?assertEqual(shared, maps:get(sub_type, Decoded)),
     ?assertEqual(9, maps:get(consumer_id, Decoded)),
     ?assertEqual(false, maps:get(durable, Decoded)),
+    ?assertEqual(earliest, maps:get(initial_position, Decoded)),
+    ok.
+
+subscribe_java_client_fields_decode(_Config) ->
+    Cmd = command(4, 4, [str(1, <<"compat-pubsub">>),
+                         str(2, <<"compat-sub">>),
+                         varint(3, 0),
+                         varint(4, 0),
+                         varint(5, 2985185701974182917),
+                         str(6, <<"f8e23">>),
+                         varint(8, 1),
+                         varint(11, 0),
+                         varint(13, 1),
+                         varint(15, 1),
+                         varint(19, 0)]),
+    {ok, Decoded, <<>>} = pulsar_codec:decode_frame(Cmd),
+    ?assertEqual(subscribe, maps:get(type, Decoded)),
+    ?assertEqual(exclusive, maps:get(sub_type, Decoded)),
     ?assertEqual(earliest, maps:get(initial_position, Decoded)),
     ok.
 

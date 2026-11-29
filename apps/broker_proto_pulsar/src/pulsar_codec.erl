@@ -176,8 +176,8 @@ typed(Schema, Fields, Decoder) ->
 connect_schema() -> {[2, 4], [1, 3, 5]}.
 connected_schema() -> {[2, 3, 4], [1]}.
 subscribe_schema() ->
-    {[3, 4, 5, 7, 8, 11, 13, 14],
-     [1, 2, 6, 9, 10, 12, 15, 16]}.
+    {[3, 4, 5, 7, 8, 11, 13, 14, 15],
+     [1, 2, 6, 9, 10, 12, 16]}.
 producer_schema() -> {[2, 3], [1, 4]}.
 send_schema() -> {[1, 2, 3, 4, 5, 6], []}.
 send_receipt_schema() -> {[1, 2, 4], [3]}.

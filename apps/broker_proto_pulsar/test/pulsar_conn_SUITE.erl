@@ -2920,9 +2920,14 @@ shared_unsubscribe_cancels_a_rotated_seek(Config) ->
     {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
     AConn = maps:get(pid, maps:get(10, maps:get(consumers,
                            maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
+    BConn = maps:get(pid, maps:get(11, maps:get(consumers,
+                           maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
+    BRegistration = maps:get(registration, maps:get(11, maps:get(consumers,
+                                    maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
     send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
                                     msg(3, message_id(0))])),
     wait_seek_registration(AConn, 10, Topic),
+    wait_registration_changed(BConn, 11, Topic, BRegistration),
     send_simple(B, command(12, 12, [varint(1, 11), varint(2, 75)])),
     #{type := success, request_id := 75} = recv(B),
     send_simple(A, command(18, 18, [])),
@@ -2964,6 +2969,18 @@ wait_seek_registration(Conn, ConsumerId, Topic, N) ->
         {Topic, _, {seek_pending, _, _}} -> timer:sleep(20), wait_seek_registration(Conn, ConsumerId, Topic, N - 1);
         {Topic, _, _Registration} -> ok;
         _ -> timer:sleep(20), wait_seek_registration(Conn, ConsumerId, Topic, N - 1)
+    end.
+
+wait_registration_changed(Conn, ConsumerId, Topic, Previous) ->
+    wait_registration_changed(Conn, ConsumerId, Topic, Previous, 100).
+wait_registration_changed(_Conn, _ConsumerId, _Topic, _Previous, 0) ->
+    error(registration_change_timeout);
+wait_registration_changed(Conn, ConsumerId, Topic, Previous, N) ->
+    Consumers = element(11, sys:get_state(Conn)),
+    case maps:get({ConsumerId, 2}, Consumers, undefined) of
+        {Topic, _, Registration} when Registration =/= Previous -> ok;
+        _ -> timer:sleep(20),
+             wait_registration_changed(Conn, ConsumerId, Topic, Previous, N - 1)
     end.
 
 redelivery_count_increases(Config) ->
