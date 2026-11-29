@@ -19,6 +19,7 @@ all() ->
      ack_decodes,
      seek_decodes,
      payload_roundtrip,
+     empty_payload_roundtrip,
      payload_checksum_detects_corruption,
      payload_without_magic,
      batch_payload_roundtrip,
@@ -129,6 +130,25 @@ payload_roundtrip(_Config) ->
     ?assertEqual(1700000000000, maps:get(publish_time, Meta2)),
     ?assertEqual([{<<"k">>, <<"v">>}], maps:get(properties, Meta2)),
     ?assertEqual(<<"key">>, maps:get(partition_key, Meta2)),
+    ok.
+
+%% A zero-byte message body is a legal payload: encode_payload_frame/3 wraps
+%% the metadata + magic + crc32c with NO payload bytes, and decode_payload/1
+%% must hand back an empty binary (not crash, not treat it as a missing
+%% checksum). The payload cases above all carry a non-empty body (<<"hello">>,
+%% <<"data">>, <<"raw">>); the empty-body path was only exercised at the
+%% command-frame level, never through the checksummed payload section.
+empty_payload_roundtrip(_Config) ->
+    Meta = pulsar_codec:encode_message_metadata(#{sequence_id => 7}),
+    Frame = iolist_to_binary(
+              pulsar_codec:encode_payload_frame(
+                command(6, 6, enc_fields([varint(1, 1), varint(2, 7)])),
+                Meta, <<>>)),
+    <<CmdSize:32/signed, Rest/binary>> = Frame,
+    <<_Cmd:CmdSize/binary, Payload/binary>> = Rest,
+    {ok, Meta2, Body} = pulsar_codec:decode_payload(Payload),
+    ?assertEqual(7, maps:get(sequence_id, Meta2)),
+    ?assertEqual(<<>>, Body),
     ok.
 
 payload_checksum_detects_corruption(_Config) ->
