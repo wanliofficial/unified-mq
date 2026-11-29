@@ -1095,8 +1095,20 @@ consumer_current(Ref, Generation) ->
 
 retire_consumer(Channel, Tag, St) ->
     Ch = ch(Channel, St),
-    clear_no_local(Channel, Tag,
-                   put_ch(Channel, Ch#ch{consumers = maps:remove(Tag, Ch#ch.consumers)}, St)).
+    case maps:take(Tag, Ch#ch.consumers) of
+        {#{ref := Ref, queue := Queue, generation := Generation}, Consumers} ->
+            Args = <<(amqp_codec:encode_shortstr(Tag))/binary, 0:8>>,
+            St1 = clear_no_local(
+                    Channel, Tag,
+                    put_ch(Channel, Ch#ch{consumers = Consumers},
+                           St#st{deleted_refs = (St#st.deleted_refs)#{Queue => Generation}})),
+            St2 = send_method(Channel, 60, 30, Args, St1),
+            ok = amqp_topo:unregister_consumer(self(), Channel, Tag),
+            maybe_leave_subscription(Ref, St2),
+            St2;
+        error ->
+            St
+    end.
 
 clear_no_local(Channel, Tag, St) ->
     Remaining = maps:filter(

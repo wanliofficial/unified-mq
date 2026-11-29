@@ -102,6 +102,7 @@ all() ->
      queue_generation_fences_stale_requeue,
      local_queue_generation_fences_stale_ack,
      stale_consumer_cannot_rejoin_recreated_queue,
+     stale_consumer_retirement_sends_basic_cancel,
      queue_delete_cancels_consumers_before_recreation,
      exchange_redeclare_checks_durable_and_other_flags,
      exchange_delete_if_unused_checks_bindings,
@@ -1723,6 +1724,24 @@ stale_consumer_cannot_rejoin_recreated_queue(Config) ->
         ?assertEqual(<<"fresh">>, maps:get(consumer_tag, New)),
         close(R5),
         close(C5),
+        ok
+    after
+        ok = application:set_env(broker_proto_amqp, poll_ms, 25)
+    end.
+
+stale_consumer_retirement_sends_basic_cancel(Config) ->
+    ok = application:set_env(broker_proto_amqp, poll_ms, 10),
+    try
+        Queue = <<"ct.stale.consumer.cancel">>,
+        C0 = open_channel(connect(Config), 1),
+        {_, C1} = declare_queue(C0, 1, Queue),
+        {_, C2} = consume(C1, 1, Queue, <<"retired">>, false),
+        ok = broker_subscription:delete_queue(Queue, <<"t0">>),
+        {1, 60, 30, Args, C3} = recv_method(C2),
+        {Tag, Rest} = amqp_codec:get_shortstr(Args),
+        ?assertEqual(<<"retired">>, Tag),
+        ?assertEqual(<<0>>, Rest),
+        close(C3),
         ok
     after
         ok = application:set_env(broker_proto_amqp, poll_ms, 25)
