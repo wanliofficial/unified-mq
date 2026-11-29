@@ -482,7 +482,23 @@
         num_acceptors => 10,
         max_connections => 1024}
     ]},
-    {advertised_host, <<"127.0.0.1">>}
+    {advertised_host, <<"127.0.0.1">>},
+    {handshake_timeout_ms, 5000},
+    {idle_timeout_ms, 30000},
+    {ack_timeout_ms, 30000},
+    {max_producers_per_connection, 1024},
+    {max_producer_identity_bytes, 1048576},
+    {max_consumers_per_connection, 1024},
+    {max_consumer_identity_bytes, 1048576},
+    {max_subscriptions, 10000},
+    {max_subscription_identity_bytes, 16777216},
+    {max_batch_messages, 10000},
+    {max_flow_permits, 10000},
+    {delivery_budget, 256},
+    {sweep_interval_ms, 20},
+    {max_deliveries_per_sweep, 1024},
+    {max_scanned_per_sweep, 1024},
+    {max_expirations_per_sweep, 1024}
   ]},
 
   {broker_proto_nats, [

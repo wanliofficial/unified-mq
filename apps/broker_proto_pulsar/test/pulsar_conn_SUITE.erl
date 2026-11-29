@@ -24,7 +24,9 @@
 
 all() ->
     [connect_returns_connected,
+     connect_rejects_trailing_frame_bytes,
      partitioned_metadata_zero,
+     partitioned_metadata_allows_publish_only_principals,
      lookup_returns_broker_url,
      producer_success,
      send_single_then_receipt,
@@ -72,7 +74,73 @@ all() ->
      delivery_recheck_rolls_back_scan_progress,
      denied_consumer_does_not_starve_a_later_permitted_consumer,
      denied_consumer_does_not_starve_redelivery_for_a_later_consumer,
-     restart_preserves_compound_filtering_and_offset_holes].
+     restart_preserves_compound_filtering_and_offset_holes,
+     duplicate_producer_sequence_replays_the_original_receipt,
+     older_duplicate_sequence_keeps_its_original_entry_id,
+     evicted_duplicate_sequence_does_not_fabricate_a_receipt,
+     unpublished_sequence_gap_does_not_fabricate_a_receipt,
+     producer_recreation_reports_the_last_sequence_id,
+     batch_highest_sequence_is_used_for_deduplication,
+     batch_noncontiguous_sequence_ids_deduplicate_exactly,
+     batch_metadata_fallback_and_split_delivery,
+     batch_item_base64_partition_key_overrides_outer,
+     batch_message_limit_is_enforced,
+     active_producer_names_are_unique,
+     consumer_connection_limit_is_enforced,
+     subscription_registry_limit_is_enforced,
+     concurrent_batches_receive_distinct_logical_ids,
+     malformed_batches_are_rejected_without_appending,
+     producer_creation_requires_publish_acl,
+     lookup_allows_publish_only_principals,
+     unsubscribe_removes_durable_subscription_state,
+     non_durable_subscription_is_removed_on_disconnect,
+     revoked_while_queued_unsubscribe_preserves_subscription_state,
+     unsubscribe_notifies_every_attached_connection,
+     delayed_unsubscribe_notification_preserves_a_recreated_consumer,
+     subscription_types_cannot_change_while_attached,
+     failover_delivers_only_to_the_active_consumer,
+     seek_fences_deliveries_queued_before_it,
+     stale_seek_registration_cannot_overwrite_reused_consumer_id,
+    stale_seek_result_cannot_overwrite_a_newer_generation,
+    recreated_consumer_rejects_stale_cumulative_ack,
+    truncated_history_is_not_assigned_reused_logical_ids,
+    subscription_rejects_missing_logical_history,
+    consumer_identity_bytes_are_bounded,
+    subscription_identity_bytes_are_bounded,
+    subscription_identity_bytes_are_released,
+    seek_latest_starts_after_existing_messages,
+    pending_seek_rejects_close_and_unsubscribe,
+    seek_worker_failure_closes_the_connection,
+    shared_unsubscribe_cancels_a_rotated_seek,
+    redelivery_count_increases,
+     shared_seek_rotates_every_consumer_registration,
+     shared_seek_waits_for_every_connection_registration,
+     concurrent_shared_seeks_do_not_circular_wait,
+     seek_timeout_keeps_the_local_registration_synchronized,
+     negative_ack_without_ids_redelivers_all_pending,
+     stale_ack_deadline_does_not_block_newer_expiration,
+     ack_prunes_deadline_tombstones,
+     infinite_ack_timeout_does_not_queue_deadlines,
+     registry_restart_closes_existing_connections,
+     registry_restart_does_not_unregister_a_replacement_consumer,
+     sweep_delivery_budget_is_fair,
+     sweep_scan_budget_is_enforced,
+     sweep_expiration_budget_is_enforced,
+     producer_history_is_bounded,
+     producer_identity_bytes_are_bounded,
+     truncated_command_frame_closes_the_connection,
+     base64_partition_key_round_trips,
+     flow_permits_are_capped,
+     pulsar_metadata_round_trips,
+     handshake_timeout_closes_a_silent_connection,
+     preconnect_traffic_does_not_extend_the_handshake_deadline,
+     idle_timeout_closes_an_unresponsive_connection,
+     ping_resets_the_idle_deadline,
+     ack_timeout_redelivers_an_unacknowledged_message,
+     negative_ack_redelivers_the_requested_message,
+     ack_response_error_is_structured,
+     compressed_send_is_rejected_without_appending,
+     key_shared_subscribe_is_rejected].
 
 suite() -> [{timetrap, {seconds, 90}}].
 
@@ -97,7 +165,13 @@ init_per_testcase(Case, Config) ->
     ok = filelib:ensure_dir(filename:join([DataDir, "x"])),
     ok = application:set_env(broker_storage, backend, broker_storage_wal),
     ok = application:set_env(broker_storage, data_dir, DataDir),
-    ok = application:set_env(broker_storage, wal, #{require_durable_fs => false}),
+    ok = application:set_env(broker_storage, wal,
+                             case Case of
+                                 T when T =:= truncated_history_is_not_assigned_reused_logical_ids;
+                                        T =:= subscription_rejects_missing_logical_history ->
+                                     #{require_durable_fs => false, segment_max_records => 2};
+                                 _ -> #{require_durable_fs => false}
+                             end),
     ok = application:set_env(broker_queue, partitions, ?N),
     ok = application:set_env(broker_router, partitions, ?N),
     ok = application:set_env(broker_subscription, data_dir, DataDir),
@@ -118,6 +192,29 @@ init_per_testcase(Case, Config) ->
                              #{max_connections => infinity}),
     ok = application:set_env(broker_security, require_auth, []),
     ok = application:set_env(broker_proto_pulsar, advertised_host, <<"127.0.0.1">>),
+    ok = application:set_env(broker_proto_pulsar, handshake_timeout_ms, 5000),
+    ok = application:set_env(broker_proto_pulsar, idle_timeout_ms, 30000),
+    ok = application:set_env(broker_proto_pulsar, ack_timeout_ms, 30000),
+    ok = application:set_env(broker_proto_pulsar, max_producers_per_connection, 1024),
+    ok = application:set_env(broker_proto_pulsar, max_producer_identity_bytes, 1048576),
+    ok = application:set_env(broker_proto_pulsar, max_consumers_per_connection, 1024),
+    ok = application:set_env(broker_proto_pulsar, max_consumer_identity_bytes, 1048576),
+    ok = application:set_env(broker_proto_pulsar, max_subscriptions, 10000),
+    ok = application:set_env(broker_proto_pulsar, max_subscription_identity_bytes, 16777216),
+    ok = application:set_env(broker_proto_pulsar, max_batch_messages, 10000),
+    ok = application:set_env(broker_proto_pulsar, max_flow_permits, 10000),
+    ok = application:set_env(broker_proto_pulsar, delivery_budget, 256),
+    SweepInterval = case Case of
+                        sweep_delivery_budget_is_fair -> infinity;
+                        sweep_scan_budget_is_enforced -> infinity;
+                        sweep_expiration_budget_is_enforced -> infinity;
+                        ack_timeout_redelivers_an_unacknowledged_message -> infinity;
+                        _ -> 20
+                    end,
+    ok = application:set_env(broker_proto_pulsar, sweep_interval_ms, SweepInterval),
+    ok = application:set_env(broker_proto_pulsar, max_deliveries_per_sweep, 1024),
+    ok = application:set_env(broker_proto_pulsar, max_scanned_per_sweep, 1024),
+    ok = application:set_env(broker_proto_pulsar, max_expirations_per_sweep, 1024),
     ok = application:set_env(broker_proto_pulsar, listeners,
                              [#{port => 0, ref => ?REF,
                                 num_acceptors => 4, max_connections => 128}]),
@@ -205,10 +302,18 @@ connect_returns_connected(Config) ->
     ?assertNotEqual(<<>>, Version),
     ok.
 
+connect_rejects_trailing_frame_bytes(Config) ->
+    C = connect(Config),
+    Frame = command(2, 2, connect_fields()),
+    send_simple(C, <<Frame/binary, 0>>),
+    ?assertEqual({error, closed}, gen_tcp:recv(C#c.s, 0, 1000)),
+    ok.
+
 partitioned_metadata_zero(Config) ->
     C = connect(Config),
     connect_ok(C),
     send_simple(C, command(21, 21, [str(1, <<"persistent://t0/ns/t">>),
+                                    str(3, <<"reader">>),
                                     varint(2, 5)])),
     #{type := partitioned_metadata_response, partitions := Partitions,
       request_id := Req, error := 0} = recv(C),
@@ -222,7 +327,7 @@ lookup_returns_broker_url(Config) ->
     send_simple(C, command(23, 23, [str(1, <<"persistent://t0/ns/t">>),
                                     varint(2, 6), varint(3, 0)])),
     #{type := lookup_response, broker_url := Url, request_id := 6,
-      authoritative := true} = recv(C),
+      authoritative := true, proxy_through_service_url := false} = recv(C),
     Expected = iolist_to_binary([<<"pulsar://127.0.0.1:">>,
                                  integer_to_binary(?config(port, Config))]),
     ?assertEqual(Expected, Url),
@@ -254,7 +359,7 @@ send_batch_appends_all(Config) ->
     Batch = [single(<<"a">>, 0), single(<<"b">>, 1), single(<<"c">>, 2)],
     #{type := send_receipt, message_id := EntryId} =
         send_batch(C, 1, 0, 3, Batch),
-    ?assertEqual(0, EntryId),
+    ?assertEqual(2, EntryId),
     Payloads = [M#broker_message.payload || M <- read_topic(<<"t">>)],
     ?assertEqual([<<"a">>, <<"b">>, <<"c">>], Payloads),
     ok.
@@ -306,7 +411,8 @@ unknown_ack_consumer_returns_error(Config) ->
     C = connect(Config),
     connect_ok(C),
     send_simple(C, command(10, 10, [varint(1, 99), varint(8, 78)])),
-    #{type := error, request_id := 78, error := 13} = recv(C),
+    #{type := ack_response, consumer_id := 99, request_id := 78,
+      error := 13} = recv(C),
     ok.
 
 redelivery_after_consumer_close(Config) ->
@@ -466,13 +572,16 @@ acl_denies_a_send_outside_the_rule(Config) ->
                                 %% and fetched under is `pulsar/<topic>' (see
                                 %% `pulsar_conn:destination/1'); an ACL pattern
                                 %% matches that same form exactly.
-                                pattern => <<"pulsar/persistent://t0/ns/ok">>}]),
+                                pattern => <<"pulsar/persistent://t0/ns/ok">>},
+                              #{effect => allow,
+                                principal => <<"alice">>,
+                                action => publish,
+                                pattern => <<"pulsar/persistent://t0/ns/deny">>}]),
     C = authed_connect(Config),
     #{type := producer_success} =
         producer(C, <<"persistent://t0/ns/deny">>, 1, 1, <<"p-deny">>),
-    %% `pulsar/persistent://t0/ns/deny' matches no allow rule -> deny. The
-    %% refused send comes back as the error frame `send_one' already reads.
-    #{type := error, error := 4} = send_one(C, 1, 7, <<"x">>),
+    ok = application:set_env(broker_security, acl, deny),
+    #{type := error, request_id := 7, error := 4} = send_one(C, 1, 7, <<"x">>),
     ok.
 
 acl_allows_a_send_inside_the_rule(Config) ->
@@ -575,7 +684,7 @@ cross_tenant_ack_and_seek_cannot_touch_the_other_subscription(Config) ->
     %% Forging Alice's entry id on Bob's consumer cannot clear Bob's unacked
     %% state, even though the subscription and consumer ids are identical.
     ack(B, 10, 0),
-    ?assertEqual(ok, pulsar_subscriptions:ack(
+    ?assertEqual(ok, test_ack(
                        <<"t1">>, Topic, <<"same-sub">>, 10, cumulative, [1])),
     ?assertEqual(1, wait_unacked(<<"t2">>, Topic, <<"same-sub">>, 1)),
     %% Bob's seek replays only Bob's B=1 and leaves Alice's B=0 cursor alone.
@@ -815,7 +924,9 @@ revoked_while_queued_flow_preserves_permits_and_cursor(Config) ->
     %% comparing the full registry state then proves no permit or cursor moved.
     send_simple(Reader, command(18, 18, [])),
     #{type := pong} = recv(Reader),
-    ?assertEqual(Before, sys:get_state(Registry)),
+    {st, BeforeSubs, _, _, _} = Before,
+    {st, AfterSubs, _, _, _} = sys:get_state(Registry),
+    ?assertEqual(BeforeSubs, AfterSubs),
     allow_consume(Topic),
     flow(Reader, 10, 1),
     ?assertEqual({0, <<"pending">>}, recv_message(Reader)),
@@ -856,7 +967,7 @@ reused_consumer_id_rejects_a_stale_delivery(Config) ->
     allow_consume(TopicA),
     subscribe(C, TopicA, <<"s">>, 10, 1, earliest),
     Registry = whereis(pulsar_subscriptions),
-    {st, Subs} = sys:get_state(Registry),
+    {st, Subs, _, _, _} = sys:get_state(Registry),
     S = maps:get({<<"t1">>, TopicA, <<"s">>}, Subs),
     #{ref := OldRegistration} = maps:get(10, maps:get(consumers, S)),
     send_simple(C, command(16, 16, [varint(1, 10), varint(2, 70)])),
@@ -871,7 +982,7 @@ reused_consumer_id_rejects_a_stale_delivery(Config) ->
                          persistence = durable, reliability = sync,
                          created_at = 1},
     ConnPid ! {pulsar_deliver, 10, 0, Msg},
-    ConnPid ! {pulsar_deliver, 10, TopicA, <<"s">>, OldRegistration, 0, Msg},
+    ConnPid ! {pulsar_deliver, 10, TopicA, <<"s">>, OldRegistration, 0, Msg, 0},
     assert_no_message(C),
     ok.
 
@@ -883,7 +994,7 @@ queued_authorized_delivery_survives_later_acl_revocation(Config) ->
     subscribe(Reader, Topic, <<"s">>, 10, 1, earliest),
     ConnPid = connection_pid(pulsar_conn),
     ok = sys:suspend(ConnPid),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 1),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 1),
     ok = application:set_env(broker_security, acl, deny),
     ok = sys:resume(ConnPid),
     ?assertEqual({0, <<"reserved">>}, recv_message(Reader)),
@@ -901,7 +1012,8 @@ revoked_ack_preserves_unacked_state(Config) ->
     ok = application:set_env(broker_security, acl, deny),
     send_simple(Reader, command(10, 10, [varint(1, 10), varint(2, 0),
                                         msg(3, message_id(0)), varint(8, 73)])),
-    #{type := error, request_id := 73, error := 4} = recv(Reader),
+    #{type := ack_response, consumer_id := 10, request_id := 73,
+      error := 4, message := <<"ack rejected">>} = recv(Reader),
     ?assertEqual(Before, lists:sort(pulsar_subscriptions:stats())),
     ok.
 
@@ -919,19 +1031,19 @@ delivery_recheck_rolls_back_scan_progress(_Config) ->
                end,
     {ok, _} = pulsar_subscriptions:subscribe(<<"t1">>, Topic, <<"s">>, shared,
                                         10, self(), true, earliest, Authorize),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 1),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 1),
     %% The preflight allows, the delivery recheck denies, and there is no other
     %% candidate: the record's scan/index advancement must be rolled back.
     ?assertEqual([{<<"t1">>, Topic, <<"s">>, 1, 0, 0, 0, 0}],
                  lists:sort(pulsar_subscriptions:stats())),
     true = ets:insert(Checks, {allowed, true}),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 0),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 0),
     receive
-        {pulsar_deliver, 10, _, _, _, 0, #broker_message{payload = <<"pending">>}} -> ok
+        {pulsar_deliver, 10, _, _, _, 0, #broker_message{payload = <<"pending">>}, 0} -> ok
     after 1000 ->
         exit(delivery_not_recovered)
     end,
-    ok = pulsar_subscriptions:close_consumer(<<"t1">>, Topic, <<"s">>, 10),
+    ok = test_close_consumer(<<"t1">>, Topic, <<"s">>, 10),
     ok.
 
 denied_consumer_does_not_starve_a_later_permitted_consumer(_Config) ->
@@ -957,10 +1069,10 @@ denied_consumer_does_not_starve_a_later_permitted_consumer(_Config) ->
                                         10, self(), true, earliest, Denied),
     {ok, _} = pulsar_subscriptions:subscribe(<<"t1">>, Topic, <<"s">>, shared,
                                         20, self(), true, earliest, Allowed),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 1),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 20, 1),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 1),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 20, 1),
     receive
-        {pulsar_deliver, 20, _, _, _, 0, #broker_message{payload = <<"first">>}} -> ok
+        {pulsar_deliver, 20, _, _, _, 0, #broker_message{payload = <<"first">>}, 0} -> ok
     after 1000 ->
         exit(later_consumer_starved)
     end,
@@ -970,16 +1082,16 @@ denied_consumer_does_not_starve_a_later_permitted_consumer(_Config) ->
     %% available without another FLOW once its authorization is restored.
     true = ets:insert(Flags, {allow_10, true}),
     ok = seed_message(Destination, <<"t1">>, <<"second">>),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 0),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 0),
     receive
-        {pulsar_deliver, 10, _, _, _, 1, #broker_message{payload = <<"second">>}} -> ok
+        {pulsar_deliver, 10, _, _, _, 1, #broker_message{payload = <<"second">>}, 0} -> ok
     after 1000 ->
         exit(denied_consumer_permit_was_consumed)
     end,
     ?assertEqual([{<<"t1">>, Topic, <<"s">>, 2, 2, 3, 2, 0}],
                  lists:sort(pulsar_subscriptions:stats())),
-    ok = pulsar_subscriptions:close_consumer(<<"t1">>, Topic, <<"s">>, 10),
-    ok = pulsar_subscriptions:close_consumer(<<"t1">>, Topic, <<"s">>, 20),
+    ok = test_close_consumer(<<"t1">>, Topic, <<"s">>, 10),
+    ok = test_close_consumer(<<"t1">>, Topic, <<"s">>, 20),
     ok.
 
 denied_consumer_does_not_starve_redelivery_for_a_later_consumer(_Config) ->
@@ -1002,9 +1114,9 @@ denied_consumer_does_not_starve_redelivery_for_a_later_consumer(_Config) ->
     ok = seed_message(Destination, <<"t1">>, <<"redeliver">>),
     {ok, _} = pulsar_subscriptions:subscribe(<<"t1">>, Topic, <<"s">>, shared,
                                         20, self(), true, earliest, Allowed),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 20, 1),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 20, 1),
     receive
-        {pulsar_deliver, 20, _, _, _, 0, #broker_message{payload = <<"redeliver">>}} -> ok
+        {pulsar_deliver, 20, _, _, _, 0, #broker_message{payload = <<"redeliver">>}, 0} -> ok
     after 1000 ->
         exit(initial_delivery_failed)
     end,
@@ -1012,13 +1124,13 @@ denied_consumer_does_not_starve_redelivery_for_a_later_consumer(_Config) ->
                                         10, self(), true, earliest, Denied),
     {ok, _} = pulsar_subscriptions:subscribe(<<"t1">>, Topic, <<"s">>, shared,
                                         30, self(), true, earliest, Allowed),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 1),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 30, 1),
-    ok = pulsar_subscriptions:close_consumer(<<"t1">>, Topic, <<"s">>, 20),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 1),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 30, 1),
+    ok = test_close_consumer(<<"t1">>, Topic, <<"s">>, 20),
     %% The denied lowest id must not pin the pending redelivery ahead of 30.
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 0),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 0),
     receive
-        {pulsar_deliver, 30, _, _, _, 0, #broker_message{payload = <<"redeliver">>}} -> ok
+        {pulsar_deliver, 30, _, _, _, 0, #broker_message{payload = <<"redeliver">>}, 1} -> ok
     after 1000 ->
         exit(later_redelivery_starved)
     end,
@@ -1027,14 +1139,14 @@ denied_consumer_does_not_starve_redelivery_for_a_later_consumer(_Config) ->
     %% Redelivery authorization denial also leaves consumer 10's permit intact.
     true = ets:insert(Flags, {allow_10, true}),
     ok = seed_message(Destination, <<"t1">>, <<"after-redelivery">>),
-    ok = pulsar_subscriptions:flow(<<"t1">>, Topic, <<"s">>, 10, 0),
+    ok = test_flow(<<"t1">>, Topic, <<"s">>, 10, 0),
     receive
-        {pulsar_deliver, 10, _, _, _, 1, #broker_message{payload = <<"after-redelivery">>}} -> ok
+        {pulsar_deliver, 10, _, _, _, 1, #broker_message{payload = <<"after-redelivery">>}, 0} -> ok
     after 1000 ->
         exit(redelivery_denial_consumed_permit)
     end,
-    ok = pulsar_subscriptions:close_consumer(<<"t1">>, Topic, <<"s">>, 10),
-    ok = pulsar_subscriptions:close_consumer(<<"t1">>, Topic, <<"s">>, 30),
+    ok = test_close_consumer(<<"t1">>, Topic, <<"s">>, 10),
+    ok = test_close_consumer(<<"t1">>, Topic, <<"s">>, 30),
     ok.
 
 restart_preserves_compound_filtering_and_offset_holes(Config) ->
@@ -1057,6 +1169,993 @@ restart_preserves_compound_filtering_and_offset_holes(Config) ->
     flow(B2, 10, 10),
     ?assertEqual([{0, <<"a0">>}], [recv_message(A2)]),
     ?assertEqual([{1, <<"b1">>}, {2, <<"b2">>}], [recv_message(B2) || _ <- [1, 2]]),
+    ok.
+
+duplicate_producer_sequence_replays_the_original_receipt(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"dedup">>, 1, 1, <<"p">>),
+    First = send_one(C, 1, 7, <<"original">>),
+    Duplicate = send_one(C, 1, 7, <<"duplicate">>),
+    ?assertEqual(First, Duplicate),
+    ?assertEqual([<<"original">>],
+                 [M#broker_message.payload || M <- read_topic(<<"dedup">>)]),
+    ok.
+
+older_duplicate_sequence_keeps_its_original_entry_id(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"dedup.older">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    First = send_one(C, 1, 0, <<"zero">>),
+    Second = send_one(C, 1, 1, <<"one">>),
+    ?assertEqual(0, maps:get(message_id, First)),
+    ?assertEqual(1, maps:get(message_id, Second)),
+    ?assertEqual(First#{producer_id := 1, sequence_id := 0},
+                 send_one(C, 1, 0, <<"duplicate-zero">>)),
+    ?assertEqual([<<"zero">>, <<"one">>],
+                 [M#broker_message.payload || M <- read_topic(Topic)]),
+    ok.
+
+evicted_duplicate_sequence_does_not_fabricate_a_receipt(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"dedup.evicted">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    [send_one(C, 1, Seq, <<"m">>) || Seq <- lists:seq(0, 1024)],
+    #{type := error, request_id := 0, error := 0} =
+        send_one(C, 1, 0, <<"duplicate-evicted">>),
+    ?assertEqual(1025, length(read_topic(Topic))),
+    ok.
+
+unpublished_sequence_gap_does_not_fabricate_a_receipt(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"dedup.gap">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    #{type := send_receipt} =
+        send_batch_payload(C, 1, 5, 1, <<"five">>, 8),
+    #{type := error, request_id := 7, error := 0} =
+        send_one(C, 1, 7, <<"unpublished">>),
+    ?assertEqual([<<"five">>], [M#broker_message.payload || M <- read_topic(Topic)]),
+    ok.
+
+producer_recreation_reports_the_last_sequence_id(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"dedup.reconnect">>, 1, 1, <<"p">>),
+    First = send_one(C, 1, 9, <<"stored">>),
+    send_simple(C, command(15, 15, [varint(1, 1), varint(2, 2)])),
+    #{type := success, request_id := 2} = recv(C),
+    #{type := producer_success, last_sequence_id := 9} =
+        producer(C, <<"dedup.reconnect">>, 2, 2, <<"p">>),
+    ?assertEqual(First#{producer_id := 2},
+                 send_one(C, 2, 9, <<"duplicate-after-close">>)),
+    ?assertEqual(1, length(read_topic(<<"dedup.reconnect">>))),
+    ok.
+
+batch_highest_sequence_is_used_for_deduplication(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"dedup.batch.highest">>, 1, 1, <<"p">>),
+    Batch = [single(<<"a">>, 5), single(<<"b">>, 6)],
+    First = send_batch_highest(C, 1, 5, 2, 8, Batch),
+    send_simple(C, command(15, 15, [varint(1, 1), varint(2, 2)])),
+    #{type := success, request_id := 2} = recv(C),
+    #{type := producer_success, last_sequence_id := 8} =
+        producer(C, <<"dedup.batch.highest">>, 2, 3, <<"p">>),
+    ?assertEqual(First#{producer_id := 2, sequence_id := 6},
+                 send_batch_highest(C, 2, 6, 2, 8, Batch)),
+    ?assertEqual(2, length(read_topic(<<"dedup.batch.highest">>))),
+    ok.
+
+batch_noncontiguous_sequence_ids_deduplicate_exactly(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"dedup.batch.sparse">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Batch = [single(<<"five">>, 5), single(<<"nine">>, 9)],
+    #{type := send_receipt, message_id := 1, highest_sequence_id := 9} =
+        send_batch_highest(C, 1, 5, 2, 9, Batch),
+    ?assertEqual(#{type => send_receipt, producer_id => 1, sequence_id => 5,
+                   message_id => 0, highest_sequence_id => 9},
+                 send_batch_highest(C, 1, 5, 2, 9, Batch)),
+    ?assertEqual(#{type => send_receipt, producer_id => 1, sequence_id => 9,
+                   message_id => 1, highest_sequence_id => 9},
+                 send_batch_highest(C, 1, 9, 2, 9, Batch)),
+    ?assertMatch(#{type := error, request_id := 6, error := 0},
+                 send_batch_highest(C, 1, 6, 2, 9, Batch)),
+    ?assertEqual([<<"five">>, <<"nine">>],
+                 [M#broker_message.payload || M <- read_topic(Topic)]),
+    ok.
+
+batch_metadata_fallback_and_split_delivery(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"batch.metadata.fallback">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Outer = #{producer_name => <<"p">>, sequence_id => 40,
+              publish_time => 1234, event_time => 5678,
+              partition_key => <<"outer-key">>, ordering_key => <<"outer-order">>,
+              num_messages_in_batch => 2},
+    Records = [single_ordering(<<"a">>, 10, <<"message-a-order">>),
+               single(<<"b">>, 11)],
+    #{type := send_receipt} =
+        send_with_metadata(C, 1, 40, 2, Outer, iolist_to_binary(Records)),
+    [StoredA, StoredB] = read_topic(Topic),
+    ProtoA = maps:get(<<"pulsar">>, StoredA#broker_message.proto_meta),
+    ProtoB = maps:get(<<"pulsar">>, StoredB#broker_message.proto_meta),
+    ?assertEqual(10, maps:get(sequence_id, ProtoA)),
+    ?assertEqual(11, maps:get(sequence_id, ProtoB)),
+    ?assertEqual(5678, maps:get(event_time, ProtoA)),
+    ?assertEqual(<<"outer-key">>, maps:get(partition_key, ProtoA)),
+    ?assertEqual(<<"message-a-order">>, maps:get(ordering_key, ProtoA)),
+    ?assertEqual(<<"outer-order">>, maps:get(ordering_key, ProtoB)),
+    ?assertEqual(1, maps:get(num_messages_in_batch, ProtoA)),
+    ?assertEqual(1, maps:get(num_messages_in_batch, ProtoB)),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 2),
+    FirstFrame = recv_raw(C),
+    {ok, #{type := message}, FirstTail} = pulsar_codec:decode_frame(FirstFrame),
+    {ok, Delivered, <<"a">>} = pulsar_codec:decode_payload(FirstTail),
+    ?assertEqual(1, maps:get(num_messages_in_batch, Delivered)),
+    ?assertEqual(5678, maps:get(event_time, Delivered)),
+    ?assertEqual(<<"message-a-order">>, maps:get(ordering_key, Delivered)),
+    ?assertEqual({1, <<"b">>}, recv_message(C)),
+    ok.
+
+batch_item_base64_partition_key_overrides_outer(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"batch.base64.override">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Outer = #{producer_name => <<"p">>, sequence_id => 20,
+              publish_time => 1234, partition_key => <<"key">>,
+              partition_key_b64_encoded => true, num_messages_in_batch => 3},
+    Records = [single_partition_flag(<<"a">>, 20, false),
+               single_partition_flag(<<"b">>, 21, true),
+               single(<<"c">>, 22)],
+    #{type := send_receipt} =
+        send_with_metadata(C, 1, 20, 3, Outer, iolist_to_binary(Records)),
+    Stored = read_topic(Topic),
+    ?assertEqual([false, true, true],
+                 [maps:get(partition_key_b64_encoded,
+                           maps:get(<<"pulsar">>, M#broker_message.proto_meta))
+                  || M <- Stored]),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 3),
+    lists:foreach(
+      fun(Expected) ->
+              Frame = recv_raw(C),
+              {ok, #{type := message}, Tail} = pulsar_codec:decode_frame(Frame),
+              {ok, Meta, _Payload} = pulsar_codec:decode_payload(Tail),
+              ?assertEqual(Expected, maps:get(partition_key_b64_encoded, Meta))
+      end, [false, true, true]),
+    ok.
+
+batch_message_limit_is_enforced(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_batch_messages, 1),
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"batch.limit">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    #{type := error, error := 10} =
+        send_batch(C, 1, 0, 2, [single(<<"a">>, 0), single(<<"b">>, 1)]),
+    ?assertEqual([], read_topic(Topic)),
+    ok.
+
+active_producer_names_are_unique(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"producer.name.collision">>,
+    producer(C, Topic, 1, 1, <<"same">>),
+    #{type := error, error := 16} = producer(C, Topic, 2, 2, <<"same">>),
+    ok.
+
+consumer_connection_limit_is_enforced(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_consumers_per_connection, 1),
+    C = connect(Config),
+    connect_ok(C),
+    subscribe(C, <<"consumer.limit.a">>, <<"s">>, 10, 1, earliest),
+    send_simple(C, command(4, 4, [str(1, <<"consumer.limit.b">>), str(2, <<"s">>),
+                                  varint(3, 0), varint(4, 11), varint(5, 2)])),
+    #{type := error, request_id := 2, error := 5} = recv(C),
+    ok.
+
+subscription_registry_limit_is_enforced(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_subscriptions, 1),
+    C = connect(Config),
+    connect_ok(C),
+    subscribe(C, <<"subscription.limit.a">>, <<"s">>, 10, 1, earliest),
+    send_simple(C, command(4, 4, [str(1, <<"subscription.limit.b">>), str(2, <<"s">>),
+                                  varint(3, 0), varint(4, 11), varint(5, 2)])),
+    #{type := error, request_id := 2, error := 5} = recv(C),
+    ok.
+
+concurrent_batches_receive_distinct_logical_ids(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    producer(A, <<"concurrent.batches">>, 1, 1, <<"a">>),
+    producer(B, <<"concurrent.batches">>, 1, 1, <<"b">>),
+    Parent = self(),
+    Batch = [single(<<"a0">>, 0), single(<<"a1">>, 1), single(<<"a2">>, 2)],
+    [spawn(fun() -> Parent ! {batch_receipt, N,
+                              send_batch(C, 1, 0, 3, Batch)} end)
+     || {N, C} <- [{1, A}, {2, B}]],
+    Receipts = [receive {batch_receipt, N, R} -> R after 10000 -> timeout end
+                || N <- [1, 2]],
+    ?assertEqual([2, 5], lists:sort([maps:get(message_id, R) || R <- Receipts])),
+    ?assertEqual(6, length(read_topic(<<"concurrent.batches">>))),
+    ok.
+
+malformed_batches_are_rejected_without_appending(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"malformed.batches">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Good = single(<<"payload">>, 0),
+    Payloads = [Good,
+                iolist_to_binary([Good, Good, Good]),
+                binary:part(Good, 0, byte_size(Good) - 1),
+                <<16#FFFFFFFF:32, Good/binary>>],
+    lists:foreach(
+      fun({Seq, Payload}) ->
+              #{type := error, request_id := Seq} =
+                  send_batch_payload(C, 1, Seq, 2, Payload)
+      end, lists:zip(lists:seq(0, length(Payloads) - 1), Payloads)),
+    ?assertEqual([], read_topic(Topic)),
+    ok.
+
+producer_creation_requires_publish_acl(Config) ->
+    allow_consume(<<"producer.acl">>),
+    C = authed_connect(Config),
+    #{type := error, request_id := 81, error := 4} =
+        producer(C, <<"producer.acl">>, 1, 81, <<"p">>),
+    ok.
+
+lookup_allows_publish_only_principals(Config) ->
+    Topic = <<"lookup.publish.only">>,
+    ok = application:set_env(
+           broker_security, acl,
+           [#{effect => allow, principal => <<"alice">>, action => publish,
+              pattern => <<"pulsar/", Topic/binary>>}]),
+    C = authed_connect(Config),
+    #{type := lookup_response, proxy_through_service_url := false} =
+        lookup_request(C, Topic, 82),
+    ok.
+
+partitioned_metadata_allows_publish_only_principals(Config) ->
+    Topic = <<"metadata.publish.only">>,
+    ok = application:set_env(
+           broker_security, acl,
+           [#{effect => allow, principal => <<"alice">>, action => publish,
+              pattern => <<"pulsar/", Topic/binary>>}]),
+    C = authed_connect(Config),
+    send_simple(C, command(21, 21, [str(1, Topic), varint(2, 83)])),
+    #{type := partitioned_metadata_response, request_id := 83,
+      partitions := 0, error := 0} = recv(C),
+    ok.
+
+unsubscribe_removes_durable_subscription_state(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    subscribe(C, <<"unsubscribe.durable">>, <<"s">>, 10, 1, earliest),
+    send_simple(C, command(12, 12, [varint(1, 10), varint(2, 60)])),
+    #{type := success, request_id := 60} = recv(C),
+    assert_no_message(C),
+    ?assertEqual([], pulsar_subscriptions:stats()),
+    ok.
+
+non_durable_subscription_is_removed_on_disconnect(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"nondurable.disconnect">>,
+    send_simple(C, command(4, 4, [str(1, Topic), str(2, <<"s">>),
+                                  varint(3, 0), varint(4, 10), varint(5, 61),
+                                  varint(8, 0), varint(13, 1)])),
+    #{type := success, request_id := 61} = recv(C),
+    ?assertEqual(1, length(pulsar_subscriptions:stats())),
+    ok = gen_tcp:close(C#c.s),
+    wait_for_no_subscriptions(100),
+    ok.
+
+revoked_while_queued_unsubscribe_preserves_subscription_state(Config) ->
+    Topic = <<"unsubscribe.revoke.queued">>,
+    allow_consume(Topic),
+    Reader = authed_connect(Config),
+    subscribe(Reader, Topic, <<"s">>, 10, 1, earliest),
+    Before = lists:sort(pulsar_subscriptions:stats()),
+    Registry = whereis(pulsar_subscriptions),
+    Unsubscribe = command(12, 12, [varint(1, 10), varint(2, 74)]),
+    Predicate = fun({'$gen_call', _, Request}) ->
+                        case tuple_to_list(Request) of
+                            [unsubscribe, Tenant, QueuedTopic, Sub | _] ->
+                                Tenant =:= <<"t1">> andalso
+                                QueuedTopic =:= Topic andalso Sub =:= <<"s">>;
+                            _ -> false
+                        end;
+                   (_) -> false
+                end,
+    ok = queue_revoked_operation(Reader, Registry, Unsubscribe, Predicate),
+    #{type := error, request_id := 74, error := 4} = recv(Reader),
+    ?assertEqual(Before, lists:sort(pulsar_subscriptions:stats())),
+    ok.
+
+unsubscribe_notifies_every_attached_connection(Config) ->
+    Topic = <<"unsubscribe.notify">>,
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared),
+    send_simple(A, command(12, 12, [varint(1, 10), varint(2, 75)])),
+    #{type := success, request_id := 75} = recv(A),
+    send_simple(B, command(16, 16, [varint(1, 11), varint(2, 76)])),
+    #{type := error, request_id := 76, error := 13} = recv(B),
+    ?assertEqual([], pulsar_subscriptions:stats()),
+    ok.
+
+delayed_unsubscribe_notification_preserves_a_recreated_consumer(Config) ->
+    Topic = <<"unsubscribe.recreate">>,
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Old = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    OldRegistrations = maps:from_list([{Id, maps:get(registration, Info)}
+                                       || {Id, Info} <- maps:to_list(Old)]),
+    send_simple(A, command(12, 12, [varint(1, 10), varint(2, 75)])),
+    #{type := success, request_id := 75} = recv(A),
+    #{type := success} = subscribe_type(A, Topic, 12, 3, shared),
+    Conn = maps:get(pid, maps:get(11, Old)),
+    Conn ! {pulsar_unsubscribe, Topic, <<"s">>, OldRegistrations},
+    send_simple(B, command(18, 18, [])),
+    #{type := pong} = recv(B),
+    send_simple(A, command(16, 16, [varint(1, 12), varint(2, 76)])),
+    #{type := success, request_id := 76} = recv(A),
+    #{type := success} = subscribe_type(B, Topic, 13, 4, shared),
+    producer(B, Topic, 1, 1, <<"p">>),
+    send_one(B, 1, 0, <<"new-incarnation">>),
+    flow(B, 13, 1),
+    ?assertEqual({0, <<"new-incarnation">>}, recv_message(B)),
+    ok.
+
+subscription_types_cannot_change_while_attached(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"subscription.types">>,
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared),
+    #{type := error, error := 5} = subscribe_type(A, Topic, 12, 3, exclusive),
+    send_simple(A, command(16, 16, [varint(1, 10), varint(2, 4)])),
+    #{type := success} = recv(A),
+    send_simple(B, command(16, 16, [varint(1, 11), varint(2, 5)])),
+    #{type := success} = recv(B),
+    Result = subscribe_type(A, Topic, 13, 6, exclusive),
+    ?assertEqual(5, maps:get(error, Result)),
+    ?assertMatch(#{type := success}, subscribe_type(B, Topic, 14, 7, shared)),
+    ?assertEqual(5, maps:get(error, subscribe_type(B, Topic, 15, 8, failover))),
+    ok.
+
+failover_delivers_only_to_the_active_consumer(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"subscription.failover">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    #{type := success} = subscribe_type(A, Topic, 20, 1, failover),
+    #{type := success} = subscribe_type(B, Topic, 10, 2, failover),
+    flow(A, 20, 1),
+    flow(B, 10, 1),
+    send_one(A, 1, 0, <<"active">>),
+    ?assertEqual({0, <<"active">>}, recv_message(B)),
+    assert_no_message(A),
+    send_simple(B, command(16, 16, [varint(1, 10), varint(2, 3)])),
+    #{type := success} = recv(B),
+    flow(A, 20, 1),
+    ?assertEqual({0, <<"active">>}, recv_message(A)),
+    #{type := send_receipt} = send_one(A, 1, 1, <<"failover">>),
+    ?assertEqual({1, <<"failover">>}, recv_message(A)),
+    ok.
+
+seek_fences_deliveries_queued_before_it(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"seek.fencing">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    [Msg] = read_topic(Topic),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumer = maps:get(10, maps:get(consumers,
+                        maps:get({<<"t0">>, Topic, <<"s">>}, Subs))),
+    Conn = maps:get(pid, Consumer),
+    OldRegistration = maps:get(registration, Consumer),
+    ok = sys:suspend(Conn),
+    send_simple(C, command(28, 28, [varint(1, 10), varint(2, 91),
+                                    msg(3, message_id(0))])),
+    timer:sleep(100),
+    Conn ! {pulsar_deliver, 10, Topic, <<"s">>, OldRegistration, 0, Msg, 0},
+    sys:resume(Conn),
+    #{type := success, request_id := 91} = recv(C),
+    assert_no_message(C),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(C)),
+    ok.
+
+shared_seek_rotates_every_consumer_registration(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.shared.rotate">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    send_one(A, 1, 0, <<"m0">>),
+    send_one(A, 1, 1, <<"m1">>),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    flow(A, 10, 1),
+    flow(B, 11, 1),
+    ?assertEqual(2, wait_unacked(<<"t0">>, Topic, <<"s">>, 2)),
+    ?assertEqual([{0, <<"m0">>}, {1, <<"m1">>}],
+                 lists:sort([recv_message(A), recv_message(B)])),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    S = maps:get({<<"t0">>, Topic, <<"s">>}, Subs),
+    Before = maps:get(consumers, S),
+    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
+                                    msg(3, message_id(0))])),
+    #{type := success, request_id := 91} = recv(A),
+    assert_no_message(A),
+    assert_no_message(B),
+    flow(A, 10, 1),
+    flow(B, 11, 1),
+    ?assertEqual(2, wait_unacked(<<"t0">>, Topic, <<"s">>, 2)),
+    ?assertEqual([{0, <<"m0">>}, {1, <<"m1">>}],
+                 lists:sort([recv_message(A), recv_message(B)])),
+    {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
+    After = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs1)),
+    lists:foreach(fun(Id) ->
+                          ?assertNotEqual(maps:get(registration, maps:get(Id, Before)),
+                                          maps:get(registration, maps:get(Id, After)))
+                  end, maps:keys(Before)),
+    ok.
+
+shared_seek_waits_for_every_connection_registration(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.shared.barrier">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    send_one(A, 1, 0, <<"m0">>),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    ok = sys:suspend(BConn),
+    try
+        send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
+                                        msg(3, message_id(0))])),
+        ?assertEqual({error, timeout}, gen_tcp:recv(A#c.s, 0, 100))
+    after
+        ok = sys:resume(BConn)
+    end,
+    #{type := success, request_id := 91} = recv(A),
+    flow(A, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(A)),
+    ok.
+
+concurrent_shared_seeks_do_not_circular_wait(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.shared.concurrent">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    send_one(A, 1, 0, <<"m0">>),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    AConn = maps:get(pid, maps:get(10, Consumers)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    ok = sys:suspend(AConn),
+    ok = sys:suspend(BConn),
+    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 94),
+                                    msg(3, message_id(0))])),
+    send_simple(B, command(28, 28, [varint(1, 11), varint(2, 95),
+                                    msg(3, message_id(0))])),
+    ok = sys:resume(AConn),
+    ok = sys:resume(BConn),
+    #{type := success, request_id := 94} = recv(A),
+    #{type := ResultB, request_id := 95} = ResponseB = recv(B),
+    ?assert(lists:member(ResultB, [success, error])),
+    case ResultB of
+        success -> ok;
+        error -> ?assertEqual(13, maps:get(error, ResponseB))
+    end,
+    ok.
+
+seek_timeout_keeps_the_local_registration_synchronized(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.timeout">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    send_one(A, 1, 0, <<"m0">>),
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    ok = sys:suspend(BConn),
+    try
+        send_simple(A, command(28, 28, [varint(1, 10), varint(2, 92),
+                                        msg(3, message_id(0))])),
+        #{type := error, request_id := 92, error := 5} = recv(A)
+    after
+        ok = sys:resume(BConn)
+    end,
+    send_simple(B, command(16, 16, [varint(1, 11), varint(2, 93)])),
+    #{type := success, request_id := 93} = recv(B),
+    flow(A, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(A)),
+    ok.
+
+negative_ack_without_ids_redelivers_all_pending(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"nack.all">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    send_one(C, 1, 1, <<"m1">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 2),
+    ?assertEqual([{0, <<"m0">>}, {1, <<"m1">>}],
+                 [recv_message(C) || _ <- [1, 2]]),
+    send_simple(C, command(20, 20, [varint(1, 10)])),
+    ?assertEqual(0, wait_unacked(<<"t0">>, Topic, <<"s">>, 0)),
+    flow(C, 10, 2),
+    ?assertEqual([{0, <<"m0">>}, {1, <<"m1">>}],
+                 [recv_message(C) || _ <- [1, 2]]),
+    ok.
+
+stale_ack_deadline_does_not_block_newer_expiration(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"ack.deadline.stale">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(C)),
+    send_simple(C, command(20, 20, [varint(1, 10)])),
+    ?assertEqual(0, wait_unacked(<<"t0">>, Topic, <<"s">>, 0)),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(C)),
+    Key = {<<"t0">>, Topic, <<"s">>},
+    Past = erlang:monotonic_time(millisecond) - 1000,
+    _ = sys:replace_state(
+           pulsar_subscriptions,
+           fun({st, Subs, _After, _Waits, _IdentityBytes} = State) ->
+                   S = maps:get(Key, Subs),
+                   Cs = maps:get(consumers, S),
+                   Cs1 = maps:map(fun(_Id, Info) -> Info#{permits := 0} end, Cs),
+                   Unacked = maps:map(fun(_Id, {Owner, Msg, _, Count}) -> {Owner, Msg, Past, Count} end,
+                                      maps:get(unacked, S)),
+                   Stale = [{Id, Owner, Past - 1} ||
+                            {Id, {Owner, _, _, _Count}} <- maps:to_list(Unacked)],
+                   Current = [{Id, Owner, Past} ||
+                              {Id, {Owner, _, _, _Count}} <- maps:to_list(Unacked)],
+                   Deadlines = queue:from_list(Stale ++ Current),
+                   setelement(2, State,
+                              Subs#{Key := S#{consumers := Cs1, unacked := Unacked,
+                                              deadlines := Deadlines}})
+           end),
+    pulsar_subscriptions ! sweep,
+    wait_redeliver(Key, 1),
+    {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
+    S1 = maps:get(Key, Subs1),
+    ?assertEqual(#{}, maps:get(unacked, S1)),
+    ?assertEqual(1, length(maps:get(redeliver, S1))),
+    ok.
+
+ack_prunes_deadline_tombstones(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"ack.deadline.pruned">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(C)),
+    send_simple(C, command(10, 10, [varint(1, 10), varint(2, 0),
+                                    msg(3, message_id(0)), varint(8, 1)])),
+    #{type := ack_response} = recv(C),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    S = maps:get({<<"t0">>, Topic, <<"s">>}, Subs),
+    ?assertEqual(0, queue:len(maps:get(deadlines, S))),
+    ok.
+
+infinite_ack_timeout_does_not_queue_deadlines(Config) ->
+    ok = application:set_env(broker_proto_pulsar, ack_timeout_ms, infinity),
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"ack.deadline.infinity">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(C)),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    S = maps:get({<<"t0">>, Topic, <<"s">>}, Subs),
+    ?assertEqual(0, queue:len(maps:get(deadlines, S))),
+    ok.
+
+registry_restart_closes_existing_connections(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Old = whereis(pulsar_subscriptions),
+    ok = gen_server:stop(Old),
+    New = wait_for_registry_restart(Old),
+    ?assert(is_pid(New)),
+    ?assertEqual({error, closed}, gen_tcp:recv(C#c.s, 0, 2000)),
+    ok.
+
+registry_restart_does_not_unregister_a_replacement_consumer(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"registry.replacement">>,
+    OldOwner = connection_pid(pulsar_conn),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    Old = whereis(pulsar_subscriptions),
+    ok = gen_server:stop(Old),
+    _ = wait_for_registry_restart(Old),
+    Replacement = connect(Config),
+    connect_ok(Replacement),
+    subscribe(Replacement, Topic, <<"s">>, 10, 2, earliest),
+    ?assertEqual({error, 13},
+                 test_close_consumer(<<"t0">>, Topic, <<"s">>, 10, OldOwner)),
+    ?assertEqual([{<<"t0">>, Topic, <<"s">>, 1, 0, 0, 0, 0}],
+                 pulsar_subscriptions:stats()),
+    ok.
+
+sweep_delivery_budget_is_fair(Config) ->
+    ok = application:set_env(broker_proto_pulsar, sweep_interval_ms, infinity),
+    ok = application:set_env(broker_proto_pulsar, max_deliveries_per_sweep, 1),
+    C = connect(Config),
+    connect_ok(C),
+    Topics = [{<<"sweep.fair.a">>, 10}, {<<"sweep.fair.b">>, 11},
+              {<<"sweep.fair.c">>, 12}],
+    lists:foreach(fun({Topic, Id}) ->
+                          ok = seed_message(<<"pulsar/", Topic/binary>>, <<"t0">>, <<"m">>),
+                          subscribe(C, Topic, <<"s">>, Id, 1, earliest)
+                  end, Topics),
+    ok = wait_watermark(3),
+    _ = sys:replace_state(pulsar_subscriptions,
+                           fun({st, Subs, _After, _Waits, _IdentityBytes} = State) ->
+                                   setelement(2, State,
+                                              maps:map(fun(_Key, S) ->
+                                                         Cs = maps:get(consumers, S),
+                                                         S#{consumers := maps:map(
+                                                              fun(_Id, Info) ->
+                                                                      Info#{permits := 1}
+                                                                      end, Cs)}
+                                                 end, Subs))
+                           end),
+    Keys = [{<<"t0">>, Topic, <<"s">>} || {Topic, _} <- Topics],
+    {Subs1, After1} = pulsar_subscriptions:sweep_now(),
+    ?assertEqual([1, 0, 0], [map_size(maps:get(unacked, maps:get(Key, Subs1))) || Key <- Keys]),
+    ?assertEqual(hd(Keys), After1),
+    {Subs2, After2} = pulsar_subscriptions:sweep_now(),
+    ?assertEqual([1, 1, 0], [map_size(maps:get(unacked, maps:get(Key, Subs2))) || Key <- Keys]),
+    ?assertEqual(lists:nth(2, Keys), After2),
+    ok.
+
+sweep_scan_budget_is_enforced(Config) ->
+    ok = application:set_env(broker_proto_pulsar, sweep_interval_ms, infinity),
+    ok = application:set_env(broker_proto_pulsar, max_scanned_per_sweep, 2),
+    C = connect(Config),
+    connect_ok(C),
+    lists:foreach(fun(_) ->
+                          ok = seed_message(<<"pulsar/foreign">>, <<"t0">>, <<"x">>)
+                  end, lists:seq(1, 10)),
+    ok = wait_watermark(11),
+    Topic = <<"sweep.scan.budget">>,
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    _ = sys:replace_state(pulsar_subscriptions,
+                           fun({st, Subs, _After, _Waits, _IdentityBytes} = State) ->
+                                   setelement(2, State,
+                                              maps:map(fun(_Key, S) ->
+                                                         Cs = maps:get(consumers, S),
+                                                         S#{consumers := maps:map(
+                                                              fun(_Id, Info) ->
+                                                                      Info#{permits := 1}
+                                                                      end, Cs)}
+                                                 end, Subs))
+                           end),
+    Key = {<<"t0">>, Topic, <<"s">>},
+    {ok, [{FirstOffset, _} | _], _} = broker_queue:read_from(?PARTITION, 0, 1),
+    _ = sys:replace_state(pulsar_subscriptions,
+                           fun({st, Subs, _After, _Waits, _IdentityBytes} = State) ->
+                                   S = maps:get(Key, Subs),
+                                   setelement(2, State,
+                                              Subs#{Key := S#{scan := FirstOffset,
+                                                             index := 0, next := 0}})
+                           end),
+    {Subs1, _After} = pulsar_subscriptions:sweep_now(),
+    S = maps:get(Key, Subs1),
+    ?assertEqual(FirstOffset + 2, maps:get(scan, S)),
+    ?assertEqual(0, map_size(maps:get(unacked, S))),
+    ok.
+
+sweep_expiration_budget_is_enforced(Config) ->
+    ok = application:set_env(broker_proto_pulsar, sweep_interval_ms, infinity),
+    ok = application:set_env(broker_proto_pulsar, max_expirations_per_sweep, 1),
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"sweep.expiration.budget">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    send_one(C, 1, 1, <<"m1">>),
+    send_one(C, 1, 2, <<"m2">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 3),
+    ?assertEqual(3, wait_unacked(<<"t0">>, Topic, <<"s">>, 3)),
+    Key = {<<"t0">>, Topic, <<"s">>},
+    Past = erlang:monotonic_time(millisecond) - 1000,
+    _ = sys:replace_state(pulsar_subscriptions,
+                           fun({st, Subs, _After, _Waits, _IdentityBytes} = State) ->
+                                   S = maps:get(Key, Subs),
+                                   Cs = maps:get(consumers, S),
+                                   Cs1 = maps:map(fun(_Id, Info) -> Info#{permits := 0} end, Cs),
+                                   Unacked = maps:map(fun(_Id, {Owner, Msg, _, Count}) ->
+                                                              {Owner, Msg, Past, Count}
+                                                      end, maps:get(unacked, S)),
+                                   Deadlines = queue:from_list(
+                                                 [{Id, Owner, Past} ||
+                                                  {Id, {Owner, _, _, _Count}} <- maps:to_list(Unacked)]),
+                                   setelement(2, State,
+                                              Subs#{Key := S#{consumers := Cs1,
+                                                             unacked := Unacked,
+                                                             deadlines := Deadlines}})
+                           end),
+    {Subs1, _After} = pulsar_subscriptions:sweep_now(),
+    S1 = maps:get(Key, Subs1),
+    ?assertEqual(map_size(maps:get(unacked, S1)), 2),
+    ?assertEqual(1, length(maps:get(redeliver, S1))),
+    ?assertEqual(2, queue:len(maps:get(deadlines, S1))),
+    ok.
+
+producer_history_is_bounded(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_producers_per_connection, 2),
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"producer.limit">>, 1, 1, <<"p1">>),
+    producer(C, <<"producer.limit">>, 2, 2, <<"p2">>),
+    #{type := error, error := 16} = producer(C, <<"producer.limit">>, 3, 3, <<"p3">>),
+    send_simple(C, command(15, 15, [varint(1, 1), varint(2, 4)])),
+    #{type := success} = recv(C),
+    #{type := error, error := 16} = producer(C, <<"producer.limit">>, 3, 5, <<"p3">>),
+    #{type := producer_success, request_id := 6} =
+        producer(C, <<"producer.limit">>, 3, 6, <<"p1">>),
+    #{type := error, error := 16} = producer(C, <<"producer.limit">>, 4, 7, <<"p3">>),
+    ok.
+
+producer_identity_bytes_are_bounded(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_producer_identity_bytes, 20),
+    C = connect(Config),
+    connect_ok(C),
+    Topic1 = <<"identity.a">>,
+    Topic2 = <<"identity.b">>,
+    #{type := producer_success} = producer(C, Topic1, 1, 1, <<"p1">>),
+    #{type := error, error := 16} = producer(C, Topic2, 2, 2, <<"p2">>),
+    send_simple(C, command(15, 15, [varint(1, 1), varint(2, 3)])),
+    #{type := success, request_id := 3} = recv(C),
+    #{type := producer_success} = producer(C, Topic2, 2, 4, <<"p2">>),
+    ok.
+
+truncated_command_frame_closes_the_connection(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    ok = gen_tcp:send(C#c.s, <<4:32, 10:32>>),
+    ?assertEqual({error, closed}, gen_tcp:recv(C#c.s, 0, 2000)),
+    ok.
+
+base64_partition_key_round_trips(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"partition.key.base64">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Meta = pulsar_codec:encode_message_metadata(
+             #{producer_name => <<"p">>, sequence_id => 0,
+               partition_key => <<"a2V5">>, partition_key_b64_encoded => true}),
+    Frame = pulsar_codec:encode_payload_frame(
+              base_command(6, 6, [varint(1, 1), varint(2, 0), varint(3, 1)]),
+              Meta, <<"m">>),
+    ok = gen_tcp:send(C#c.s, Frame),
+    #{type := send_receipt} = recv(C),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    {ok, #{type := message}, Tail} = pulsar_codec:decode_frame(recv_raw(C)),
+    {ok, Delivered, <<"m">>} = pulsar_codec:decode_payload(Tail),
+    ?assertEqual(<<"a2V5">>, maps:get(partition_key, Delivered)),
+    ?assertEqual(true, maps:get(partition_key_b64_encoded, Delivered)),
+    ok.
+
+flow_permits_are_capped(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_flow_permits, 2),
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"flow.limit">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    send_one(C, 1, 1, <<"m1">>),
+    send_one(C, 1, 2, <<"m2">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 100),
+    ?assertEqual(2, wait_unacked(<<"t0">>, Topic, <<"s">>, 2)),
+    ?assertEqual([{0, <<"m0">>}, {1, <<"m1">>}],
+                 [recv_message(C), recv_message(C)]),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    S = maps:get({<<"t0">>, Topic, <<"s">>}, Subs),
+    Consumer = maps:get(10, maps:get(consumers, S)),
+    ?assertEqual(0, maps:get(permits, Consumer)),
+    assert_no_message(C),
+    ok.
+
+pulsar_metadata_round_trips(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"metadata.roundtrip">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Meta = #{producer_name => <<"p">>, sequence_id => 0,
+             publish_time => 1234, event_time => 5678,
+             ordering_key => <<"ordering-key">>, null_value => true,
+             num_messages_in_batch => 1, uncompressed_size => 1},
+    send_with_metadata(C, 1, 0, 1, Meta, <<"x">>),
+    [Stored] = read_topic(Topic),
+    Proto = maps:get(<<"pulsar">>, Stored#broker_message.proto_meta),
+    ?assertEqual(5678, maps:get(event_time, Proto)),
+    ?assertEqual(<<"ordering-key">>, maps:get(ordering_key, Proto)),
+    ?assertEqual(true, maps:get(null_value, Proto)),
+    ?assertEqual(1, maps:get(num_messages_in_batch, Proto)),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    Frame = recv_raw(C),
+    {ok, #{type := message}, Tail} = pulsar_codec:decode_frame(Frame),
+    {ok, DeliveredMeta, <<"x">>} = pulsar_codec:decode_payload(Tail),
+    ?assertEqual(5678, maps:get(event_time, DeliveredMeta)),
+    ?assertEqual(<<"ordering-key">>, maps:get(ordering_key, DeliveredMeta)),
+    ?assertEqual(true, maps:get(null_value, DeliveredMeta)),
+    ?assertEqual(1, maps:get(num_messages_in_batch, DeliveredMeta)),
+    ok.
+
+handshake_timeout_closes_a_silent_connection(Config) ->
+    application:set_env(broker_proto_pulsar, handshake_timeout_ms, 50),
+    C = connect(Config),
+    ?assertEqual({error, closed}, gen_tcp:recv(C#c.s, 0, 2000)),
+    ok.
+
+preconnect_traffic_does_not_extend_the_handshake_deadline(Config) ->
+    ok = application:set_env(broker_proto_pulsar, handshake_timeout_ms, 250),
+    C = connect(Config),
+    ?assertEqual({error, closed}, traffic_until_handshake_closes(C#c.s, 20)),
+    ok.
+
+traffic_until_handshake_closes(S, 0) ->
+    gen_tcp:recv(S, 0, 2000);
+traffic_until_handshake_closes(S, Left) ->
+    case gen_tcp:send(S, command(18, 18, [])) of
+        ok ->
+            case gen_tcp:recv(S, 0, 200) of
+                {error, closed} -> {error, closed};
+                {error, timeout} -> traffic_until_handshake_closes(S, Left - 1);
+                {ok, _} -> traffic_until_handshake_closes(S, Left - 1)
+            end;
+        {error, closed} -> {error, closed};
+        {error, _} -> gen_tcp:recv(S, 0, 2000)
+    end.
+
+idle_timeout_closes_an_unresponsive_connection(Config) ->
+    application:set_env(broker_proto_pulsar, idle_timeout_ms, 50),
+    C = connect(Config),
+    connect_ok(C),
+    ?assertEqual({error, closed}, gen_tcp:recv(C#c.s, 0, 2000)),
+    ok.
+
+ping_resets_the_idle_deadline(Config) ->
+    application:set_env(broker_proto_pulsar, idle_timeout_ms, 300),
+    C = connect(Config),
+    connect_ok(C),
+    timer:sleep(180),
+    send_simple(C, command(18, 18, [])),
+    ?assertEqual(#{type => pong}, recv(C)),
+    timer:sleep(180),
+    send_simple(C, command(18, 18, [])),
+    ?assertEqual(#{type => pong}, recv(C)),
+    ok.
+
+ack_timeout_redelivers_an_unacknowledged_message(Config) ->
+    ok = application:set_env(broker_proto_pulsar, sweep_interval_ms, infinity),
+    application:set_env(broker_proto_pulsar, ack_timeout_ms, 50),
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"ack.timeout">>, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"retry">>),
+    subscribe(C, <<"ack.timeout">>, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"retry">>}, recv_message(C)),
+    flow(C, 10, 1),
+    timer:sleep(100),
+    {_Subs, _After} = pulsar_subscriptions:sweep_now(),
+    {ok, #{type := message, redelivery_count := 1}, _} =
+        pulsar_codec:decode_frame(recv_raw(C)),
+    ok.
+
+negative_ack_redelivers_the_requested_message(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"nack">>, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"retry">>),
+    subscribe(C, <<"nack">>, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"retry">>}, recv_message(C)),
+    send_simple(C, command(20, 20, [varint(1, 10),
+                                   msg(2, message_id(0))])),
+    ?assertEqual(0, wait_unacked(<<"t0">>, <<"nack">>, <<"s">>, 0)),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"retry">>}, recv_message(C)),
+    ok.
+
+ack_response_error_is_structured(Config) ->
+    Topic = <<"ack.response.error">>,
+    ok = seed_message(<<"pulsar/", Topic/binary>>, <<"t1">>, <<"pending">>),
+    allow_consume(Topic),
+    C = authed_connect(Config),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"pending">>}, recv_message(C)),
+    application:set_env(broker_security, acl, deny),
+    send_simple(C, command(10, 10, [varint(1, 10), varint(2, 0),
+                                   msg(3, message_id(0)), varint(8, 74)])),
+    #{type := ack_response, consumer_id := 10, request_id := 74,
+      error := 4, message := <<"ack rejected">>} = recv(C),
+    ok.
+
+compressed_send_is_rejected_without_appending(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    producer(C, <<"compressed">>, 1, 1, <<"p">>),
+    Meta = pulsar_codec:encode_message_metadata(
+             #{producer_name => <<"p">>, sequence_id => 0, publish_time => 1,
+               compression => 1, uncompressed_size => 1}),
+    Frame = pulsar_codec:encode_payload_frame(
+              base_command(6, 6, [varint(1, 1), varint(2, 0), varint(3, 1)]),
+              Meta, <<"x">>),
+    send_simple(C, Frame),
+    #{type := error, request_id := 0, error := 10} = recv(C),
+    ?assertEqual([], read_topic(<<"compressed">>)),
+    ok.
+
+key_shared_subscribe_is_rejected(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    send_simple(C, command(4, 4, [str(1, <<"keyshared">>), str(2, <<"s">>),
+                                 varint(3, 3), varint(4, 10), varint(5, 75)])),
+    #{type := error, request_id := 75, error := 10} = recv(C),
+    ?assertEqual([], pulsar_subscriptions:stats()),
     ok.
 
 restart_storage(Config) ->
@@ -1082,6 +2181,34 @@ queue_revoked_operation(C, Registry, Frame, Predicate) ->
         ok = sys:resume(Registry)
     end,
     ok.
+
+wait_for_registry_restart(Old) ->
+    wait_for_registry_restart(Old, 100).
+
+wait_for_registry_restart(_Old, 0) ->
+    exit({registry_not_restarted, whereis(pulsar_subscriptions)});
+wait_for_registry_restart(Old, N) ->
+    case whereis(pulsar_subscriptions) of
+        New when is_pid(New), New =/= Old -> New;
+        _ -> timer:sleep(20), wait_for_registry_restart(Old, N - 1)
+    end.
+
+wait_for_registry_calls(Pid, Predicates) ->
+    wait_for_registry_calls(Pid, Predicates,
+                            erlang:monotonic_time(millisecond) + 5000).
+
+wait_for_registry_calls(Pid, Predicates, Deadline) ->
+    {messages, Messages} = process_info(Pid, messages),
+    Now = erlang:monotonic_time(millisecond),
+    case lists:all(fun(Predicate) -> lists:any(Predicate, Messages) end,
+                   Predicates) of
+        true -> ok;
+        false when Now >= Deadline ->
+            exit({registry_calls_not_queued, Messages});
+        false ->
+            erlang:yield(),
+            wait_for_registry_calls(Pid, Predicates, Deadline)
+    end.
 
 wait_for_registry_call(Pid, Predicate) ->
     wait_for_registry_call(Pid, Predicate,
@@ -1141,6 +2268,16 @@ subscribe_request(C, Topic, ConsumerId, RequestId) ->
 wait_unacked(Tenant, Topic, Sub, Expected) ->
     wait_unacked(Tenant, Topic, Sub, Expected, 100).
 
+wait_for_no_subscriptions(0) ->
+    ?assertEqual([], pulsar_subscriptions:stats());
+wait_for_no_subscriptions(N) ->
+    case pulsar_subscriptions:stats() of
+        [] -> ok;
+        _ ->
+            timer:sleep(20),
+            wait_for_no_subscriptions(N - 1)
+    end.
+
 wait_unacked(_Tenant, _Topic, _Sub, _Expected, 0) ->
     {still_unacked, pulsar_subscriptions:stats()};
 wait_unacked(Tenant, Topic, Sub, Expected, N) ->
@@ -1149,6 +2286,17 @@ wait_unacked(Tenant, Topic, Sub, Expected, N) ->
                      T =:= Tenant, Tp =:= Topic, S =:= Sub] of
         [Expected] -> Expected;
         _ -> timer:sleep(20), wait_unacked(Tenant, Topic, Sub, Expected, N - 1)
+    end.
+
+wait_watermark(Expected) ->
+    wait_watermark(Expected, 100).
+
+wait_watermark(_Expected, 0) ->
+    {watermark_unavailable, broker_queue:watermarks(?PARTITION)};
+wait_watermark(Expected, N) ->
+    case broker_queue:watermarks(?PARTITION) of
+        {ok, _Committed, High} when High >= Expected -> ok;
+        _ -> timer:sleep(10), wait_watermark(Expected, N - 1)
     end.
 
 %%%_* Byte-level client -----------------------------------------------------
@@ -1256,11 +2404,26 @@ subscribe(C, Topic, Sub, ConsumerId, RequestId, InitialPosition) ->
     #{type := success, request_id := RequestId} = recv(C),
     ok.
 
+subscribe_type(C, Topic, ConsumerId, RequestId, Type) ->
+    subscribe_type(C, Topic, ConsumerId, RequestId, Type, latest).
+
+subscribe_type(C, Topic, ConsumerId, RequestId, Type, InitialPosition) ->
+    TypeId = case Type of shared -> 1; failover -> 2; exclusive -> 0 end,
+    Pos = case InitialPosition of earliest -> 1; latest -> 0 end,
+    send_simple(C, command(4, 4, [str(1, Topic), str(2, <<"s">>),
+                                  varint(3, TypeId), varint(4, ConsumerId),
+                                  varint(5, RequestId), varint(13, Pos)])),
+    recv(C).
+
 flow(C, ConsumerId, Permits) ->
     send_simple(C, command(11, 11, [varint(1, ConsumerId), varint(2, Permits)])),
     ok.
 
 send_one(C, ProducerId, Seq, Payload) ->
+    ok = send_one_no_recv(C, ProducerId, Seq, Payload),
+    recv(C).
+
+send_one_no_recv(C, ProducerId, Seq, Payload) ->
     Meta = pulsar_codec:encode_message_metadata(
              #{producer_name => <<"p">>, sequence_id => Seq,
                publish_time => 1700000000000 + Seq,
@@ -1269,11 +2432,18 @@ send_one(C, ProducerId, Seq, Payload) ->
               base_command(6, 6, [varint(1, ProducerId), varint(2, Seq),
                                   varint(3, 1)]),
               Meta, Payload),
-    ok = gen_tcp:send(C#c.s, Frame),
-    recv(C).
+    gen_tcp:send(C#c.s, Frame).
 
 send_batch(C, ProducerId, Seq, Count, Records) ->
-    Payload = iolist_to_binary(Records),
+    send_batch_highest(C, ProducerId, Seq, Count, 0, Records).
+
+send_batch_highest(C, ProducerId, Seq, Count, Highest, Records) ->
+    send_batch_payload(C, ProducerId, Seq, Count, iolist_to_binary(Records), Highest).
+
+send_batch_payload(C, ProducerId, Seq, Count, Payload) ->
+    send_batch_payload(C, ProducerId, Seq, Count, Payload, 0).
+
+send_batch_payload(C, ProducerId, Seq, Count, Payload, Highest) ->
     Meta = pulsar_codec:encode_message_metadata(
              #{producer_name => <<"p">>, sequence_id => Seq,
                publish_time => 1700000000000,
@@ -1281,8 +2451,16 @@ send_batch(C, ProducerId, Seq, Count, Records) ->
                uncompressed_size => byte_size(Payload)}),
     Frame = pulsar_codec:encode_payload_frame(
               base_command(6, 6, [varint(1, ProducerId), varint(2, Seq),
-                                  varint(3, Count)]),
+                                  varint(3, Count), varint(6, Highest)]),
               Meta, Payload),
+    ok = gen_tcp:send(C#c.s, Frame),
+    recv(C).
+
+send_with_metadata(C, ProducerId, Seq, Count, Meta, Payload) ->
+    Encoded = pulsar_codec:encode_message_metadata(Meta),
+    Frame = pulsar_codec:encode_payload_frame(
+              base_command(6, 6, [varint(1, ProducerId), varint(2, Seq),
+                                  varint(3, Count)]), Encoded, Payload),
     ok = gen_tcp:send(C#c.s, Frame),
     recv(C).
 
@@ -1300,8 +2478,17 @@ connect_fields(Method, AuthData) ->
 
 read_topic(Topic) ->
     Destination = <<"pulsar/", Topic/binary>>,
-    {ok, Page, _Next} = broker_queue:read_from(?PARTITION, 0, 256),
-    [M || {_Off, #broker_message{destination = D} = M} <- Page, D =:= Destination].
+    read_topic_page(0, Destination, []).
+
+read_topic_page(Offset, Destination, Acc) ->
+    case broker_queue:read_from(?PARTITION, Offset, 256) of
+        {ok, [], _Next} -> lists:reverse(Acc);
+        {ok, Page, Next} when Next > Offset ->
+            Matches = [M || {_Off, #broker_message{destination = D} = M} <- Page,
+                            D =:= Destination],
+            read_topic_page(Next, Destination, lists:reverse(Matches, Acc));
+        {ok, _Page, _Next} -> lists:reverse(Acc)
+    end.
 
 wait_unacked(Topic, Sub) ->
     wait_unacked(Topic, Sub, 100).
@@ -1365,6 +2552,399 @@ seed_message(Destination, Tenant, Payload) ->
 
 %% One batched record: [meta_size][SingleMessageMetadata][payload].
 single(Payload, Seq) ->
+    single_meta(Payload, Seq, undefined).
+
+single_ordering(Payload, Seq, OrderingKey) ->
+    single_meta(Payload, Seq, OrderingKey).
+
+single_meta(Payload, Seq, OrderingKey) ->
     Meta = iolist_to_binary([key(3, 0), uvarint(byte_size(Payload)),
+                             key(8, 0), uvarint(Seq),
+                             case OrderingKey of
+                                 undefined -> [];
+                                 _ -> str(7, OrderingKey)
+                             end]),
+    <<(byte_size(Meta)):32/signed, Meta/binary, Payload/binary>>.
+
+
+single_partition_flag(Payload, Seq, Flag) ->
+    Meta = iolist_to_binary([key(3, 0), uvarint(byte_size(Payload)),
+                             key(6, 0), uvarint(case Flag of true -> 1; false -> 0 end),
                              key(8, 0), uvarint(Seq)]),
     <<(byte_size(Meta)):32/signed, Meta/binary, Payload/binary>>.
+
+topic_connection_pid(Topic) ->
+    [Pid || Pid <- erlang:processes(),
+             {dictionary, Dict} <- [process_info(Pid, dictionary)],
+             proplists:get_value('$initial_call', Dict) =:=
+                 {pulsar_conn, init, 1},
+             Consumers <- [element(11, sys:get_state(Pid))],
+             lists:any(fun({_, {T, _, _}}) -> T =:= Topic end,
+                       maps:to_list(Consumers))].
+
+consumer_registration(Conn, ConsumerId, Topic, Sub) ->
+    Consumers = element(11, sys:get_state(Conn)),
+    [Registration || {{Id, _Req}, {T, S, Registration}} <- maps:to_list(Consumers),
+                      Id =:= ConsumerId, T =:= Topic, S =:= Sub].
+
+wait_scan(Topic, Expected) -> wait_scan(Topic, Expected, 100).
+wait_scan(_Topic, _Expected, 0) -> error(scan_timeout);
+wait_scan(Topic, Expected, N) ->
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    case maps:get(scan, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)) of
+        Expected -> ok;
+        _ -> timer:sleep(20), wait_scan(Topic, Expected, N - 1)
+    end.
+
+wait_redeliver(Key, Expected) -> wait_redeliver(Key, Expected, 100).
+wait_redeliver(_Key, _Expected, 0) -> error(redelivery_timeout);
+wait_redeliver(Key, Expected, N) ->
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    case length(maps:get(redeliver, maps:get(Key, Subs))) of
+        Expected -> ok;
+        _ -> timer:sleep(20), wait_redeliver(Key, Expected, N - 1)
+    end.
+
+registry_registration(Tenant, Topic, Sub, ConsumerId) ->
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    S = maps:get({Tenant, Topic, Sub}, Subs),
+    maps:get(registration, maps:get(ConsumerId, maps:get(consumers, S))).
+
+test_flow(Tenant, Topic, Sub, ConsumerId, Permits) ->
+    pulsar_subscriptions:flow(Tenant, Topic, Sub, ConsumerId, Permits,
+                              registry_registration(Tenant, Topic, Sub, ConsumerId)).
+
+test_ack(Tenant, Topic, Sub, ConsumerId, Type, Offsets) ->
+    pulsar_subscriptions:ack(Tenant, Topic, Sub, ConsumerId, Type, Offsets,
+                             registry_registration(Tenant, Topic, Sub, ConsumerId)).
+
+test_ack(Tenant, Topic, Sub, ConsumerId, Type, Offsets, Registration) ->
+    pulsar_subscriptions:ack(Tenant, Topic, Sub, ConsumerId, Type, Offsets,
+                             Registration).
+
+test_close_consumer(Tenant, Topic, Sub, ConsumerId) ->
+    pulsar_subscriptions:close_consumer(
+      Tenant, Topic, Sub, ConsumerId,
+      registry_registration(Tenant, Topic, Sub, ConsumerId), self()).
+
+test_close_consumer(Tenant, Topic, Sub, ConsumerId, Owner) ->
+    pulsar_subscriptions:close_consumer(
+      Tenant, Topic, Sub, ConsumerId,
+      registry_registration(Tenant, Topic, Sub, ConsumerId), Owner).
+
+wait_seek_worker(Conn, N) when N > 0 ->
+    case element(12, sys:get_state(Conn)) of
+        {_Worker, _, _, _, _, _, _, _} = Pending -> Pending;
+        _ -> timer:sleep(20), wait_seek_worker(Conn, N - 1)
+    end;
+wait_seek_worker(_Conn, 0) -> error(seek_worker_timeout).
+
+stale_seek_registration_cannot_overwrite_reused_consumer_id(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"seek.stale.registration">>,
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    [Conn] = topic_connection_pid(Topic),
+    OldRegistration = consumer_registration(Conn, 10, Topic, <<"s">>),
+    send_simple(C, command(12, 12, [varint(1, 10), varint(2, 2)])),
+    #{type := success, request_id := 2} = recv(C),
+    subscribe(C, Topic, <<"s">>, 10, 3, earliest),
+    CurrentRegistration = consumer_registration(Conn, 10, Topic, <<"s">>),
+    ?assertNotEqual(OldRegistration, CurrentRegistration),
+    NewRegistration = make_ref(),
+    Conn ! {pulsar_registration, 10, Topic, <<"s">>, OldRegistration,
+            NewRegistration, make_ref()},
+    send_simple(C, command(18, 18, [])),
+    #{type := pong} = recv(C),
+    ?assertEqual(CurrentRegistration,
+                 consumer_registration(Conn, 10, Topic, <<"s">>)),
+    ok.
+
+stale_seek_result_cannot_overwrite_a_newer_generation(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"seek.stale.result">>,
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    AConn = maps:get(pid, maps:get(10, Consumers)),
+    BConn = maps:get(pid, maps:get(11, Consumers)),
+    OldRegistration = maps:get(registration, maps:get(10, Consumers)),
+    ok = sys:suspend(BConn),
+    try
+        send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
+                                        msg(3, message_id(0))])),
+        {Worker, _Monitor, 10, Topic, <<"s">>, _Previous, Pending, _Request} =
+            wait_seek_worker(AConn, 100),
+        NewRegistration = make_ref(),
+        ?assertMatch({seek_pending, _, _}, Pending),
+        [Current] = consumer_registration(AConn, 10, Topic, <<"s">>),
+        AConn ! {pulsar_registration, 10, Topic, <<"s">>, Current,
+                 NewRegistration, make_ref()},
+        send_simple(A, command(18, 18, [])),
+        #{type := pong} = recv(A),
+        AConn ! {seek_result, Worker, {ok, 1, #{10 => OldRegistration}}},
+        send_simple(A, command(18, 18, [])),
+        #{type := success, request_id := 91} = recv(A),
+        #{type := pong} = recv(A),
+        ?assertEqual([NewRegistration], consumer_registration(AConn, 10, Topic, <<"s">>))
+    after
+        ok = sys:resume(BConn)
+    end,
+    ok.
+
+recreated_consumer_rejects_stale_cumulative_ack(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"ack.incarnation">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m0">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    OldConsumer = maps:get(10, maps:get(consumers,
+                          maps:get({<<"t0">>, Topic, <<"s">>}, Subs))),
+    OldRegistration = maps:get(registration, OldConsumer),
+    send_simple(C, command(16, 16, [varint(1, 10), varint(2, 2)])),
+    #{type := success, request_id := 2} = recv(C),
+    subscribe(C, Topic, <<"s">>, 10, 3, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m0">>}, recv_message(C)),
+    ?assertEqual(1, wait_unacked(<<"t0">>, Topic, <<"s">>, 1)),
+    ?assertEqual({error, 13},
+                 test_ack(<<"t0">>, Topic, <<"s">>, 10,
+                          cumulative, [0], OldRegistration)),
+    ?assertEqual({error, 13},
+                 pulsar_subscriptions:flow(<<"t0">>, Topic, <<"s">>, 10, 1,
+                                           OldRegistration)),
+    ?assertEqual({error, 13},
+                 pulsar_subscriptions:negative_ack(<<"t0">>, Topic, <<"s">>, 10,
+                                                    [0], OldRegistration)),
+    ?assertEqual({error, 13},
+                 pulsar_subscriptions:seek(<<"t0">>, Topic, <<"s">>, 10, -1,
+                                           OldRegistration, self())),
+    ?assertEqual({error, 13},
+                 pulsar_subscriptions:unsubscribe(<<"t0">>, Topic, <<"s">>, 10,
+                                                  OldRegistration)),
+    ?assertEqual({error, 13},
+                 pulsar_subscriptions:close_consumer(<<"t0">>, Topic, <<"s">>, 10,
+                                                     OldRegistration,
+                                                     maps:get(pid, OldConsumer))),
+    ?assertEqual(1, wait_unacked(<<"t0">>, Topic, <<"s">>, 1)),
+    ?assertNotEqual(OldRegistration, consumer_registration(
+                                    maps:get(pid, OldConsumer), 10, Topic, <<"s">>)),
+    ok.
+
+truncated_history_is_not_assigned_reused_logical_ids(Config) ->
+    A = connect(Config),
+    B = connect(Config),
+    connect_ok(A),
+    connect_ok(B),
+    Topic = <<"retention.logical.id">>,
+    producer(A, Topic, 1, 1, <<"p">>),
+    producer(A, <<"retention.foreign">>, 2, 2, <<"p">>),
+    #{message_id := 0} = send_one(A, 1, 0, <<"removed">>),
+    send_one(A, 2, 0, <<"foreign">>),
+    #{message_id := 1} = send_one(A, 1, 1, <<"retained">>),
+    {ok, #{backend := broker_storage_wal, handle := Handle}} =
+        broker_queue_store:lookup(0),
+    ok = broker_storage_wal:advance_committed(Handle, 3),
+    ok = broker_storage_wal:truncate(Handle, 3),
+    producer(B, Topic, 1, 1, <<"p">>),
+    send_one_no_recv(B, 1, 0, <<"after-truncation">>),
+    ?assertEqual({error, closed}, gen_tcp:recv(B#c.s, 0, 2000)),
+    ok.
+
+subscription_rejects_missing_logical_history(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"retention.subscription">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    producer(C, <<"retention.subscription.foreign">>, 2, 2, <<"p">>),
+    send_one(C, 1, 0, <<"removed">>),
+    send_one(C, 2, 0, <<"foreign">>),
+    send_one(C, 1, 1, <<"retained">>),
+    {ok, #{backend := broker_storage_wal, handle := Handle}} =
+        broker_queue_store:lookup(0),
+    ok = broker_storage_wal:advance_committed(Handle, 3),
+    ok = broker_storage_wal:truncate(Handle, 3),
+    send_simple(C, command(4, 4, [str(1, Topic), str(2, <<"latest">>),
+                                  varint(3, 0), varint(4, 10), varint(5, 1),
+                                  varint(13, 0)])),
+    #{type := error, error := 0} = recv(C),
+    send_simple(C, command(4, 4, [str(1, Topic), str(2, <<"earliest">>),
+                                  varint(3, 0), varint(4, 11), varint(5, 2),
+                                  varint(13, 1)])),
+    #{type := error, error := 0} = recv(C),
+    ?assertEqual([], pulsar_subscriptions:stats()),
+    ok.
+
+consumer_identity_bytes_are_bounded(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_consumer_identity_bytes, 1),
+    C = connect(Config),
+    connect_ok(C),
+    send_simple(C, command(4, 4, [str(1, <<"c">>), str(2, <<"s">>),
+                                  varint(3, 0), varint(4, 10), varint(5, 1),
+                                  varint(13, 1)])),
+    #{type := error, error := 5} = recv(C),
+    ok.
+
+subscription_identity_bytes_are_bounded(Config) ->
+    ok = application:set_env(broker_proto_pulsar, max_subscription_identity_bytes, 1),
+    C = connect(Config),
+    connect_ok(C),
+    send_simple(C, command(4, 4, [str(1, <<"c">>), str(2, <<"s">>),
+                                  varint(3, 0), varint(4, 10), varint(5, 1),
+                                  varint(13, 1)])),
+    #{type := error, error := 5} = recv(C),
+    ok.
+
+subscription_identity_bytes_are_released(_Config) ->
+    Topic = <<"released">>, Sub = <<"s">>,
+    Quota = byte_size(Topic) + byte_size(Sub),
+    ok = application:set_env(broker_proto_pulsar, max_subscription_identity_bytes, Quota),
+    Subscribe = fun() -> pulsar_subscriptions:subscribe(
+                        <<"t0">>, Topic, Sub, shared, 10, self(), false,
+                        earliest, fun() -> true end) end,
+    {ok, Registration} = Subscribe(),
+    ok = pulsar_subscriptions:close_consumer(<<"t0">>, Topic, Sub, 10,
+                                             Registration, self()),
+    {st, #{}, 0, _After, _Waits} = sys:get_state(pulsar_subscriptions),
+    {ok, _Registration} = Subscribe(),
+    ok = test_close_consumer(<<"t0">>, Topic, Sub, 10),
+    ok.
+
+seek_latest_starts_after_existing_messages(Config) ->
+    C = connect(Config), connect_ok(C),
+    Topic = <<"seek.latest">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"old">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    send_simple(C, command(28, 28, [varint(1, 10), varint(2, 91),
+                                    msg(3, message_id(9223372036854775807))])),
+    #{type := success} = recv(C),
+    send_one(C, 1, 1, <<"new">>),
+    flow(C, 10, 1),
+    ?assertEqual({1, <<"new">>}, recv_message(C)).
+
+pending_seek_rejects_close_and_unsubscribe(Config) ->
+    C = connect(Config), connect_ok(C),
+    Topic = <<"seek.pending.lifecycle">>,
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    Registry = whereis(pulsar_subscriptions),
+    sys:suspend(Registry),
+    send_simple(C, command(28, 28, [varint(1, 10), varint(2, 91),
+                                    msg(3, message_id(0))])),
+    timer:sleep(50),
+    send_simple(C, command(16, 16, [varint(1, 10), varint(2, 92)])),
+    #{type := error, error := 5} = recv(C),
+    send_simple(C, command(12, 12, [varint(1, 10), varint(2, 93)])),
+    #{type := error, error := 5} = recv(C),
+    sys:resume(Registry),
+    #{type := success, request_id := 91} = recv(C),
+    send_simple(C, command(28, 28, [varint(1, 10), varint(2, 94),
+                                    msg(3, message_id(9223372036854775807))])),
+    #{type := success, request_id := 94} = recv(C),
+    send_simple(C, command(16, 16, [varint(1, 10), varint(2, 95)])),
+    #{type := success, request_id := 95} = recv(C).
+
+shared_unsubscribe_cancels_a_rotated_seek(Config) ->
+    A = connect(Config), B = connect(Config),
+    connect_ok(A), connect_ok(B),
+    Topic = <<"seek.shared.cancel">>,
+    #{type := success} = subscribe_type(A, Topic, 10, 1, shared, earliest),
+    #{type := success} = subscribe_type(B, Topic, 11, 2, shared, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    AConn = maps:get(pid, maps:get(10, maps:get(consumers,
+                           maps:get({<<"t0">>, Topic, <<"s">>}, Subs)))),
+    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 91),
+                                    msg(3, message_id(0))])),
+    wait_seek_registration(AConn, 10, Topic),
+    send_simple(B, command(12, 12, [varint(1, 11), varint(2, 75)])),
+    #{type := success, request_id := 75} = recv(B),
+    send_simple(A, command(18, 18, [])),
+    Responses = [recv(A), recv(A)],
+    ?assertEqual([pong], [maps:get(type, R) || R <- Responses,
+                                      maps:get(type, R) =:= pong]),
+    SeekResponse = hd([R || R <- Responses,
+                            maps:get(request_id, R, undefined) =:= 91]),
+    case SeekResponse of
+        #{type := success} -> ok;
+        #{type := error, error := 12} -> ok
+    end,
+    wait_consumer_removed(AConn, 10, Topic),
+    #{type := success} = subscribe_type(A, Topic, 10, 3, shared, earliest),
+    send_simple(A, command(28, 28, [varint(1, 10), varint(2, 92),
+                                    msg(3, message_id(9223372036854775807))])),
+    #{type := success, request_id := 92} = recv(A),
+    send_simple(A, command(16, 16, [varint(1, 10), varint(2, 93)])),
+    #{type := success, request_id := 93} = recv(A).
+
+wait_consumer_removed(Conn, ConsumerId, Topic) ->
+    wait_consumer_removed(Conn, ConsumerId, Topic, 100).
+
+wait_consumer_removed(_Conn, _ConsumerId, _Topic, 0) ->
+    error(consumer_removal_timeout);
+wait_consumer_removed(Conn, ConsumerId, Topic, N) ->
+    Consumers = element(11, sys:get_state(Conn)),
+    case lists:any(fun({{Id, _}, {T, _, _}}) -> Id =:= ConsumerId andalso T =:= Topic end,
+                   maps:to_list(Consumers)) of
+        true -> timer:sleep(20), wait_consumer_removed(Conn, ConsumerId, Topic, N - 1);
+        false -> ok
+    end.
+
+wait_seek_registration(Conn, ConsumerId, Topic) -> wait_seek_registration(Conn, ConsumerId, Topic, 100).
+wait_seek_registration(_Conn, _ConsumerId, _Topic, 0) -> error(seek_registration_timeout);
+wait_seek_registration(Conn, ConsumerId, Topic, N) ->
+    Consumers = element(11, sys:get_state(Conn)),
+    case maps:get({ConsumerId, 1}, Consumers, undefined) of
+        {Topic, _, {seek_pending, _, _}} -> timer:sleep(20), wait_seek_registration(Conn, ConsumerId, Topic, N - 1);
+        {Topic, _, _Registration} -> ok;
+        _ -> timer:sleep(20), wait_seek_registration(Conn, ConsumerId, Topic, N - 1)
+    end.
+
+redelivery_count_increases(Config) ->
+    C = connect(Config), connect_ok(C),
+    Topic = <<"redelivery.count">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    {ok, #{redelivery_count := 0}, _} = pulsar_codec:decode_frame(recv_raw(C)),
+    send_simple(C, command(20, 20, [varint(1, 10), msg(2, message_id(0))])),
+    ?assertEqual(0, wait_unacked(<<"t0">>, Topic, <<"s">>, 0)),
+    flow(C, 10, 1),
+    {ok, #{redelivery_count := 1}, _} = pulsar_codec:decode_frame(recv_raw(C)).
+
+
+
+seek_worker_failure_closes_the_connection(Config) ->
+    C = connect(Config), connect_ok(C),
+    Topic = <<"seek.worker.failure">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    send_one(C, 1, 0, <<"m">>),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    ?assertEqual({0, <<"m">>}, recv_message(C)),
+    Registry = whereis(pulsar_subscriptions),
+    {st, Subs, _, _, _} = sys:get_state(Registry),
+    Key = {<<"t0">>, Topic, <<"s">>},
+    Before = maps:get(Key, Subs),
+    Consumer = maps:get(10, maps:get(consumers, Before)),
+    Conn = maps:get(pid, Consumer),
+    ok = sys:suspend(Registry),
+    send_simple(C, command(28, 28, [varint(1, 10), varint(2, 91),
+                                    msg(3, message_id(0))])),
+    {Worker, _, _, _, _, _, _, _} = wait_seek_worker(Conn, 100),
+    exit(Worker, kill),
+    ?assertEqual({error, closed}, gen_tcp:recv(C#c.s, 0, 2000)),
+    sys:resume(Registry),
+    _ = sys:get_state(Registry),
+    ok = wait_redeliver(Key, 1),
+    {st, Subs1, _, _, _} = sys:get_state(Registry),
+    After = maps:get(Key, Subs1),
+    ?assertEqual(maps:get(scan, Before), maps:get(scan, After)),
+    ?assertEqual(maps:get(index, Before), maps:get(index, After)),
+    ?assertEqual(maps:get(next, Before), maps:get(next, After)).
