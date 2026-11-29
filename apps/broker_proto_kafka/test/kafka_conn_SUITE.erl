@@ -27,6 +27,7 @@ all() ->
      produce_then_fetch,
      produce_offsets_are_topic_relative,
      batch_offsets_are_contiguous,
+     produce_preserves_multiple_record_batches,
      list_offsets_earliest_latest,
      empty_topic_fetch_is_empty,
      unknown_partition_is_an_error,
@@ -299,6 +300,21 @@ batch_offsets_are_contiguous(Config) ->
     {3, Got} = fetch(C, <<"ct.batch">>, 0, 0),
     ?assertEqual([0, 1, 2], [maps:get(offset, R) || R <- Got]),
     ?assertEqual([<<"v0">>, <<"v1">>, <<"v2">>],
+                 [maps:get(value, R) || R <- Got]),
+    ok.
+
+produce_preserves_multiple_record_batches(Config) ->
+    C = connect(Config),
+    First = [#{offset => 0, timestamp => 1000, key => undefined,
+               value => <<"first">>, headers => []}],
+    Second = [#{offset => 1, timestamp => 1001, key => undefined,
+                value => <<"second">>, headers => []}],
+    Records = iolist_to_binary([kafka_codec:encode_record_batch(0, First),
+                                kafka_codec:encode_record_batch(1, Second)]),
+    {0, 0} = produce_batch(C, <<"ct.multi-batch">>, 0, Records),
+    {2, Got} = fetch(C, <<"ct.multi-batch">>, 0, 0),
+    ?assertEqual([0, 1], [maps:get(offset, R) || R <- Got]),
+    ?assertEqual([<<"first">>, <<"second">>],
                  [maps:get(value, R) || R <- Got]),
     ok.
 

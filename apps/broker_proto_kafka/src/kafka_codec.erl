@@ -222,37 +222,44 @@ svarint_bytes(undefined) -> varint(-1);
 svarint_bytes(Bin)       -> [varint(byte_size(Bin)), Bin].
 
 %% @doc Decode one or more v2 batches. Returns
-%% `{ok, [#{base_offset := integer(), records := [record()]}]}' or
+%% `{ok, [#{base_offset := integer(), records := [record()]}], Tail}' or
 %% `{error, Reason}'. `records' carry absolute offsets and absolute timestamps.
-decode_record_batches(<<>>) ->
-    {ok, []};
-decode_record_batches(undefined) ->
-    {ok, []};
-decode_record_batches(<<BaseOffset:64/signed, BatchLength:32/signed, Rest/binary>>)
+decode_record_batches_acc(<<>>, Acc) ->
+    {ok, lists:reverse(Acc), <<>>};
+decode_record_batches_acc(<<BaseOffset:64/signed, BatchLength:32/signed, Rest/binary>>,
+                          Acc)
   when byte_size(Rest) >= BatchLength ->
     <<Batch:BatchLength/binary, Tail/binary>> = Rest,
     <<_Epoch:32/signed, Magic:8, Crc:32/unsigned, Checked/binary>> = Batch,
     case crc32c(Checked) of
-        Crc -> decode_batch_body(BaseOffset, Magic, Checked, Tail);
+        Crc -> decode_batch_body(BaseOffset, Magic, Checked, Tail, Acc);
         _   -> {error, {crc_mismatch, BaseOffset}}
     end;
-decode_record_batches(_) ->
+decode_record_batches_acc(_, _Acc) ->
     {error, truncated_batch}.
+
+decode_record_batches(<<>>) ->
+    {ok, [], <<>>};
+decode_record_batches(undefined) ->
+    {ok, [], <<>>};
+decode_record_batches(Bin) ->
+    decode_record_batches_acc(Bin, []).
 
 decode_batch_body(BaseOffset, 2, <<Attributes:16/signed,
                                 _LastDelta:32/signed, BaseTs:64/signed,
                                 _MaxTs:64/signed, _Pid:64/signed, _Pepoch:16/signed,
                                 _Seq:32/signed, Count:32/signed, RecordsBin/binary>>,
-                   Tail) when Attributes band 7 =:= 0 ->
+                   Tail, Acc) when Attributes band 7 =:= 0 ->
     case decode_records(BaseOffset, BaseTs, Count, RecordsBin, Tail, []) of
         {ok, Records, Tail2} ->
-            {ok, [#{base_offset => BaseOffset, records => Records}], Tail2};
+            decode_record_batches_acc(
+              Tail2, [#{base_offset => BaseOffset, records => Records} | Acc]);
         {error, _} = Error ->
             Error
     end;
-decode_batch_body(_BaseOffset, Magic, _Checked, _Tail) when Magic =/= 2 ->
+decode_batch_body(_BaseOffset, Magic, _Checked, _Tail, _Acc) when Magic =/= 2 ->
     {error, {unsupported_magic, Magic}};
-decode_batch_body(_BaseOffset, _Magic, _Checked, _Tail) ->
+decode_batch_body(_BaseOffset, _Magic, _Checked, _Tail, _Acc) ->
     {error, unsupported_compression}.
 
 decode_records(_BaseOffset, _BaseTs, 0, _Bin, Tail, Acc) ->

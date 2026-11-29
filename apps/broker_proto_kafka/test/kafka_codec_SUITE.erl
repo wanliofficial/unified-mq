@@ -18,6 +18,7 @@ all() ->
      crc32c_known_vector,
      record_batch_roundtrip,
      record_batch_multiple_records,
+     record_batch_multiple_batches,
      record_batch_headers_and_timestamps,
      record_batch_crc_detects_corruption,
      record_batch_truncated,
@@ -120,6 +121,20 @@ record_batch_multiple_records(_Config) ->
                  [maps:get(value, R) || R <- Decoded]),
     ok.
 
+record_batch_multiple_batches(_Config) ->
+    First = [#{offset => 0, timestamp => 1000, key => undefined,
+               value => <<"first">>, headers => []}],
+    Second = [#{offset => 1, timestamp => 1001, key => undefined,
+                value => <<"second">>, headers => []}],
+    Bin = iolist_to_binary([kafka_codec:encode_record_batch(0, First),
+                            kafka_codec:encode_record_batch(1, Second)]),
+    {ok, Batches, <<>>} = kafka_codec:decode_record_batches(Bin),
+    ?assertEqual([0, 1], [maps:get(base_offset, B) || B <- Batches]),
+    ?assertEqual([<<"first">>, <<"second">>],
+                 [maps:get(value, R) || B <- Batches,
+                                      R <- maps:get(records, B)]),
+    ok.
+
 record_batch_headers_and_timestamps(_Config) ->
     Records = [#{offset => 0, timestamp => 1234, key => undefined,
                  value => <<"body">>,
@@ -153,6 +168,6 @@ record_batch_truncated(_Config) ->
     ok.
 
 empty_batch(_Config) ->
-    ?assertEqual({ok, []}, kafka_codec:decode_record_batches(<<>>)),
+    ?assertEqual({ok, [], <<>>}, kafka_codec:decode_record_batches(<<>>)),
     ?assertEqual(<<>>, kafka_codec:encode_record_batch(0, [])),
     ok.
