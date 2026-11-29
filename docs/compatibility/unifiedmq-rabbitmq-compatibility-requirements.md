@@ -59,7 +59,7 @@ AMQP 能力是自研适配器，源码约 1,200 行：
 | RQ-09 | P1 | `basic.get` | 恒回 `basic.get-empty` | 有消息则 `get-ok` + body，队列中移除或进入 unacked |
 | RQ-10 | P1 | `basic.recover` | 只回 `recover-ok`，不重投 | `requeue=true` 时未 ack 消息以 `redelivered=1` 再次投递 |
 | RQ-11 | P1 | 重投标志 | `basic.deliver` 的 redelivered 写死 0 | nack/recover/连接断开后再投必须为 1 |
-| RQ-12 | P1 | 队列计数与清空 | `declare-ok` 消息数恒 0；`purge` / `delete` 回 0 且不删日志 | 计数反映就绪消息；purge 删除就绪消息；delete 删除队列及其消息 |
+| RQ-12 | P1 | 队列计数与清空 | `declare-ok` 已统计当前队列的就绪消息；purge 删除就绪消息并返回实际条数；delete 删除队列拥有的持久游标，但尚不删除底层消息；consumer-count 仍只统计本连接 | 计数反映就绪消息；purge 删除就绪消息；delete 删除队列及其消息 |
 | RQ-13 | P1 | 队列参数 | arguments 表解析后丢弃 | TTL、死信、最大长度、溢出策略、队列类型、单活消费者、优先级、备用交换机生效 |
 | RQ-14 | P1 | headers 交换机 | 可以声明，路由恒不匹配 | `x-match` = `all` / `any` |
 | RQ-15 | P1 | 预置交换机 | 只有 `""` | `amq.direct`、`amq.fanout`、`amq.topic`、`amq.headers`、`amq.match` 存在且不可删除 |
@@ -144,7 +144,7 @@ AMQP 能力是自研适配器，源码约 1,200 行：
 
 #### RQ-09 basic.get
 
-- 现状：method 70 恒回 `basic.get-empty`。
+- 现状：`basic.get` 已能读取先于消费者写入的积压，但 `get-ok` 的 message-count 仍为 0。
 - 目标：有就绪消息时回 `get-ok`（delivery-tag、redelivered、exchange、routing-key、message-count）加 content。`no-ack=false` 时该条进入 unacked，之后可以 ack。队列空时才 `get-empty`。
 - 验收：发布 2 条，get 两次得到这两条且 message-count 递减；第三次 empty。ack 之后消息不再被 get 到。
 
@@ -156,14 +156,26 @@ AMQP 能力是自研适配器，源码约 1,200 行：
 
 #### RQ-12 计数、purge、delete 真实作用到消息
 
-- 现状：`queue.declare-ok` 的 message-count 恒为 0，consumer-count 只统计本连接。`queue.purge` 回 0，不删消息。`queue.delete` 回 0，只删 ETS。`if-unused` 只看本连接的消费者。
+- 现状：`queue.declare-ok` 已按队列拥有的共享游标统计就绪消息（不含未 ack），consumer-count 仍只统计本连接。`queue.purge` 通过持久游标中的 ack 洞逻辑删除就绪消息并返回实际条数。`queue.delete` 删除队列实体和游标，但尚不删除 `broker_queue` 日志中的消息。`if-unused` 仍只看本连接。
 - 目标：
   - message-count 是就绪条数，不含未 ack。
   - consumer-count 是该队列上所有连接的消费者数。
   - purge 删除就绪消息并返回删除条数，未 ack 的保留。
   - delete 删除队列、绑定和全部剩余消息，返回删除的消息数。
   - `if-unused` / `if-empty` 在仍有消费者或仍有消息时回 406，且对象还在。
-- 验收：两连接各挂一个消费者时，任一连接 declare 看到 consumer-count=2。发布 10 条、不 ack 地取走 3 条后 purge，返回 7，随后 ack 的 3 条仍可完成；delete 后再 passive declare 得 404，消息不可再读。
+- 本轮实现边界（RQ-12）：
+  - purge 与 claim 在 worker 本地及 Raft/RA 路径共用同一序列化游标；未 ack 的 assignment 和原 delivery-tag 保留。消费者离开时，其 lease 也通过同一 worker/RA 路径回池。
+  - `no-wait=true` 成功不回包；队列不存在时两种 no-wait 取值均为通道 404；空队列返回 0。
+  - 共享分区中的其他 destination 或租户只在当前队列游标上跳过，不计入 purge 条数，也不修改另一队列的游标；租户条件取自队列实体的权威 `tenant_id`。
+  - purge 分页预检全部分区并模拟最终游标，扫描失败或稀疏 ack 洞超过 `shared_state_max` 时不改变任何游标；本地提交会逐页复读并暂存游标演算，单分区全部复读成功后才一次性写入，避免第二页失败留下半提交。RA 提交仍逐页执行，避免把整段日志和 offset 列表放入内存。
+  - `queue.delete` 要求 `admin` ACL，`basic.get` 要求 `subscribe` ACL；拒绝发生在拓扑、游标或 assignment 变更之前。
+  - 队列实体在消费者离开和 broker 重启后保留，仅 `queue.delete` 删除；重新声明可从游标文件恢复 purge 进度。拓扑仍为临时 ETS，vhost 隔离不在本轮范围。
+  - 队列实体持久化单调 generation；RA 为每个队列 incarnation 保存 live/deleted 生命周期，非 RA 模式把 generation 写在不随 `.subs` 删除的独立持久文件，两种模式重启后都不会重复旧代。delete 后的旧代 purge/claim/ack/release/reclaim/join/leave 被拒绝且不写 assignment/cache，重新声明获得新代并从空 assignment 开始，避免延迟命令 resurrect 已删除队列或污染重建队列。snapshot 保留生命周期与代次。deleted tombstone 与非 RA `.generation` 文件暂不压缩，长期大量创建/删除队列会累积状态，属于后续运维项。
+  - AMQP delivery 记录携带投递时 generation；旧代 ACK/NACK/recover/channel-close 不能改写重建队列的游标。claim 同时复核 generation 与 consumer 成员身份；`queue.delete` 后本连接收到 `basic.cancel`，其他连接的旧 consumer 也不能直接消费重建队列。RA ack/release 的暂时错误向调用方传播，AMQP 保留对应 delivery tag，不把未完成 assignment 伪装成已完成。RA 删除成功但本地清理前崩溃时，下一次 declare/get 核对持久化 generation；确认 stale/unknown 后删除陈旧 `.subs`/`.cursors` 并重建，quorum 不可用则保留本地状态并返回错误。
+  - cursor 文件在 purge 成功前同步落盘，即使未 ack 的 `low` 不动也强制刷新；持久化失败返回通道错误，不伪装成功。
+  - 若高水位已预留 offset、记录尚不可读，scan 返回错误而不会少计后成功。多分区 purge 不是跨分区事务：预检后的提交阶段若发生后续分区读取或 RA 失败，先前分区可能已保留逻辑删除进度；RA 命令逐页重新检查 assignment 和容量上限，重试安全，但返回条数只覆盖本次成功提交的部分。
+  - 完整 `queue.delete` 消息删除/计数、全局 consumer-count、`if-empty` 仍未实现，继续作为 RQ-12/RQ-16 的后续差异，不宣称完全兼容。
+- 验收：CT 与官方 `amqp091-go` 用例覆盖就绪计数、未 ack 原 delivery-tag 可 ACK、空 purge=0、no-wait 静默、缺失队列 404、共享分区隔离及消费者离开/重启后的 purge 进度。delete 后 passive declare 得 404；重新声明会从 earliest 重建队列游标，旧日志记录仍可读，因此 delete 的消息删除/计数验收仍未达成。两连接 consumer-count=2 仍待实现。
 
 #### RQ-13 队列与消息参数
 

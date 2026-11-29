@@ -21,6 +21,15 @@ all() -> [claim_moves_owner_when_holding_replica,
           shared_consumers_table_tracks_join_leave,
           shared_reclaim_moves_only_the_named_offsets,
           shared_release_node_frees_every_offset_the_node_hosted,
+          shared_purge_serializes_with_claim_and_preserves_assignments,
+         shared_purge_includes_offsets_released_after_scan,
+          shared_purge_excludes_unrelated_scan_offsets_from_count,
+          shared_purge_overflow_leaves_state_unchanged,
+          shared_delete_drops_only_the_queue_owned_group,
+          shared_lifecycle_fences_deleted_and_recreated_queues,
+          shared_lifecycle_fences_every_scoped_mutation,
+          shared_leave_many_is_atomic_across_queue_generations,
+          shared_lifecycle_survives_snapshot_install,
           shared_assignments_survive_snapshot_install].
 
 %% 同 broker_cluster_session_owner_SUITE 的约定：apply/3 会镜像到本地 cache，
@@ -28,6 +37,9 @@ all() -> [claim_moves_owner_when_holding_replica,
 %% 测试环境与其它套件一致、并在用例间清干净）。
 init_per_testcase(_C, Config) ->
     _ = application:load(broker_cluster),
+    _ = application:load(broker_subscription),
+    ok = application:set_env(broker_subscription, shared_state_max, 4096),
+    ok = application:set_env(broker_subscription, shared_per_consumer_max, 0),
     case broker_cluster_cache:start_link() of
         {ok, Cache} ->
             unlink(Cache),
@@ -170,7 +182,15 @@ assigned_in(State, Sub, P) ->
 %% The ClientIds hosted on `Node' out of a state's `shared_consumers'.
 consumers_on(State, Node) ->
     Cs = maps:get(shared_consumers, State, #{}),
-    [ClientId || {{_Sub, ClientId}, N} <- maps:to_list(Cs), N =:= Node].
+    [ClientId || {{_Sub, ClientId}, Host} <- maps:to_list(Cs),
+                 consumer_on(Host, Node)].
+
+consumer_on(Node, Node) ->
+    true;
+consumer_on({Node, _Generation}, Node) ->
+    true;
+consumer_on(_Host, _Node) ->
+    false.
 
 shared_claim_assigns_without_duplicate_across_calls(_Config) ->
     S0 = #{partitions => #{}},
@@ -226,6 +246,16 @@ shared_release_returns_all_of_a_consumer(_Config) ->
                           #{index => 2}, {shared_release, Sub, 0, <<"c1">>}, S1),
     %% Release returns everything c1 held and empties its assigned set.
     ?assertEqual(#{}, assigned_in(S2, Sub, 0)),
+    %% RQ-12: once the last member leaves, those offsets are ready and purge must
+    %% remove them rather than treating the departed member as a live assignment.
+    {S3, {ok, 2}, []} = broker_cluster_meta_machine:apply(
+                          #{index => 3}, {shared_purge, Sub, 0, [1, 2], [], 4096}, S2),
+    ?assertEqual(3, broker_cursor:next_read(
+      maps:get({Sub, 0}, maps:get(shared_assignments, S3)))),
+    {S4, {ok, [3]}, []} = broker_cluster_meta_machine:apply(
+                          #{index => 4},
+                          {shared_claim, Sub, 0, <<"c2">>, 1, 100, #{}, 0}, S3),
+    ?assertEqual(#{3 => <<"c2">>}, assigned_in(S4, Sub, 0)),
     ok.
 
 shared_consumers_table_tracks_join_leave(_Config) ->
@@ -294,6 +324,213 @@ shared_release_node_frees_every_offset_the_node_hosted(_Config) ->
     %% The crashed node's consumer entries are dropped; c2's (on n2) remains.
     ?assertEqual([<<"c2">>], consumers_on(S7, 'n2@host')),
     ?assertEqual([], consumers_on(S7, 'n1@host')),
+    ok.
+
+shared_purge_serializes_with_claim_and_preserves_assignments(_Config) ->
+    S0 = #{partitions => #{}},
+    Sub = {shared, term_to_binary({<<"t">>, <<"q">>}), <<"amqp/q">>},
+    {S1, {ok, [1, 2]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_claim, Sub, 0, <<"c1">>, 2, 100, #{}, 0}, S0),
+    %% This list was scanned while 2 was ready, but a claim wins before apply.
+    {S2, {ok, 1}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_purge, Sub, 0, [1, 2, 3], [], 4096}, S1),
+    Row = maps:get({Sub, 0}, maps:get(shared_assignments, S2)),
+    ?assertEqual(#{1 => <<"c1">>, 2 => <<"c1">>}, maps:get(assigned, Row)),
+    ?assertEqual(#{3 => true}, maps:get(acked, Row)),
+    %% A later claim sees offset 3 as acked and continues at 4; it cannot revive
+    %% the purged record. The original delivery tags (1 and 2) remain ACKable.
+    {S3, {ok, [4]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3}, {shared_claim, Sub, 0, <<"c2">>, 1, 100, #{}, 0}, S2),
+    ?assertEqual(#{1 => <<"c1">>, 2 => <<"c1">>, 4 => <<"c2">>},
+                 maps:get(assigned, maps:get({Sub, 0},
+                                             maps:get(shared_assignments, S3)))),
+    {S4, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 4}, {shared_ack, Sub, 0, 1, <<"c1">>}, S3),
+    {S5, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 5}, {shared_ack, Sub, 0, 2, <<"c1">>}, S4),
+    ?assertEqual(4, broker_cursor:next_read(
+      maps:get({Sub, 0}, maps:get(shared_assignments, S5)))),
+    ok.
+
+shared_purge_includes_offsets_released_after_scan(_Config) ->
+    S0 = #{partitions => #{}},
+    Sub = {shared, term_to_binary({<<"t">>, <<"q">>}), <<"amqp/q">>},
+    {S1, {ok, [1, 2]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_claim, Sub, 0, <<"c1">>, 2, 100, #{}, 0}, S0),
+    %% The preliminary worker scan saw only 3 as ready; c1 releases 1 and 2
+    %% before the purge command reaches the serial apply point.
+    {S2, {ok, 2}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_release, Sub, 0, <<"c1">>}, S1),
+    {S3, {ok, 3}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3}, {shared_purge, Sub, 0, [3, 1, 2], [], 4096}, S2),
+    ?assertEqual(4, broker_cursor:next_read(
+      maps:get({Sub, 0}, maps:get(shared_assignments, S3)))),
+    ok.
+
+shared_purge_excludes_unrelated_scan_offsets_from_count(_Config) ->
+    S0 = #{partitions => #{}},
+    SubA = {shared, <<"a">>, <<"amqp/a">>},
+    SubB = {shared, <<"b">>, <<"amqp/b">>},
+    {S1, {ok, [1, 2]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_claim, SubB, 0, <<"cb">>, 2, 100, #{}, 0}, S0),
+    %% Queue A skips offset 2 (Queue B's record) while purging only offset 1.
+    {S2, {ok, 1}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_purge, SubA, 0, [1], [2], 4096}, S1),
+    RowA = maps:get({SubA, 0}, maps:get(shared_assignments, S2)),
+    ?assertEqual(#{}, maps:get(acked, RowA)),
+    RowB = maps:get({SubB, 0}, maps:get(shared_assignments, S2)),
+    ?assertEqual(#{1 => <<"cb">>, 2 => <<"cb">>}, maps:get(assigned, RowB)),
+    #{} = maps:get(acked, RowB),
+    ok.
+
+shared_purge_overflow_leaves_state_unchanged(_Config) ->
+    S0 = #{partitions => #{}},
+    Sub = {shared, <<"budget">>, <<"amqp/budget">>},
+    {S1, {ok, [1, 2]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_claim, Sub, 0, <<"held">>, 2, 100, #{}, 0}, S0),
+    {S2, {error, overflow}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_purge, Sub, 0, [2, 3, 4], [], 2}, S1),
+    ?assertEqual(maps:get(shared_assignments, S1),
+                 maps:get(shared_assignments, S2)),
+    {S3, {ok, 2}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3}, {shared_purge, Sub, 0, [2, 3, 4], [], 5}, S2),
+    ?assertEqual(#{1 => <<"held">>, 2 => <<"held">>},
+                 assigned_in(S3, Sub, 0)),
+    ok.
+
+shared_delete_drops_only_the_queue_owned_group(_Config) ->
+    S0 = #{partitions => #{}},
+    SubA = {shared, <<"a">>, <<"amqp/a">>},
+    SubB = {shared, <<"b">>, <<"amqp/b">>},
+    {S1, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_join, SubA, <<"ca">>, node()}, S0),
+    {S2, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_join, SubB, <<"cb">>, node()}, S1),
+    {S3, {ok, [1]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3}, {shared_claim, SubA, 0, <<"ca">>, 1, 100, #{}, 0}, S2),
+    {S4, {ok, [1]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 4}, {shared_claim, SubB, 0, <<"cb">>, 1, 100, #{}, 0}, S3),
+    {S5, {ok, deleted}, []} = broker_cluster_meta_machine:apply(
+      #{index => 5}, {shared_delete, SubA}, S4),
+    ?assertEqual(not_found, assigned_in(S5, SubA, 0)),
+    %% SubB's rows/consumer registration are intact.
+    ?assertEqual(#{1 => <<"cb">>}, assigned_in(S5, SubB, 0)),
+    ?assertEqual([<<"cb">>], consumers_on(S5, node())),
+    ok.
+
+shared_lifecycle_fences_deleted_and_recreated_queues(_Config) ->
+    S0 = #{partitions => #{}},
+    Sub = {shared, term_to_binary({<<"t">>, <<"q">>}), <<"amqp/q">>},
+    {S1, {ok, G1}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_restore, Sub, new, #{}}, S0),
+    {S2, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_join, Sub, <<"old">>, node(), G1}, S1),
+    {S3, {ok, [1, 2]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3},
+      {shared_claim, Sub, 0, <<"old">>, 2, 100, #{}, 0, G1}, S2),
+    {S4, {ok, deleted}, []} = broker_cluster_meta_machine:apply(
+      #{index => 4}, {shared_delete, Sub, G1}, S3),
+    {S5, {error, {stale_generation, deleted, _, G1}}, []} =
+      broker_cluster_meta_machine:apply(
+        #{index => 5}, {shared_purge, Sub, 0, [1, 2], [], 4096, G1}, S4),
+    {S6, {error, {stale_generation, deleted, _, G1}}, []} =
+      broker_cluster_meta_machine:apply(
+        #{index => 6},
+        {shared_claim, Sub, 0, <<"old">>, 2, 100, #{}, 0, G1}, S5),
+    ?assertEqual(S4, S6),
+    {S7, {error, {stale_generation, deleted, _, G1}}, []} =
+      broker_cluster_meta_machine:apply(
+        #{index => 7}, {shared_restore, Sub, G1, #{}}, S6),
+    {S8, {ok, G2}, []} = broker_cluster_meta_machine:apply(
+      #{index => 8}, {shared_restore, Sub, new, #{}}, S7),
+    ?assert(G2 > G1),
+    {S9, {error, {stale_generation, live, G2, G1}}, []} =
+      broker_cluster_meta_machine:apply(
+        #{index => 9},
+        {shared_claim, Sub, 0, <<"old">>, 2, 100, #{}, 0, G1}, S8),
+    ?assertEqual(S8, S9),
+    {S10, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 10}, {shared_join, Sub, <<"new">>, node(), G2}, S9),
+    {S11, {ok, [1]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 11},
+      {shared_claim, Sub, 0, <<"new">>, 1, 100, #{}, 0, G2}, S10),
+    ?assertEqual(#{1 => <<"new">>}, assigned_in(S11, Sub, 0)),
+    ok.
+
+shared_lifecycle_fences_every_scoped_mutation(_Config) ->
+    S0 = #{partitions => #{}},
+    Sub = {shared, term_to_binary({<<"t">>, <<"q">>}), <<"amqp/q">>},
+    {S1, {ok, G}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_restore, Sub, new, #{}}, S0),
+    {S2, {ok, Node}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_join, Sub, <<"c">>, node(), G}, S1),
+    {S3, {ok, [1]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3},
+      {shared_claim, Sub, 0, <<"c">>, 1, 100, #{}, 0, G}, S2),
+    {S4, {ok, deleted}, []} = broker_cluster_meta_machine:apply(
+      #{index => 4}, {shared_delete, Sub, G}, S3),
+    Commands = [
+      {shared_ack, Sub, 0, 1, <<"c">>, G},
+      {shared_release, Sub, 0, <<"c">>, G},
+      {shared_reclaim, Sub, 0, <<"c">>, <<"d">>, [1], G},
+      {shared_join, Sub, <<"c">>, Node, G},
+      {shared_leave, Sub, <<"c">>, G},
+      {shared_delete, Sub, G}
+    ],
+    lists:foreach(
+      fun({Command, Index}) ->
+              {S5, {error, {stale_generation, deleted, _, G}}, []} =
+                broker_cluster_meta_machine:apply(#{index => Index},
+                                                  Command, S4),
+              ?assertEqual(S4, S5)
+      end, lists:zip(Commands, lists:seq(5, 10))),
+    ok.
+
+shared_leave_many_is_atomic_across_queue_generations(_Config) ->
+    S0 = #{partitions => #{}},
+    A = {shared, <<"a">>, <<"amqp/a">>},
+    B = {shared, <<"b">>, <<"amqp/b">>},
+    {S1, {ok, GA}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_restore, A, new, #{}}, S0),
+    {S2, {ok, GB}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_restore, B, new, #{}}, S1),
+    {S3, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 3}, {shared_join, A, <<"c">>, node(), GA}, S2),
+    {S4, {ok, _}, []} = broker_cluster_meta_machine:apply(
+      #{index => 4}, {shared_join, B, <<"c">>, node(), GB}, S3),
+    {S5, {ok, [1]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 5}, {shared_claim, A, 0, <<"c">>, 1, 10, #{}, 0, GA}, S4),
+    {S6, {ok, [1]}, []} = broker_cluster_meta_machine:apply(
+      #{index => 6}, {shared_claim, B, 0, <<"c">>, 1, 10, #{}, 0, GB}, S5),
+    {S7, {error, {stale_generation, live, GB, _}}, []} =
+      broker_cluster_meta_machine:apply(
+        #{index => 7}, {shared_leave_many, [{A, GA}, {B, GB + 1}], <<"c">>}, S6),
+    ?assertEqual(S6, S7),
+    {S8, {ok, removed}, []} = broker_cluster_meta_machine:apply(
+      #{index => 8}, {shared_leave_many, [{A, GA}, {B, GB}], <<"c">>}, S7),
+    ?assertEqual(#{}, assigned_in(S8, A, 0)),
+    ?assertEqual(#{}, assigned_in(S8, B, 0)),
+    ?assertEqual([], consumers_on(S8, node())),
+    ok.
+
+shared_lifecycle_survives_snapshot_install(_Config) ->
+    S0 = #{partitions => #{}},
+    Sub = {shared, term_to_binary({<<"t">>, <<"q">>}), <<"amqp/q">>},
+    {S1, {ok, G1}, []} = broker_cluster_meta_machine:apply(
+      #{index => 1}, {shared_restore, Sub, new, #{}}, S0),
+    {S2, {ok, deleted}, []} = broker_cluster_meta_machine:apply(
+      #{index => 2}, {shared_delete, Sub, G1}, S1),
+    ok = broker_cluster_meta_machine:snapshot_installed(
+           #{}, {ok, ignored}, S2, undefined, undefined),
+    {S3, {error, {stale_generation, deleted, _, G1}}, []} =
+      broker_cluster_meta_machine:apply(
+        #{index => 3}, {shared_restore, Sub, G1, #{}}, S2),
+    {S4, {ok, G2}, []} = broker_cluster_meta_machine:apply(
+      #{index => 4}, {shared_restore, Sub, new, #{}}, S3),
+    ?assert(G2 > G1),
+    {S5, {ok, G2}, []} = broker_cluster_meta_machine:apply(
+      #{index => 5}, {shared_restore, Sub, G2, #{}}, S4),
+    ?assertEqual(S4, S5),
     ok.
 
 shared_assignments_survive_snapshot_install(_Config) ->

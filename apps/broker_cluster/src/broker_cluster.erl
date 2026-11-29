@@ -13,8 +13,13 @@
 -export([assign/4, migrate/4, finish_migration/2, remove/1, claim/3,
          set_session_partition_count/1]).
 %% MQ-15: shared assignment ra commands (the cross-node allocation truth).
--export([shared_claim/7, shared_ack/4, shared_release/3, shared_release_node/1,
-         shared_reclaim/5, shared_join/3, shared_leave/2, shared_consumers_on/1]).
+-export([shared_claim/7, shared_claim/8, shared_ack/4, shared_ack/5,
+         shared_release/3, shared_release/4, shared_release_node/1,
+         shared_reclaim/5, shared_reclaim/6, shared_join/3, shared_join/4,
+         shared_leave/2, shared_leave/3, shared_leave_many/2,
+         shared_consumers_on/1,
+         shared_purge/5, shared_purge/6, shared_delete/1, shared_delete/2,
+         shared_restore/3]).
 -export([join/1, join/2, leave/1, leave/2]).
 -export([owner/1, epoch/1, epoch_or_zero/1, replicas/1, snapshot/0,
          partition_view/0]).
@@ -94,14 +99,25 @@ shared_claim(Sub, Partition, ClientId, Max, High, Blocked, PerConsumerMax)
     command({shared_claim, Sub, Partition, ClientId, Max, High, Blocked,
              PerConsumerMax}).
 
+shared_claim(Sub, Partition, ClientId, Max, High, Blocked, PerConsumerMax, Gen)
+  when is_integer(Partition), is_integer(Gen) ->
+    command({shared_claim, Sub, Partition, ClientId, Max, High, Blocked,
+             PerConsumerMax, Gen}).
+
 -spec shared_ack(term(), non_neg_integer(), offset(), binary()) ->
           {ok, non_neg_integer()} | {error, term()}.
 shared_ack(Sub, Partition, Offset, ClientId) ->
     command({shared_ack, Sub, Partition, Offset, ClientId}).
 
+shared_ack(Sub, Partition, Offset, ClientId, Gen) when is_integer(Gen) ->
+    command({shared_ack, Sub, Partition, Offset, ClientId, Gen}).
+
 -spec shared_release(term(), non_neg_integer(), binary()) -> {ok, non_neg_integer()} | {error, term()}.
 shared_release(Sub, Partition, ClientId) ->
     command({shared_release, Sub, Partition, ClientId}).
+
+shared_release(Sub, Partition, ClientId, Gen) when is_integer(Gen) ->
+    command({shared_release, Sub, Partition, ClientId, Gen}).
 
 %% @doc Crash-release: atomically return every offset held by any consumer hosted
 %% on `Node' (across all subs/partitions) to the pool and drop that node's
@@ -118,19 +134,59 @@ shared_release_node(Node) when is_atom(Node) ->
 shared_reclaim(Sub, Partition, FromId, ToId, Offsets) ->
     command({shared_reclaim, Sub, Partition, FromId, ToId, Offsets}).
 
+shared_reclaim(Sub, Partition, FromId, ToId, Offsets, Gen) when is_integer(Gen) ->
+    command({shared_reclaim, Sub, Partition, FromId, ToId, Offsets, Gen}).
+
 -spec shared_join(term(), binary(), node()) -> {ok, node()} | {error, term()}.
 shared_join(Sub, ClientId, Node) ->
     command({shared_join, Sub, ClientId, Node}).
 
+shared_join(Sub, ClientId, Node, Gen) when is_integer(Gen) ->
+    command({shared_join, Sub, ClientId, Node, Gen}).
+
 -spec shared_leave(term(), binary()) -> {ok, removed} | {error, term()}.
 shared_leave(Sub, ClientId) ->
     command({shared_leave, Sub, ClientId}).
+
+shared_leave(Sub, ClientId, Gen) when is_integer(Gen) ->
+    command({shared_leave, Sub, ClientId, Gen}).
+
+-spec shared_leave_many([{term(), non_neg_integer() | undefined}], binary()) ->
+          {ok, removed} | {error, term()}.
+shared_leave_many(Members, ClientId) when is_list(Members) ->
+    command({shared_leave_many, Members, ClientId}).
 
 %% @doc The ClientIds hosted on `Node' -- the nodedown handler uses this to
 %% release exactly a crashed node's offsets.
 -spec shared_consumers_on(node()) -> [binary()] | {error, term()}.
 shared_consumers_on(Node) when is_atom(Node) ->
     command({shared_consumers_on, Node}).
+
+%% @doc RQ-12: readiness is re-evaluated against the same row used by claim in
+%% the state machine. `Other' offsets are acked as scan skips but excluded from
+%% the reported deletion count. Purge never removes a live assignment.
+-spec shared_purge(term(), non_neg_integer(), [offset()], [offset()],
+                   non_neg_integer()) ->
+          {ok, non_neg_integer()} | {error, term()}.
+shared_purge(Sub, Partition, Ready, Other, Limit)
+  when is_integer(Partition), is_integer(Limit) ->
+    command({shared_purge, Sub, Partition, Ready, Other, Limit}).
+
+shared_purge(Sub, Partition, Ready, Other, Limit, Gen)
+  when is_integer(Partition), is_integer(Limit), is_integer(Gen) ->
+    command({shared_purge, Sub, Partition, Ready, Other, Limit, Gen}).
+
+%% @doc Remove the queue-owned group's assignments and consumer registrations.
+%% Cursor files are deleted by the subscription worker after this command commits.
+-spec shared_delete(term()) -> {ok, deleted} | {error, term()}.
+shared_delete(Sub) ->
+    command({shared_delete, Sub}).
+
+shared_delete(Sub, Gen) when is_integer(Gen) ->
+    command({shared_delete, Sub, Gen}).
+
+shared_restore(Sub, Expected, InitRows) when is_map(InitRows) ->
+    command({shared_restore, Sub, Expected, InitRows}).
 
 %% 把 claim 结果映射到对应冻结键。错误形状以 meta_machine:claim/6 为准：
 %% `{error, {not_a_replica, _}}' / `{error, {stale_epoch, _, _}}' /

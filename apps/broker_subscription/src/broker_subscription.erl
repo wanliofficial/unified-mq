@@ -43,9 +43,11 @@
 -include_lib("broker_core/include/broker_message.hrl").
 
 -export([subscribe/3, subscribe/4, join/5, join/6, join/7, unsubscribe/2, leave/2,
-         ack/4, claim/4, release/4, retry/4,
+         ensure_queue/2, join_queue/3, delete_queue/2, queue_ref/2,
+         purge_ready/2, ready_count/2,
+         ack/4, ack/5, claim/4, claim/5, release/4, release/5, retry/4,
          inflight/2, attach/3, detach/2, dispatch/2, dispatch_qos0/1]).
--export([subscriptions/1, cursor/2, session/1, role/2]).
+-export([subscriptions/1, cursor/2, session/1, role/2, generation/1]).
 
 -export_type([sub_ref/0, sub_kind/0, cursors/0, subscription/0]).
 
@@ -131,13 +133,48 @@ join(Kind, Group, ClientId, Filter, QoS, Tenant, Opts) when is_map(Opts) ->
 unsubscribe(ClientId, Filter) ->
     broker_subscription_worker:unsubscribe(ClientId, Filter).
 
-%% @doc Remove one consumer from a group subscription. The last one to leave
-%% deletes the SubRef entirely -- entity, cursors, Router entry and files
-%% (ADR-019 §19.2): a group nobody consumes is not a subscription, and keeping it
-%% would leave `min(cursor)' pinned by a phantom member.
--spec leave(sub_ref(), binary()) -> ok.
+%% @doc Remove one consumer from a group subscription. Ordinary groups disappear
+%% when their last member leaves. Queue-owned entities are the exception: their
+%% cursor progress survives the last consumer and is deleted only by delete_queue/2.
+-spec leave(sub_ref(), binary()) -> ok | {error, term()}.
 leave(SubRef, ClientId) ->
     broker_subscription_worker:leave(SubRef, ClientId).
+
+%% @doc Create (or recover) an AMQP queue's durable cursor identity. `Queue' is
+%% the raw queue name; the routing destination is `<<"amqp/", Queue/binary>>'.
+%% Identity includes tenant, but does not introduce vhost isolation.
+-spec ensure_queue(binary(), binary()) -> {ok, sub_ref()} | {error, term()}.
+ensure_queue(Queue, Tenant) ->
+    broker_subscription_worker:ensure_queue(Queue, Tenant).
+
+-spec join_queue(binary(), binary(), binary()) -> {ok, sub_ref()} | {error, term()}.
+join_queue(Queue, Tenant, ClientId) ->
+    broker_subscription_worker:join_queue(Queue, Tenant, ClientId).
+
+-spec queue_ref(binary(), binary()) -> sub_ref().
+queue_ref(Queue, Tenant) ->
+    broker_subscription_worker:queue_ref(Queue, Tenant).
+
+generation(SubRef) ->
+    broker_subscription_worker:generation(SubRef).
+
+%% @doc Delete the queue-owned entity and cursors. Idempotent. Message deletion
+%% and global consumer-count semantics are intentionally outside this operation.
+-spec delete_queue(binary(), binary()) -> ok | {error, term()}.
+delete_queue(Queue, Tenant) ->
+    broker_subscription_worker:delete_queue(Queue, Tenant).
+
+%% @doc Count/delete currently ready offsets for one destination in a shared log.
+%% Purge serializes with claim and fsyncs its cursor before returning. Live leases
+%% keep their delivery tags; unrelated offsets are skipped only on this cursor and
+%% are not included in the returned purge count.
+-spec ready_count(sub_ref(), binary()) -> {ok, non_neg_integer()} | {error, term()}.
+ready_count(SubRef, Destination) ->
+    broker_subscription_worker:ready_count(SubRef, Destination).
+
+-spec purge_ready(sub_ref(), binary()) -> {ok, non_neg_integer()} | {error, term()}.
+purge_ready(SubRef, Destination) ->
+    broker_subscription_worker:purge_ready(SubRef, Destination).
 
 %%%_* Consumption ---------------------------------------------------------
 
@@ -159,6 +196,10 @@ leave(SubRef, ClientId) ->
 ack(SubRef, PartitionId, Offset, Consumer) ->
     broker_subscription_worker:ack(SubRef, PartitionId, Offset, Consumer).
 
+ack(SubRef, PartitionId, Offset, Consumer, Generation) ->
+    broker_subscription_worker:ack(SubRef, PartitionId, Offset, Consumer,
+                                    Generation).
+
 %% @doc Take up to `Max' unassigned offsets of a **shared** subscription
 %% (ADR-019 §19.1). The worker is the serializer: it reads the partition's high
 %% watermark, asks `broker_cursor:claim/5' for the next unassigned page and
@@ -176,6 +217,10 @@ ack(SubRef, PartitionId, Offset, Consumer) ->
 claim(SubRef, PartitionId, Max, Consumer) ->
     broker_subscription_worker:claim(SubRef, PartitionId, Max, Consumer).
 
+claim(SubRef, PartitionId, Max, Consumer, Generation) ->
+    broker_subscription_worker:claim(SubRef, PartitionId, Max, Consumer,
+                                     Generation).
+
 %% @doc Hand claimed offsets back to the pool (ADR-019 §19.5). The pull loop
 %% calls this when the page it read does not contain everything the claim named
 %% -- the storage `High' watermark reserves an offset before the append that
@@ -184,6 +229,10 @@ claim(SubRef, PartitionId, Max, Consumer) ->
 -spec release(sub_ref(), partition_id(), [offset()], binary()) -> ok.
 release(SubRef, PartitionId, Offsets, Consumer) ->
     broker_subscription_worker:release(SubRef, PartitionId, Offsets, Consumer).
+
+release(SubRef, PartitionId, Offsets, Consumer, Generation) ->
+    broker_subscription_worker:release(SubRef, PartitionId, Offsets, Consumer,
+                                       Generation).
 
 %% @doc One delivery attempt timed out (ADR-015 §15.1, S2-E E-1). The connection
 %% reports; the worker owns the backoff clock, the attempt budget and the

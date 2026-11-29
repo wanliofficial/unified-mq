@@ -55,6 +55,7 @@ func main() {
 		{"amqp-prefetch-qos", prefetchQos},
 		{"amqp-multi-channel", multiChannel},
 		{"amqp-backlog-before-consume", backlogBeforeConsume},
+		{"amqp-purge-counts", purgeCounts},
 	}
 	pass, fail := 0, 0
 	for _, c := range cases {
@@ -628,6 +629,84 @@ func backlogBeforeConsume() (string, error) {
 				len(got), firstDiff(want, got))
 		}
 		return `{"backlog":100,"in_order":true}`, nil
+	})
+}
+
+// RQ-12: purge counts ready messages while a held delivery tag remains ACKable.
+func purgeCounts() (string, error) {
+	return withConn(func(conn *amqp.Connection, ch *amqp.Channel) (string, error) {
+		const q = "compat.purge"
+		if err := declareQueue(ch, q); err != nil {
+			return "", fmt.Errorf("queue: %w", err)
+		}
+		if err := publish(ch, "", q, "held"); err != nil {
+			return "", fmt.Errorf("publish held: %w", err)
+		}
+		held, ok, err := ch.Get(q, false)
+		if err != nil || !ok || string(held.Body) != "held" {
+			return "", fmt.Errorf("get held: ok=%v err=%v body=%q", ok, err, held.Body)
+		}
+		for _, body := range []string{"ready-1", "ready-2"} {
+			if err := publish(ch, "", q, body); err != nil {
+				return "", fmt.Errorf("publish %s: %w", body, err)
+			}
+		}
+		info, err := ch.QueueDeclarePassive(q, false, false, false, false, nil)
+		if err != nil {
+			return "", fmt.Errorf("passive count: %w", err)
+		}
+		if info.Messages != 2 {
+			return "", fmt.Errorf("declare ready count=%d, want 2", info.Messages)
+		}
+		n, err := ch.QueuePurge(q, false)
+		if err != nil {
+			return "", fmt.Errorf("purge: %w", err)
+		}
+		if n != 2 {
+			return "", fmt.Errorf("purge count=%d, want 2", n)
+		}
+		// The pre-purge delivery tag must still ACK successfully.
+		if err := held.Ack(false); err != nil {
+			return "", fmt.Errorf("ack pre-purge delivery: %w", err)
+		}
+		if m, ok, err := ch.Get(q, false); err != nil || ok {
+			return "", fmt.Errorf("purged message survived: ok=%v err=%v body=%q", ok, err, m.Body)
+		}
+		n, err = ch.QueuePurge(q, false)
+		if err != nil || n != 0 {
+			return "", fmt.Errorf("empty purge: n=%d err=%v", n, err)
+		}
+		// no-wait is silent; the following waiting purge is the wire barrier.
+		if _, err := ch.QueuePurge(q, true); err != nil {
+			return "", fmt.Errorf("no-wait purge: %w", err)
+		}
+		if n, err := ch.QueuePurge(q, false); err != nil || n != 0 {
+			return "", fmt.Errorf("post no-wait purge: n=%d err=%v", n, err)
+		}
+		if err := publish(ch, "", q, "fresh"); err != nil {
+			return "", fmt.Errorf("publish fresh: %w", err)
+		}
+		fresh, ok, err := ch.Get(q, false)
+		if err != nil || !ok || string(fresh.Body) != "fresh" {
+			return "", fmt.Errorf("get fresh: ok=%v err=%v body=%q", ok, err, fresh.Body)
+		}
+		if err := fresh.Ack(false); err != nil {
+			return "", fmt.Errorf("ack fresh: %w", err)
+		}
+		// Missing queues remain channel 404 for both no-wait settings.
+		for _, noWait := range []bool{false, true} {
+			missing, err := conn.Channel()
+			if err != nil {
+				return "", fmt.Errorf("missing channel: %w", err)
+			}
+			_, err = missing.QueuePurge("compat.purge.missing", noWait)
+			_ = missing.Close()
+			var ae *amqp.Error
+			if !errors.As(err, &ae) || ae.Code != 404 {
+				return "", fmt.Errorf("missing purge noWait=%v: err=%v, want 404", noWait, err)
+			}
+		}
+		return `{"purged":2,"empty":0,"unacked_tag":"ackable","missing":"404"}`, nil
 	})
 }
 

@@ -27,16 +27,19 @@
                    %% shared assignment table, the one fact that must be globally
                    %% consistent (two nodes claiming independently would duplicate).
                    shared_assignments := #{{sub_key(), partition()} => map()},
-                   %% MQ-15: `%{{SubRef, ClientId} => Node}' -- which node hosts each
-                   %% shared consumer, so a node crash can release exactly its offsets.
-                   shared_consumers := #{{sub_key(), binary()} => node()}}.
+                   %% MQ-15: `%{{SubRef, ClientId} => Node | {Node, Generation}}'.
+                   %% Generation tags fence crash-release from touching a recreated queue.
+                   shared_consumers := #{{sub_key(), binary()} => node() | {node(), non_neg_integer()}},
+                   shared_lifecycle := #{sub_key() => #{status := live | deleted,
+                                                        generation := non_neg_integer()}}}.
 -type sub_key() :: {shared, binary(), binary()}.
 
 -spec init(map()) -> state().
 init(_Config) ->
     #{partitions => #{}, session_partition_count => undefined,
       session_partition_epoch => 0,
-      shared_assignments => #{}, shared_consumers => #{}}.
+      shared_assignments => #{}, shared_consumers => #{},
+      shared_lifecycle => #{}}.
 
 -spec apply(map(), term(), state()) ->
           {state(), term(), list()} | {state(), term()}.
@@ -72,19 +75,45 @@ apply(#{index := Index}, Command, #{partitions := Ps} = State) ->
         {set_session_partition_count, Count, Epoch} ->
             set_session_partition_count(Count, Epoch, Ps, State);
         {shared_claim, Sub, P, ClientId, Max, High, Blocked, PerConsumerMax} ->
-            shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, State);
+            shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
+                         undefined, State);
+        {shared_claim, Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, Gen} ->
+            shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
+                         Gen, State);
         {shared_ack, Sub, P, Offset, ClientId} ->
-            shared_ack(Sub, P, Offset, ClientId, State);
+            shared_ack(Sub, P, Offset, ClientId, undefined, State);
+        {shared_ack, Sub, P, Offset, ClientId, Gen} ->
+            shared_ack(Sub, P, Offset, ClientId, Gen, State);
         {shared_release, Sub, P, ClientId} ->
-            shared_release(Sub, P, ClientId, State);
+            shared_release(Sub, P, ClientId, undefined, State);
+        {shared_release, Sub, P, ClientId, Gen} ->
+            shared_release(Sub, P, ClientId, Gen, State);
+        {shared_purge, Sub, P, Ready, Other, Limit} ->
+            shared_purge(Sub, P, Ready, Other, Limit, undefined, State);
+        {shared_purge, Sub, P, Ready, Other, Limit, Gen} ->
+            shared_purge(Sub, P, Ready, Other, Limit, Gen, State);
+        {shared_delete, Sub} ->
+            shared_delete(Sub, undefined, Index, State);
+        {shared_delete, Sub, Gen} ->
+            shared_delete(Sub, Gen, Index, State);
+        {shared_restore, Sub, Expected, InitRows} ->
+            shared_restore(Sub, Expected, InitRows, Index, State);
         {shared_release_node, Node} ->
             shared_release_node(Node, State);
         {shared_reclaim, Sub, P, FromId, ToId, Offsets} ->
-            shared_reclaim(Sub, P, FromId, ToId, Offsets, State);
+            shared_reclaim(Sub, P, FromId, ToId, Offsets, undefined, State);
+        {shared_reclaim, Sub, P, FromId, ToId, Offsets, Gen} ->
+            shared_reclaim(Sub, P, FromId, ToId, Offsets, Gen, State);
         {shared_join, Sub, ClientId, Node} ->
-            shared_join(Sub, ClientId, Node, State);
+            shared_join(Sub, ClientId, Node, undefined, State);
+        {shared_join, Sub, ClientId, Node, Gen} ->
+            shared_join(Sub, ClientId, Node, Gen, State);
         {shared_leave, Sub, ClientId} ->
-            shared_leave(Sub, ClientId, State);
+            shared_leave(Sub, ClientId, undefined, State);
+        {shared_leave, Sub, ClientId, Gen} ->
+            shared_leave(Sub, ClientId, Gen, State);
+        {shared_leave_many, Members, ClientId} ->
+            shared_leave_many(Members, ClientId, State);
         {shared_consumers_on, Node} ->
             {State, shared_consumers_on(Node, State), []};
         {get, P} ->
@@ -184,14 +213,30 @@ replicas_of(P, Ps) ->
 
 %%%_* MQ-15 shared assignment commands ---------------------------------------
 %%
-%% The shared assignment table is a `%{{SubRef, P} => #{Offset => ClientId}}'
-%% map. Unlike partition ownership it carries no epoch: these are monotone set
-%% operations (claim adds, ack/release remove) whose convergence does not depend
-%% on ordering, and the mutual-exclusion invariant (one offset -> one consumer)
-%% is guaranteed by ra's single-threaded apply, not by fencing. The pure set
-%% algebra is `broker_cursor', reused verbatim from the worker's local path.
+%% Ordinary shared groups use monotone set operations. Queue-owned subscriptions
+%% additionally carry a persisted generation: deleted incarnations reject every
+%% scoped mutation, so a delayed command cannot repopulate a recreated queue.
 
-shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, State) ->
+shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, Gen, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok ->
+            case scoped_consumer(Sub, ClientId, Gen, State) of
+                true -> shared_claim_row(Sub, P, ClientId, Max, High, Blocked,
+                                         PerConsumerMax, State);
+                false -> {State, {error, {stale_consumer, Sub, ClientId}}, []}
+            end;
+        Error -> {State, Error, []}
+    end.
+
+scoped_consumer(_Sub, _ClientId, undefined, _State) ->
+    true;
+scoped_consumer(Sub, ClientId, Gen, State) ->
+    case maps:find({Sub, ClientId}, maps:get(shared_consumers, State, #{})) of
+        {ok, {_Node, Gen}} -> true;
+        _ -> false
+    end.
+
+shared_claim_row(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, State) ->
     As = maps:get(shared_assignments, State, #{}),
     Key = {Sub, P},
     %% No stored row yet: this is the first claim for this {Sub,P}. Seed an
@@ -214,7 +259,13 @@ shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, State) ->
             {State, {error, overflow}, []}
     end.
 
-shared_ack(Sub, P, Offset, ClientId, State) ->
+shared_ack(Sub, P, Offset, ClientId, Gen, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok -> shared_ack_row(Sub, P, Offset, ClientId, State);
+        Error -> {State, Error, []}
+    end.
+
+shared_ack_row(Sub, P, Offset, ClientId, State) ->
     As = maps:get(shared_assignments, State, #{}),
     Key = {Sub, P},
     case maps:find(Key, As) of
@@ -232,7 +283,13 @@ shared_ack(Sub, P, Offset, ClientId, State) ->
             end
     end.
 
-shared_release(Sub, P, ClientId, State) ->
+shared_release(Sub, P, ClientId, Gen, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok -> shared_release_row(Sub, P, ClientId, State);
+        Error -> {State, Error, []}
+    end.
+
+shared_release_row(Sub, P, ClientId, State) ->
     As = maps:get(shared_assignments, State, #{}),
     Key = {Sub, P},
     case maps:find(Key, As) of
@@ -246,6 +303,101 @@ shared_release(Sub, P, ClientId, State) ->
             {State#{shared_assignments => As1}, {ok, Released}, []}
     end.
 
+%% @doc Purge and claim share this row and Raft's serial apply order. Re-check
+%% readiness here rather than trusting offsets scanned before the command: a
+%% concurrent claim may have acquired them, and those assignments must survive.
+shared_purge(Sub, P, Ready, Other, Limit, Gen, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok -> shared_purge_row(Sub, P, Ready, Other, Limit, State);
+        Error -> {State, Error, []}
+    end.
+
+shared_purge_row(Sub, P, Ready, Other, Limit, State) ->
+    As = maps:get(shared_assignments, State, #{}),
+    Key = {Sub, P},
+    Row = maps:get(Key, As, broker_cursor:new_shared(1)),
+    case broker_cursor:purge_ready(Row, Ready, Other, Limit) of
+        {ok, N, Row1} ->
+            As1 = As#{Key => Row1},
+            broker_cluster_cache:put_shared_assignments(As1),
+            {State#{shared_assignments => As1}, {ok, N}, []};
+        {error, overflow} = Error ->
+            {State, Error, []}
+    end.
+
+shared_delete(Sub, undefined, Index, State) ->
+    delete_shared_incarnation(Sub, Index, State);
+shared_delete(Sub, Gen, Index, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok -> delete_shared_incarnation(Sub, Index, State);
+        Error -> {State, Error, []}
+    end.
+
+delete_shared_incarnation(Sub, Generation, State) ->
+    As = maps:get(shared_assignments, State, #{}),
+    Cs = maps:get(shared_consumers, State, #{}),
+    Ls = maps:get(shared_lifecycle, State, #{}),
+    As1 = maps:filter(fun({S, _P}, _Row) -> S =/= Sub end, As),
+    Cs1 = maps:filter(fun({S, _C}, _Node) -> S =/= Sub end, Cs),
+    Ls1 = Ls#{Sub => #{status => deleted, generation => Generation}},
+    broker_cluster_cache:put_shared_assignments(As1),
+    broker_cluster_cache:put_shared_consumers(Cs1),
+    {State#{shared_assignments => As1, shared_consumers => Cs1,
+            shared_lifecycle => Ls1}, {ok, deleted}, []}.
+
+shared_restore(Sub, new, InitRows, Index, State) ->
+    case maps:find(Sub, maps:get(shared_lifecycle, State, #{})) of
+        {ok, #{status := live, generation := Gen}} ->
+            {State, {ok, Gen}, []};
+        _ ->
+            restore_shared_incarnation(Sub, Index, InitRows, State)
+    end;
+shared_restore(Sub, undefined, InitRows, Index, State) ->
+    case maps:find(Sub, maps:get(shared_lifecycle, State, #{})) of
+        error -> restore_shared_incarnation(Sub, Index, InitRows, State);
+        {ok, #{status := live, generation := Gen}} ->
+            {State, {ok, Gen}, []};
+        {ok, Current} ->
+            {State, stale_generation(Current, undefined), []}
+    end;
+shared_restore(Sub, Expected, _InitRows, _Index, State) ->
+    case maps:find(Sub, maps:get(shared_lifecycle, State, #{})) of
+        {ok, #{status := live, generation := Expected}} ->
+            {State, {ok, Expected}, []};
+        {ok, Current} ->
+            {State, stale_generation(Current, Expected), []};
+        error ->
+            {State, {error, {unknown_generation, Sub, Expected}}, []}
+    end.
+
+restore_shared_incarnation(Sub, Generation, InitRows, State) ->
+    As = maps:get(shared_assignments, State, #{}),
+    Cs = maps:get(shared_consumers, State, #{}),
+    Ls = maps:get(shared_lifecycle, State, #{}),
+    As1 = maps:merge(maps:filter(fun({S, _P}, _Row) -> S =/= Sub end, As),
+                     InitRows),
+    Cs1 = maps:filter(fun({S, _C}, _Node) -> S =/= Sub end, Cs),
+    Ls1 = Ls#{Sub => #{status => live, generation => Generation}},
+    broker_cluster_cache:put_shared_assignments(As1),
+    broker_cluster_cache:put_shared_consumers(Cs1),
+    {State#{shared_assignments => As1, shared_consumers => Cs1,
+            shared_lifecycle => Ls1}, {ok, Generation}, []}.
+
+shared_guard(Sub, undefined, State) ->
+    case maps:is_key(Sub, maps:get(shared_lifecycle, State, #{})) of
+        true -> {error, {generation_required, Sub}};
+        false -> ok
+    end;
+shared_guard(Sub, Gen, State) ->
+    case maps:find(Sub, maps:get(shared_lifecycle, State, #{})) of
+        {ok, #{status := live, generation := Gen}} -> ok;
+        {ok, Current} -> stale_generation(Current, Gen);
+        error -> {error, {unknown_generation, Sub, Gen}}
+    end.
+
+stale_generation(#{status := Status, generation := Current}, Expected) ->
+    {error, {stale_generation, Status, Current, Expected}}.
+
 %% @doc Crash-release: return every offset held by a consumer *hosted on `Node''
 %% to the pool, across all subs and partitions, and drop that node's consumer
 %% entries. One atomic ra command (the state machine owns both tables), so a node
@@ -256,8 +408,10 @@ shared_release_node(Node, State) ->
     As = maps:get(shared_assignments, State, #{}),
     Cs = maps:get(shared_consumers, State, #{}),
     %% {Sub, ClientId} pairs hosted on the crashed node.
-    Targets = maps:from_list([{{Sub, C}, true}
-                              || {{Sub, C}, N} <- maps:to_list(Cs), N =:= Node]),
+    Targets = maps:from_list(
+                [{{Sub, C}, true}
+                 || {{Sub, C}, Host} <- maps:to_list(Cs),
+                    consumer_on(Host, Node, Sub, State)]),
     {As1, Released} =
         maps:fold(
           fun(Key = {Sub, _P}, Row, {Acc, Rel}) ->
@@ -275,13 +429,21 @@ shared_release_node(Node, State) ->
                       _ -> {Acc#{Key => Row#{assigned := Keep}}, Rel + Gone}
                   end
           end, {#{}, 0}, As),
-    Cs1 = maps:filter(fun({_Sub, _C}, N) -> N =/= Node end, Cs),
+    Cs1 = maps:filter(fun({_Sub, _C}, Host) ->
+                              not consumer_on(Host, Node, undefined, State)
+                      end, Cs),
     broker_cluster_cache:put_shared_assignments(As1),
     broker_cluster_cache:put_shared_consumers(Cs1),
     {State#{shared_assignments => As1, shared_consumers => Cs1},
      {ok, Released}, []}.
 
-shared_reclaim(Sub, P, FromId, ToId, Offsets, State) ->
+shared_reclaim(Sub, P, FromId, ToId, Offsets, Gen, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok -> shared_reclaim_row(Sub, P, FromId, ToId, Offsets, State);
+        Error -> {State, Error, []}
+    end.
+
+shared_reclaim_row(Sub, P, FromId, ToId, Offsets, State) ->
     As = maps:get(shared_assignments, State, #{}),
     Key = {Sub, P},
     case maps:find(Key, As) of
@@ -294,21 +456,64 @@ shared_reclaim(Sub, P, FromId, ToId, Offsets, State) ->
             {State#{shared_assignments => As1}, {ok, Offsets}, []}
     end.
 
-shared_join(Sub, ClientId, Node, State) ->
-    Cs = maps:get(shared_consumers, State, #{}),
-    Cs1 = Cs#{{Sub, ClientId} => Node},
-    broker_cluster_cache:put_shared_consumers(Cs1),
-    {State#{shared_consumers => Cs1}, {ok, Node}, []}.
+shared_join(Sub, ClientId, Node, Gen, State) ->
+    case shared_guard(Sub, Gen, State) of
+        ok ->
+            Cs = maps:get(shared_consumers, State, #{}),
+            Host = case Gen of undefined -> Node; _ -> {Node, Gen} end,
+            Cs1 = Cs#{{Sub, ClientId} => Host},
+            broker_cluster_cache:put_shared_consumers(Cs1),
+            {State#{shared_consumers => Cs1}, {ok, Node}, []};
+        Error ->
+            {State, Error, []}
+    end.
 
-shared_leave(Sub, ClientId, State) ->
+shared_leave(Sub, ClientId, Gen, State) ->
+    shared_leave_many([{Sub, Gen}], ClientId, State).
+
+shared_leave_many(Members, ClientId, State) ->
+    Errors = [Error || {Sub, Gen} <- Members,
+                       {error, _} = Error <- [shared_guard(Sub, Gen, State)]],
+    case Errors of
+        [] -> leave_shared_members(Members, ClientId, State);
+        [Error | _] -> {State, Error, []}
+    end.
+
+leave_shared_members(Members, ClientId, State) ->
+    As = maps:get(shared_assignments, State, #{}),
     Cs = maps:get(shared_consumers, State, #{}),
-    Cs1 = maps:remove({Sub, ClientId}, Cs),
+    Targets = maps:from_keys([Sub || {Sub, _Gen} <- Members], true),
+    As1 = maps:map(
+             fun({Sub, _P}, Row) ->
+                     case maps:is_key(Sub, Targets) of
+                         true -> broker_cursor:release(Row, ClientId);
+                         false -> Row
+                     end
+             end, As),
+    Cs1 = maps:fold(fun({Sub, C}, Host, Acc) ->
+                            case maps:is_key(Sub, Targets) andalso C =:= ClientId of
+                                true -> Acc;
+                                false -> Acc#{{Sub, C} => Host}
+                            end
+                    end, #{}, Cs),
+    broker_cluster_cache:put_shared_assignments(As1),
     broker_cluster_cache:put_shared_consumers(Cs1),
-    {State#{shared_consumers => Cs1}, {ok, removed}, []}.
+    {State#{shared_assignments => As1, shared_consumers => Cs1},
+     {ok, removed}, []}.
 
 shared_consumers_on(Node, State) ->
     Cs = maps:get(shared_consumers, State, #{}),
-    [ClientId || {{_Sub, ClientId}, N} <- maps:to_list(Cs), N =:= Node].
+    [ClientId || {{_Sub, ClientId}, Host} <- maps:to_list(Cs),
+                 consumer_on(Host, Node, undefined, State)].
+
+consumer_on({Host, Gen}, Node, Sub, State) ->
+    Host =:= Node andalso
+        case Sub of
+            undefined -> true;
+            _ -> shared_guard(Sub, Gen, State) =:= ok
+        end;
+consumer_on(Host, Node, _Sub, _State) ->
+    Host =:= Node.
 
 %% Move `Offsets' from FromId to ToId, but only where FromId currently holds them.
 reclaim_offsets(Row, FromId, ToId, Offsets) ->

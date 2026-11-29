@@ -9,8 +9,8 @@
 
 -export([start_link/0]).
 -export([declare_exchange/3, delete_exchange/1, declare_queue/3,
-         delete_queue/1, bind/4, unbind/4, queues_for/2,
-         exchange_type/1, queue_exists/1, queue_names/0]).
+         declare_queue/4, delete_queue/1, delete_queue/2, bind/4, unbind/4, queues_for/2,
+         exchange_type/1, queue_exists/1, queue_tenant/1, queue_names/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
@@ -24,9 +24,13 @@ declare_exchange(Name, Type, Durable) ->
 delete_exchange(Name) ->
     gen_server:call(?MODULE, {delete_exchange, Name}).
 declare_queue(Name, Durable, Exclusive) ->
-    gen_server:call(?MODULE, {declare_queue, Name, Durable, Exclusive}).
+    declare_queue(Name, Durable, Exclusive, undefined).
+declare_queue(Name, Durable, Exclusive, Tenant) ->
+    gen_server:call(?MODULE, {declare_queue, Name, Durable, Exclusive, Tenant}).
 delete_queue(Name) ->
     gen_server:call(?MODULE, {delete_queue, Name}).
+delete_queue(Name, Tenant) ->
+    gen_server:call(?MODULE, {delete_queue, Name, Tenant}).
 bind(Exchange, Queue, RoutingKey, Args) ->
     gen_server:call(?MODULE, {bind, Exchange, Queue, RoutingKey, Args}).
 unbind(Exchange, Queue, RoutingKey, Args) ->
@@ -37,6 +41,8 @@ exchange_type(Name) ->
     gen_server:call(?MODULE, {exchange_type, Name}).
 queue_exists(Name) ->
     gen_server:call(?MODULE, {queue_exists, Name}).
+queue_tenant(Name) ->
+    gen_server:call(?MODULE, {queue_tenant, Name}).
 queue_names() ->
     gen_server:call(?MODULE, queue_names).
 
@@ -64,19 +70,25 @@ handle_call({delete_exchange, Name}, _From, St) ->
     _ = ets:delete(?TAB, {exchange, Name}),
     _ = [ets:delete(?TAB, K) || {{binding, E, _, _}, _} = K <- ets:tab2list(?TAB), E =:= Name],
     {reply, ok, St};
-handle_call({declare_queue, Name0, Durable, Exclusive}, _From, St) ->
+handle_call({declare_queue, Name0, Durable, Exclusive, Tenant}, _From, St) ->
     Name = case Name0 of
                <<>> -> generated_name();
                _ -> Name0
            end,
     case ets:lookup(?TAB, {queue, Name}) of
-        [{_, #{durable := D}}] when D =/= Durable ->
+        [{_, #{durable := D, tenant_id := _Existing}}] when D =/= Durable ->
             {reply, {error, {precondition_failed, durable_mismatch}}, St};
+        [{_, #{tenant_id := undefined} = Info}] when Tenant =/= undefined ->
+            true = ets:insert(?TAB, {{queue, Name}, Info#{tenant_id => Tenant}}),
+            {reply, {ok, Name}, St};
+        [{_, #{tenant_id := Existing}}] when Existing =/= Tenant ->
+            {reply, {error, {tenant_conflict, Existing}}, St};
         [_] ->
             {reply, {ok, Name}, St};
         [] ->
             true = ets:insert(?TAB, {{queue, Name},
-                                     #{durable => Durable, exclusive => Exclusive}}),
+                                     #{durable => Durable, exclusive => Exclusive,
+                                       tenant_id => Tenant}}),
             {reply, {ok, Name}, St}
     end;
 handle_call({delete_queue, Name}, _From, St) ->
@@ -84,6 +96,16 @@ handle_call({delete_queue, Name}, _From, St) ->
     _ = [ets:delete(?TAB, Key) || {{binding, _, Q, _} = Key, _V}
                                      <- ets:tab2list(?TAB), Q =:= Name],
     {reply, ok, St};
+handle_call({delete_queue, Name, Tenant}, _From, St) ->
+    case ets:lookup(?TAB, {queue, Name}) of
+        [{_, #{tenant_id := Existing}}] when Existing =/= Tenant ->
+            {reply, {error, {tenant_conflict, Existing}}, St};
+        _ ->
+            _ = ets:delete(?TAB, {queue, Name}),
+            _ = [ets:delete(?TAB, Key) || {{binding, _, Q, _} = Key, _V}
+                                             <- ets:tab2list(?TAB), Q =:= Name],
+            {reply, ok, St}
+    end;
 handle_call({bind, Exchange, Queue, RK, _Args}, _From, St) ->
     case {ets:member(?TAB, {queue, Queue}), ets:member(?TAB, {exchange, Exchange})} of
         {true, true} ->
@@ -116,6 +138,12 @@ handle_call({exchange_type, Name}, _From, St) ->
     {reply, Reply, St};
 handle_call({queue_exists, Name}, _From, St) ->
     {reply, ets:member(?TAB, {queue, Name}), St};
+handle_call({queue_tenant, Name}, _From, St) ->
+    Reply = case ets:lookup(?TAB, {queue, Name}) of
+                [{_, #{tenant_id := Tenant}}] -> {ok, Tenant};
+                [] -> {error, not_found}
+            end,
+    {reply, Reply, St};
 handle_call(queue_names, _From, St) ->
     {reply, [N || {{queue, N}, _} <- ets:tab2list(?TAB)], St};
 handle_call(_Req, _From, St) ->

@@ -130,11 +130,16 @@ put_shared_consumers(Cs) when is_map(Cs) ->
 shared_consumers_on(Node) ->
     try ets:lookup(?TAB, ?SHARED_CON) of
         [{?SHARED_CON, Cs}] ->
-            [ClientId || {{_Sub, ClientId}, N} <- maps:to_list(Cs), N =:= Node];
+            [ClientId || {{_Sub, ClientId}, Host} <- maps:to_list(Cs),
+                         consumer_on(Host, Node)];
         [] -> []
     catch
         _:_ -> []
     end.
+
+consumer_on({Node, _Gen}, Node) -> true;
+consumer_on(Node, Node) -> true;
+consumer_on(_Host, _Node) -> false.
 
 clear() ->
     try ets:delete_all_objects(?TAB) catch _:_ -> true end,

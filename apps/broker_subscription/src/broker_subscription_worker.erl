@@ -63,7 +63,11 @@
 
 -export([start_link/0,
          subscribe/3, subscribe/4, join/5, join/6, join/7, unsubscribe/2,
-         leave/2, ack/4, claim/4, release/4, retry/4,
+         leave/2, ack/4, ack/5, claim/4, claim/5, release/4, release/5,
+         retry/4,
+         ensure_queue/2, join_queue/3, delete_queue/2, queue_ref/2,
+         generation/1,
+         purge_ready/2, ready_count/2,
          inflight/2, attach/3, detach/2,
          apply_replica/1,
          %% MQ-15: pure cross-node shared decision, exposed for the worker suite.
@@ -140,8 +144,16 @@ leave(SubRef, ClientId) ->
 ack(SubRef, PartitionId, Offset, Consumer) ->
     gen_server:call(?MODULE, {ack, SubRef, PartitionId, Offset, Consumer}).
 
+ack(SubRef, PartitionId, Offset, Consumer, Generation) when is_integer(Generation) ->
+    gen_server:call(?MODULE, {ack, SubRef, PartitionId, Offset, Consumer,
+                              Generation}).
+
 claim(SubRef, PartitionId, Max, Consumer) ->
     gen_server:call(?MODULE, {claim, SubRef, PartitionId, Max, Consumer}).
+
+claim(SubRef, PartitionId, Max, Consumer, Generation) when is_integer(Generation) ->
+    gen_server:call(?MODULE, {claim, SubRef, PartitionId, Max, Consumer,
+                              Generation}).
 
 %% ADR-019 §19.5: the caller read back the page and some claimed offsets were not
 %% readable yet (the storage `High' watermark is a reservation, not a read
@@ -152,6 +164,11 @@ claim(SubRef, PartitionId, Max, Consumer) ->
 release(SubRef, PartitionId, Offsets, Consumer) ->
     gen_server:call(?MODULE, {release, SubRef, PartitionId, Offsets, Consumer}).
 
+release(SubRef, PartitionId, Offsets, Consumer, Generation)
+  when is_integer(Generation) ->
+    gen_server:call(?MODULE, {release, SubRef, PartitionId, Offsets, Consumer,
+                              Generation}).
+
 %% S2-E (ADR-015 §15.1): one delivery attempt failed (ack timeout). The
 %% connection only reports; the backoff clock, attempt budget and dead-letter
 %% decision live in this worker, because that state must outlive the connection.
@@ -159,6 +176,34 @@ release(SubRef, PartitionId, Offsets, Consumer) ->
             partition_id(), offset(), binary()) -> ok.
 retry(SubRef, PartitionId, Offset, Consumer) ->
     gen_server:call(?MODULE, {retry, SubRef, PartitionId, Offset, Consumer}).
+
+%% RQ-12: an AMQP queue is a persistent shared entity even with no consumers.
+%% Encoding the tuple keeps the established three-element SubRef/file ABI while
+%% making tenant + queue one collision-free identity (plain concatenation would
+%% alias e.g. tenant "a/b" + queue "c" with tenant "a" + queue "b/c").
+queue_ref(Queue, Tenant) ->
+    {shared, term_to_binary({Tenant, Queue}), <<"amqp/", Queue/binary>>}.
+
+generation(SubRef) ->
+    case ets:lookup(?ENTITIES, SubRef) of
+        [{_, Info}] -> maps:get(generation, Info, undefined);
+        [] -> undefined
+    end.
+
+ensure_queue(Queue, Tenant) ->
+    gen_server:call(?MODULE, {ensure_queue, Queue, Tenant}).
+
+join_queue(Queue, Tenant, ClientId) ->
+    gen_server:call(?MODULE, {join_queue, Queue, Tenant, ClientId}).
+
+delete_queue(Queue, Tenant) ->
+    gen_server:call(?MODULE, {delete_queue, Queue, Tenant}).
+
+purge_ready(SubRef, Destination) ->
+    gen_server:call(?MODULE, {purge_ready, SubRef, Destination}).
+
+ready_count(SubRef, Destination) ->
+    gen_server:call(?MODULE, {ready_count, SubRef, Destination}).
 
 inflight(ClientId, Term) ->
     case gen_server:call(?MODULE, {inflight, ClientId, Term}) of
@@ -447,15 +492,20 @@ handle_call({join, Kind, Group, ClientId, Filter, QoS, Tenant, Opts}, _From,
                     %% that survives an arbitrary death order.
                     Info1 = Info#{consumers => Consumers ++ [ClientId],
                                   qos => QoS},
-                    case persist_entity(SubRef, Info1) of
+                    case track_shared_join(Kind, SubRef, ClientId) of
                         ok ->
-                            true = ets:insert(?ENTITIES, {SubRef, Info1}),
-                            true = ets:insert(?MEMBERS, {{ClientId, SubRef}}),
-                            track_shared_join(Kind, SubRef, ClientId),
-                            {reply, {ok, SubRef},
-                             refresh_active(SubRef, State)};
+                            case persist_entity(SubRef, Info1) of
+                                ok ->
+                                    true = ets:insert(?ENTITIES, {SubRef, Info1}),
+                                    true = ets:insert(?MEMBERS, {{ClientId, SubRef}}),
+                                    {reply, {ok, SubRef},
+                                     refresh_active(SubRef, State)};
+                                {error, Reason} ->
+                                    _ = track_shared_leave(Kind, SubRef, ClientId),
+                                    {reply, {error, {persist_subs, Reason}}, State}
+                            end;
                         {error, Reason} ->
-                            {reply, {error, {persist_subs, Reason}}, State}
+                            {reply, {error, {cluster_join, Reason}}, State}
                     end
             end;
         [] ->
@@ -467,8 +517,12 @@ handle_call({join, Kind, Group, ClientId, Filter, QoS, Tenant, Opts}, _From,
                              qos => QoS, tenant_id => Tenant,
                              consumers => [ClientId],
                              anchor => anchor_opt(Opts)},
-                    track_shared_join(Kind, SubRef, ClientId),
-                    reply_new_subscribe2(SubRef, Info, State);
+                    case track_shared_join(Kind, SubRef, ClientId) of
+                        ok -> reply_new_subscribe2(SubRef, Info, State);
+                        {error, Reason} ->
+                            _ = broker_router:unregister(SubRef),
+                            {reply, {error, {cluster_join, Reason}}, State}
+                    end;
                 {error, Reason} ->
                     {reply, {error, {router_register, Reason}}, State}
             end
@@ -482,6 +536,107 @@ handle_call({join, _Kind, _Group, _ClientId, _Filter, _QoS, Tenant}, From, State
 handle_call({join, _Kind, _Group, _ClientId, _Filter, _QoS, _Tenant, _Opts},
             _From, State) ->
     {reply, {error, wrong_kind}, State};
+
+handle_call({ensure_queue, Queue, Tenant}, _From, State) ->
+    SubRef = queue_ref(Queue, Tenant),
+    case ets:lookup(?ENTITIES, SubRef) of
+        [{_, #{queue_owned := true} = Info}] ->
+            case maps:is_key(generation, Info) of
+                true ->
+                    case reconcile_queue_generation(SubRef,
+                                                    maps:get(generation, Info)) of
+                        ok -> {reply, {ok, SubRef}, State};
+                        stale ->
+                            {reply, ok, State1} = remove_subscription(SubRef, State),
+                            recreate_queue(SubRef, Queue, Tenant, State1);
+                        {error, Reason} ->
+                            {reply, {error, {cluster_restore, Reason}}, State}
+                    end;
+                false ->
+                    case ensure_queue_generation(SubRef, Info, State) of
+                        {reply, _, _} = Reply -> Reply;
+                        {ok, _Generation, State1} ->
+                            {reply, {ok, SubRef}, State1}
+                    end
+            end;
+        [] ->
+            recreate_queue(SubRef, Queue, Tenant, State);
+        _ ->
+            {reply, {error, queue_identity_conflict}, State}
+    end;
+
+handle_call({join_queue, Queue, Tenant, ClientId}, From, State) ->
+    %% Keep the API invariant even when a protocol calls join before declare:
+    %% this must attach to a queue-owned entity, never mint an ordinary group
+    %% that would disappear with its last consumer.
+    case handle_call({ensure_queue, Queue, Tenant}, From, State) of
+        {reply, {ok, _Ref}, State1} ->
+            {shared, Key, Filter} = queue_ref(Queue, Tenant),
+            handle_call({join, shared, Key, ClientId, Filter, 1, Tenant,
+                         #{anchor => earliest}}, From, State1);
+        {reply, {error, _} = Error, State1} ->
+            {reply, Error, State1}
+    end;
+
+handle_call({delete_queue, Queue, Tenant}, _From, State) ->
+    SubRef = queue_ref(Queue, Tenant),
+    case ets:lookup(?ENTITIES, SubRef) of
+        [{_, #{queue_owned := true} = Info}] ->
+            case ensure_queue_generation(SubRef, Info, State) of
+                {reply, _, _} = Reply -> Reply;
+                {ok, Generation, State1} ->
+                    case reconcile_queue_generation(SubRef, Generation) of
+                        ok ->
+                            case cluster_flag() andalso
+                                 broker_cluster:shared_delete(SubRef, Generation) of
+                                false -> remove_subscription(SubRef, State1);
+                                {error, _} = Error -> {reply, Error, State1};
+                                {ok, _} -> remove_subscription(SubRef, State1)
+                            end;
+                        stale -> remove_subscription(SubRef, State1);
+                        {error, Reason} ->
+                            {reply, {error, {cluster_restore, Reason}}, State1}
+                    end
+            end;
+        _ ->
+            {reply, ok, State}
+    end;
+
+handle_call({ready_count, SubRef, Destination}, _From, State) ->
+    case scan_destination(SubRef, Destination, false, State) of
+        {ok, Count, State1} -> {reply, {ok, Count}, State1};
+        {error, _} = Error -> {reply, Error, State}
+    end;
+
+handle_call({purge_ready, SubRef, Destination}, _From, State) ->
+    Before = cursor_snapshot(SubRef),
+    Dirty = maps:get(cursor_dirty, State),
+    case scan_destination(SubRef, Destination, true, State) of
+        {ok, Count, State1} ->
+            %% Purge's durability boundary is this call, not the periodic cursor
+            %% tick. Always force the write: ready holes above a held `low' change
+            %% the row without changing its contiguous prefix.
+            case force_flush_sub_cursors(SubRef, State1) of
+                {ok, State2} -> {reply, {ok, Count}, State2};
+                {error, Reason, State2} ->
+                    case cluster_flag() of
+                        true -> {reply, {error, {persist_cursors, Reason}}, State2};
+                        false ->
+                            restore_cursor_snapshot(SubRef, Before),
+                            {reply, {error, {persist_cursors, Reason}},
+                             State2#{cursor_dirty := Dirty}}
+                    end
+            end;
+        {error, Reason, State1} ->
+            case cluster_flag() of
+                true -> {reply, {error, Reason}, State1};
+                false ->
+                    restore_cursor_snapshot(SubRef, Before),
+                    {reply, {error, Reason}, State}
+            end;
+        {error, Reason} ->
+            {reply, {error, Reason}, State}
+    end;
 
 handle_call({unsubscribe, ClientId, Filter}, _From, State) ->
     remove_subscription({exclusive, ClientId, Filter}, State);
@@ -500,70 +655,94 @@ handle_call({leave, SubRef, ClientId}, _From, State) ->
                     {reply, ok, State};
                 true ->
                     Rest = lists:delete(ClientId, Consumers),
-                    State1 = maybe_release(SubRef, ClientId, State),
-                    case Rest of
-                        [] ->
-                            %% Last member left: the entity, its cursors, its
-                            %% Router entry and its files all go (ADR-019 §19.2).
-                            track_shared_leave(maps:get(kind, Info), SubRef,
-                                               ClientId),
-                            _ = broker_router:unregister(SubRef),
-                            ok = broker_subscription_files:delete_subscription(SubRef),
-                            remove_local(SubRef),
-                            true = ets:delete(?MEMBERS, {ClientId, SubRef}),
-                            {reply, ok, drop_dirty(SubRef, State1)};
-                        [NewActive | _] ->
-                            Info1 = Info#{consumers => Rest},
-                            track_shared_leave(maps:get(kind, Info), SubRef,
-                                               ClientId),
-                            case persist_entity(SubRef, Info1) of
-                                ok ->
-                                    true = ets:insert(?ENTITIES, {SubRef, Info1}),
-                                    true = ets:delete(?MEMBERS, {ClientId, SubRef}),
-                                    _ = NewActive,
-                                    {reply, ok, refresh_active(SubRef, State1)};
-                                {error, Reason} ->
-                                    {reply, {error, {persist_subs, Reason}}, State1}
-                            end
+                    case prepare_shared_leave(maps:get(kind, Info), SubRef,
+                                              ClientId, State) of
+                        {error, Reason, State1} ->
+                            {reply, {error, Reason}, State1};
+                        {ok, State1} ->
+                            case {Rest, maps:get(queue_owned, Info, false)} of
+                                        {[], true} ->
+                                            %% Queue state outlives its consumers. Releasing this
+                                            %% member's leases above is still correct; deleting the
+                                            %% entity/cursors here would resurrect purged messages.
+                                            Info1 = Info#{consumers => []},
+                                            case persist_entity(SubRef, Info1) of
+                                                ok ->
+                                                    true = ets:insert(?ENTITIES, {SubRef, Info1}),
+                                                    true = ets:delete(?MEMBERS, {ClientId, SubRef}),
+                                                    {reply, ok, refresh_active(SubRef, State1)};
+                                                {error, Reason} ->
+                                                    {reply, {error, {persist_subs, Reason}}, State1}
+                                            end;
+                                        {[], false} ->
+                                            %% Last ordinary member left: the entity, its cursors,
+                                            %% its Router entry and its files all go (ADR-019 §19.2).
+                                            _ = broker_router:unregister(SubRef),
+                                            ok = broker_subscription_files:delete_subscription(SubRef),
+                                            remove_local(SubRef),
+                                            true = ets:delete(?MEMBERS, {ClientId, SubRef}),
+                                            {reply, ok, drop_dirty(SubRef, State1)};
+                                        {Remaining, _QueueOwned} when Remaining =/= [] ->
+                                            Info1 = Info#{consumers => Remaining},
+                                            case persist_entity(SubRef, Info1) of
+                                                ok ->
+                                                    true = ets:insert(?ENTITIES, {SubRef, Info1}),
+                                                    true = ets:delete(?MEMBERS, {ClientId, SubRef}),
+                                                    {reply, ok, refresh_active(SubRef, State1)};
+                                                {error, Reason} ->
+                                                    {reply, {error, {persist_subs, Reason}}, State1}
+                                            end
+                                    end
                     end
             end
     end;
 
+handle_call({ack, SubRef, PartitionId, Offset, Consumer, Generation}, _From,
+            State) when is_integer(Generation) ->
+    case generation(SubRef) =:= Generation of
+        true -> handle_call({ack, SubRef, PartitionId, Offset, Consumer},
+                            _From, State);
+        false -> {reply, {error, {stale_generation, SubRef, Generation}}, State}
+    end;
 handle_call({ack, SubRef, PartitionId, Offset, Consumer}, _From, State) ->
-    State1 = case ets:lookup(?CURSORS, {SubRef, PartitionId}) of
-                 [] ->
-                     %% Unknown sub or unknown partition: idempotent ok. The
-                     %% acker is a conn_fsm whose view may lag an UNSUBSCRIBE by
-                     %% one message; failing it would turn a race into a
-                     %% protocol error.
-                     State;
-                 [{_, Row}] ->
-                     case cluster_flag() of
-                         false ->
-                             ack_local(SubRef, PartitionId, Offset, Consumer,
-                                       Row, State);
-                         true ->
-                             ack_via_ra(SubRef, PartitionId, Offset, Consumer, State)
-                     end
-             end,
-    {reply, ok, State1};
-
-handle_call({claim, SubRef = {_Kind, _, _}, PartitionId, Max, Consumer}, _From, State) ->
     case ets:lookup(?CURSORS, {SubRef, PartitionId}) of
         [] ->
-            {reply, {error, {no_cursor_for_partition, SubRef, PartitionId}}, State};
-        [{_, #{kind := Kind}}] when Kind =/= shared ->
-            {reply, {error, wrong_kind}, State};
+            {reply, ok, State};
         [{_, Row}] ->
-            #{shared_state_max := Limit} = State,
             case cluster_flag() of
                 false ->
-                    claim_local(SubRef, PartitionId, Max, Consumer, Row, Limit, State);
+                    {ok, State1} = ack_local(SubRef, PartitionId, Offset,
+                                             Consumer, Row, State),
+                    {reply, ok, State1};
                 true ->
-                    claim_via_ra(SubRef, PartitionId, Max, Consumer, Row, Limit, State)
+                    case ack_via_ra(SubRef, PartitionId, Offset, Consumer, State) of
+                        {ok, State1} -> {reply, ok, State1};
+                        {error, _} = Error -> {reply, Error, State}
+                    end
             end
     end;
 
+handle_call({claim, SubRef = {_Kind, _, _}, PartitionId, Max, Consumer,
+             Generation}, _From, State) when is_integer(Generation) ->
+    case claim_member(SubRef, Consumer, Generation) of
+        true -> claim_current(SubRef, PartitionId, Max, Consumer, State);
+        false -> {reply, {error, {stale_consumer, SubRef, Consumer}}, State}
+    end;
+handle_call({claim, SubRef = {_Kind, _, _}, PartitionId, Max, Consumer}, _From, State) ->
+    case ets:lookup(?ENTITIES, SubRef) of
+        [{_, #{queue_owned := true}}] ->
+            {reply, {error, {generation_required, SubRef}}, State};
+        _ ->
+            claim_current(SubRef, PartitionId, Max, Consumer, State)
+    end;
+
+handle_call({release, SubRef = {_Kind, _, _}, PartitionId, Offsets, Consumer,
+             Generation}, _From, State) when is_integer(Generation) ->
+    case generation(SubRef) =:= Generation of
+        true -> handle_call({release, SubRef, PartitionId, Offsets, Consumer},
+                            _From, State);
+        false -> {reply, {error, {stale_generation, SubRef, Generation}}, State}
+    end;
 handle_call({release, SubRef = {_Kind, _, _}, PartitionId, Offsets, Consumer}, _From, State) ->
     case ets:lookup(?CURSORS, {SubRef, PartitionId}) of
         [{_, #{kind := shared} = Row}] ->
@@ -581,13 +760,13 @@ handle_call({release, SubRef = {_Kind, _, _}, PartitionId, Offsets, Consumer}, _
                     %% release returns every unacked offset this consumer holds
                     %% on the partition to the pool (not just the named list) --
                     %% the consumer is done with this partition's batch.
-                    case broker_cluster:shared_release(SubRef, PartitionId, Consumer) of
+                    case shared_release(SubRef, PartitionId, Consumer) of
                         {ok, _Released} ->
                             update_shared_mirror(SubRef, PartitionId),
                             {reply, ok, State};
-                        {error, _} ->
+                        {error, _} = Error ->
                             broker_metrics:inc(shared_rebalance_no_quorum),
-                            {reply, ok, State}
+                            {reply, Error, State}
                     end
             end;
         _ ->
@@ -665,6 +844,22 @@ consumers_of(SubRef) ->
         _ -> []
     end.
 
+claim_current(SubRef, PartitionId, Max, Consumer, State) ->
+    case ets:lookup(?CURSORS, {SubRef, PartitionId}) of
+        [] ->
+            {reply, {error, {no_cursor_for_partition, SubRef, PartitionId}}, State};
+        [{_, #{kind := Kind}}] when Kind =/= shared ->
+            {reply, {error, wrong_kind}, State};
+        [{_, Row}] ->
+            #{shared_state_max := Limit} = State,
+            case cluster_flag() of
+                false ->
+                    claim_local(SubRef, PartitionId, Max, Consumer, Row, Limit, State);
+                true ->
+                    claim_via_ra(SubRef, PartitionId, Max, Consumer, Row, Limit, State)
+            end
+    end.
+
 handle_cast(Msg, State) ->
     {stop, {unexpected_cast, Msg}, State}.
 
@@ -701,6 +896,224 @@ handle_info(inflight_tick, State) ->
 
 handle_info(_Info, State) ->
     {noreply, State}.
+
+%%%_* RQ-12 destination-aware count / purge ------------------------------------
+
+%% Scan all partitions before changing any row. Pages are bounded by the WAL
+%% read size and each captured high watermark; only the small plan is retained.
+%% The planning pass also simulates purge algebra so overflow fails before the
+%% commit pass. RA mode still re-checks each page at its serialized apply point.
+scan_destination(SubRef, Destination, Mutate, State) ->
+    case ets:lookup(?ENTITIES, SubRef) of
+        [] ->
+            {error, {unknown_subscription, SubRef}};
+        [{_, #{kind := shared, tenant_id := Tenant}}] ->
+            #{shared_state_max := Limit} = State,
+            case plan_destination(SubRef, Destination, Tenant, Mutate, Limit,
+                                  maps:get(partitions, State), 0, [], State) of
+                {ok, _Count, Plans} when Mutate ->
+                    apply_purge_plans(SubRef, Destination, Tenant, Plans, 0, State);
+                {ok, Count, _Plans} ->
+                    {ok, Count, State};
+                {error, _} = Error ->
+                    Error
+            end;
+        _ ->
+            {error, wrong_kind}
+    end.
+
+plan_destination(_SubRef, _Destination, _Tenant, _Mutate, _Limit,
+                 [], Count, Plans, _State) ->
+    {ok, Count, lists:reverse(Plans)};
+plan_destination(SubRef, Destination, Tenant, Mutate, Limit,
+                 [P | Ps], Count, Plans, State) ->
+    case plan_partition(SubRef, Destination, Tenant, Mutate, Limit, P, State) of
+        {ok, N, Plan} ->
+            plan_destination(SubRef, Destination, Tenant, Mutate, Limit,
+                             Ps, Count + N, [Plan | Plans], State);
+        {error, _} = Error ->
+            Error
+    end.
+
+plan_partition(SubRef, Destination, Tenant, Mutate, Limit, P, _State) ->
+    case ets:lookup(?CURSORS, {SubRef, P}) of
+        [] ->
+            {error, {no_cursor_for_partition, SubRef, P}};
+        [{_, Row}] ->
+            case broker_queue:watermarks(P) of
+                {ok, _Committed, High} ->
+                    case plan_records(P, broker_cursor:next_read(Row), High,
+                                      Destination, Tenant, Mutate, Limit, Row, 0) of
+                        {ok, N, _Projected} -> {ok, N, {P, Row, High}};
+                        {error, _} = Error -> Error
+                    end;
+                {error, Reason} ->
+                    {error, {watermark, P, Reason}}
+            end
+    end.
+
+plan_records(_P, From, High, _Destination, _Tenant, _Mutate, _Limit, Row, Count)
+  when From >= High ->
+    {ok, Count, Row};
+plan_records(P, From, High, Destination, Tenant, Mutate, Limit, Row, Count) ->
+    case read_page(P, From, High, Destination, Tenant) of
+        {ok, Ready, Other, Next} ->
+            case Mutate of
+                false ->
+                    N = broker_cursor:ready_count(Row, Ready),
+                    plan_records(P, Next, High, Destination, Tenant, false,
+                                 Limit, Row, Count + N);
+                true ->
+                    case broker_cursor:purge_ready(Row, Ready, Other, Limit) of
+                        {ok, N, Row1} ->
+                            plan_records(P, Next, High, Destination, Tenant,
+                                         true, Limit, Row1, Count + N);
+                        {error, overflow} = Error ->
+                            Error
+                    end
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+apply_purge_plans(_SubRef, _Destination, _Tenant, [], Count, State) ->
+    {ok, Count, State};
+apply_purge_plans(SubRef, Destination, Tenant, [{P, Row, High} | Ps], Count, State) ->
+    case cluster_flag() of
+        false ->
+            case stage_local_purge(P, Destination, Tenant,
+                                   broker_cursor:next_read(Row), High, Row, Count,
+                                   maps:get(shared_state_max, State)) of
+                {ok, N, Row1} ->
+                    {ok, N1, State1} = commit_local_purge(SubRef, P, Row, Row1,
+                                                         N, State),
+                    apply_purge_plans(SubRef, Destination, Tenant, Ps, N1, State1);
+                {error, Reason} ->
+                    {error, Reason, State}
+            end;
+        true ->
+            case purge_record_pages(SubRef, P, Destination, Tenant,
+                                    broker_cursor:next_read(Row), High, Count, State) of
+                {ok, N, State1} ->
+                    apply_purge_plans(SubRef, Destination, Tenant, Ps, N, State1);
+                {error, Reason, State1} ->
+                    {error, Reason, State1}
+            end
+    end.
+
+stage_local_purge(_P, _Destination, _Tenant, From, High, Row, Count, _Limit)
+  when From >= High ->
+    {ok, Count, Row};
+stage_local_purge(P, Destination, Tenant, From, High, Row, Count, Limit) ->
+    case read_page(P, From, High, Destination, Tenant) of
+        {ok, Ready, Other, Next} ->
+            case broker_cursor:purge_ready(Row, Ready, Other, Limit) of
+                {ok, N, Row1} ->
+                    stage_local_purge(P, Destination, Tenant,
+                                      Next, High, Row1, Count + N, Limit);
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+cursor_snapshot(SubRef) ->
+    maps:from_list([{{S, P}, Row}
+                    || {{S, P}, Row} <- ets:match_object(?CURSORS,
+                                                          {{SubRef, '_'}, '_'})]).
+
+restore_cursor_snapshot(SubRef, Snapshot) ->
+    lists:foreach(fun({{S, P}, _}) -> true = ets:delete(?CURSORS, {S, P}) end,
+                  ets:match_object(?CURSORS, {{SubRef, '_'}, '_'})),
+    true = ets:insert(?CURSORS, maps:to_list(Snapshot)),
+    ok.
+
+commit_local_purge(SubRef, P, Expected, Row, Count, State) ->
+    [{_, Expected}] = ets:lookup(?CURSORS, {SubRef, P}),
+    true = ets:insert(?CURSORS, {{SubRef, P}, Row}),
+    State1 = case Row =:= Expected of
+                 true -> State;
+                 false -> mark_cursor_dirty(SubRef, State)
+             end,
+    {ok, Count, State1}.
+
+purge_record_pages(_SubRef, _P, _Destination, _Tenant, From, High, Count, State)
+  when From >= High ->
+    {ok, Count, State};
+purge_record_pages(SubRef, P, Destination, Tenant, From, High, Count, State) ->
+    case read_page(P, From, High, Destination, Tenant) of
+        {ok, Ready, Other, Next} ->
+            case purge_partition(SubRef, P, Ready, Other, State) of
+                {ok, N, State1} ->
+                    purge_record_pages(SubRef, P, Destination, Tenant,
+                                       Next, High, Count + N, State1);
+                {error, Reason, State1} ->
+                    {error, Reason, State1}
+            end;
+        {error, Reason} ->
+            {error, Reason, State}
+    end.
+
+read_page(P, From, High, Destination, Tenant) ->
+    %% High is reserved, not a readability guarantee: an allocated but not yet
+    %% indexed WAL record must fail the scan rather than survive the purge.
+    case broker_queue:read_from(P, From, 256) of
+        {ok, [], _Next} ->
+            {error, {purge_scan_incomplete, P, From, High}};
+        {ok, Page, Next} when is_list(Page), Next > From ->
+            Bounded = [{O, Msg} || {O, Msg} <- Page, O < High],
+            {Ready, Other} =
+                lists:foldl(
+                  fun({O, Msg}, {R, S}) ->
+                          case Msg#broker_message.destination =:= Destination andalso
+                               (Tenant =:= <<"*">> orelse
+                                Msg#broker_message.tenant_id =:= Tenant) of
+                              true -> {[O | R], S};
+                              false -> {R, [O | S]}
+                          end
+                  end, {[], []}, Bounded),
+            Next1 = min(Next, High),
+            case Bounded =/= [] orelse Next1 > From of
+                true -> {ok, Ready, Other, Next1};
+                false -> {error, {purge_scan_stalled, P, From}}
+            end;
+        {error, Reason} ->
+            {error, {purge_scan_failed, P, Reason}};
+        _ ->
+            {error, {purge_scan_stalled, P, From}}
+    end.
+
+purge_partition(SubRef, P, Ready, Other, State) ->
+    #{shared_state_max := Limit} = State,
+    case cluster_flag() of
+        false ->
+            case ets:lookup(?CURSORS, {SubRef, P}) of
+                [{_, Row}] ->
+                    case broker_cursor:purge_ready(Row, Ready, Other, Limit) of
+                        {ok, N, Row1} ->
+                            true = ets:insert(?CURSORS, {{SubRef, P}, Row1}),
+                            State1 = case Row1 =:= Row of
+                                         true -> State;
+                                         false -> mark_cursor_dirty(SubRef, State)
+                                     end,
+                            {ok, N, State1};
+                        {error, Reason} ->
+                            {error, Reason, State}
+                    end;
+                [] ->
+                    {error, {no_cursor_for_partition, SubRef, P}, State}
+            end;
+        true ->
+            State1 = mark_cursor_dirty(SubRef, State),
+            case shared_purge(SubRef, P, Ready, Other, Limit) of
+                {ok, N} ->
+                    update_shared_mirror(SubRef, P),
+                    {ok, N, State1};
+                {error, Reason} ->
+                    {error, Reason, State1}
+            end
+    end.
 
 %%%_* MQ-15 shared claim/ack helpers ------------------------------------------
 %%
@@ -747,8 +1160,8 @@ claim_via_ra(SubRef, PartitionId, Max, Consumer, Row, Limit, State) ->
         {ok, _Committed, High} ->
             Blocked = broker_cursor:blocked(Row, now_ms(), High),
             PerConsumerMax = shared_per_consumer_quota(SubRef, Limit),
-            case broker_cluster:shared_claim(SubRef, PartitionId, Consumer,
-                                             Max, High, Blocked, PerConsumerMax) of
+            case shared_claim(SubRef, PartitionId, Consumer,
+                              Max, High, Blocked, PerConsumerMax) of
                 {ok, Offsets} when is_list(Offsets) ->
                     update_shared_mirror(SubRef, PartitionId),
                     broker_metrics:inc(shared_claims),
@@ -789,28 +1202,28 @@ ack_local(SubRef, PartitionId, Offset, Consumer, Row, State) ->
     case ack_row(Row, Offset, Consumer) of
         unowned ->
             broker_metrics:inc(shared_ack_unowned),
-            State;
+            {ok, State};
         {ok, Row1} ->
             true = ets:insert(?CURSORS, {{SubRef, PartitionId}, Row1}),
             State2 = absorb_advance(SubRef, delta(Row, Row1), State),
             _ = maybe_account_dlq_consume(SubRef, PartitionId, Offset),
-            State2
+            {ok, State2}
     end.
 
 %% Flag on: the ack is applied in the ra metadata group (advancing the committed
 %% read point cluster-wide), then mirrored back into the local row.
 ack_via_ra(SubRef, PartitionId, Offset, Consumer, State) ->
-    case broker_cluster:shared_ack(SubRef, PartitionId, Offset, Consumer) of
+    case shared_ack(SubRef, PartitionId, Offset, Consumer) of
         {ok, _Low} ->
             update_shared_mirror(SubRef, PartitionId),
             _ = maybe_account_dlq_consume(SubRef, PartitionId, Offset),
-            State;
+            {ok, State};
         {error, unowned} ->
             broker_metrics:inc(shared_ack_unowned),
-            State;
-        {error, _} ->
+            {ok, State};
+        {error, _} = Error ->
             broker_metrics:inc(shared_rebalance_no_quorum),
-            State
+            Error
     end.
 
 terminate(_Reason, State) ->
@@ -1176,7 +1589,7 @@ maybe_rebalance_via_ra(SubRef, PartitionId, _Overloaded) ->
                                 [] -> ok;
                                 _ ->
                                     mark_reclaim(SubRef, PartitionId),
-                                    _ = broker_cluster:shared_reclaim(
+                                    _ = shared_reclaim(
                                           SubRef, PartitionId, FromId, ToId, Offsets),
                                     update_shared_mirror(SubRef, PartitionId),
                                     broker_metrics:inc(shared_reclaim),
@@ -1258,9 +1671,12 @@ rebalance_cooldown_ms() ->
 track_shared_join(Kind, SubRef, ClientId) ->
     case Kind =:= shared andalso cluster_flag() of
         true ->
-            _ = try broker_cluster:shared_join(SubRef, ClientId, node())
-                catch _:_ -> ok end,
-            ok;
+            try shared_join(SubRef, ClientId, node()) of
+                {ok, _} -> ok;
+                {error, _} = Error -> Error
+            catch
+                _:_ -> {error, shared_join_failed}
+            end;
         false ->
             ok
     end.
@@ -1268,9 +1684,12 @@ track_shared_join(Kind, SubRef, ClientId) ->
 track_shared_leave(Kind, SubRef, ClientId) ->
     case Kind =:= shared andalso cluster_flag() of
         true ->
-            _ = try broker_cluster:shared_leave(SubRef, ClientId)
-                catch _:_ -> ok end,
-            ok;
+            try shared_leave(SubRef, ClientId) of
+                {ok, _} -> ok;
+                {error, _} = Error -> Error
+            catch
+                _:_ -> {error, shared_leave_failed}
+            end;
         false ->
             ok
     end.
@@ -1293,13 +1712,135 @@ owner_is_self(Owner, Partition) ->
         _:_ -> false
     end.
 
+recreate_queue(SubRef, Queue, Tenant, State) ->
+    Filter = <<"amqp/", Queue/binary>>,
+    Info = #{kind => shared, key => Queue, filter => Filter, qos => 1,
+             tenant_id => Tenant, consumers => [], anchor => earliest,
+             queue_owned => true},
+    case broker_router:register(Filter, SubRef,
+                                #{qos => 1, tenant_id => Tenant}) of
+        Result when Result =:= ok;
+                    Result =:= {error, {already_registered, SubRef}} ->
+            case new_queue_generation(SubRef) of
+                {ok, Generation} ->
+                    reply_new_subscribe2(
+                      SubRef, Info#{generation => Generation}, State);
+                {error, Reason} ->
+                    _ = broker_router:unregister(SubRef),
+                    {reply, {error, {cluster_restore, Reason}}, State}
+            end;
+        {error, Reason} ->
+            {reply, {error, {router_register, Reason}}, State}
+    end.
+
+reconcile_queue_generation(SubRef, Generation) ->
+    case cluster_flag() of
+        false -> ok;
+        true ->
+            case broker_cluster:shared_restore(SubRef, Generation, #{}) of
+                {ok, _} ->
+                    lists:foreach(
+                      fun({{S, P}, _Row}) when S =:= SubRef ->
+                              update_shared_mirror(SubRef, P);
+                         (_Entry) -> ok
+                      end, ets:match_object(?CURSORS, {{SubRef, '_'}, '_'})),
+                    ok;
+                {error, {stale_generation, _, _, _}} -> stale;
+                {error, {unknown_generation, _, _}} -> stale;
+                {error, _} = Error -> Error
+            end
+    end.
+
+new_queue_generation(SubRef) ->
+    case cluster_flag() of
+        false -> broker_subscription_files:next_generation(SubRef);
+        true -> broker_cluster:shared_restore(SubRef, new, #{})
+    end.
+
+ensure_queue_generation(_SubRef, #{generation := Generation}, State) ->
+    {ok, Generation, State};
+ensure_queue_generation(SubRef, Info, State) ->
+    case new_queue_generation(SubRef) of
+        {ok, Generation} ->
+            Info1 = Info#{generation => Generation},
+            case persist_entity(SubRef, Info1) of
+                ok ->
+                    true = ets:insert(?ENTITIES, {SubRef, Info1}),
+                    {ok, Generation, State};
+                {error, Reason} ->
+                    {reply, {error, {persist_subs, Reason}}, State}
+            end;
+        {error, Reason} ->
+            {reply, {error, {cluster_restore, Reason}}, State}
+    end.
+
+queue_generation(SubRef) ->
+    case ets:lookup(?ENTITIES, SubRef) of
+        [{_, Info}] -> maps:get(generation, Info, undefined);
+        [] -> undefined
+    end.
+
+claim_member(SubRef, Consumer, Generation) ->
+    case ets:lookup(?ENTITIES, SubRef) of
+        [{_, #{generation := Generation, consumers := Consumers}}] ->
+            lists:member(Consumer, Consumers);
+        _ -> false
+    end.
+
+shared_claim(SubRef, P, ClientId, Max, High, Blocked, PerConsumerMax) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_claim(SubRef, P, ClientId, Max, High,
+                                                 Blocked, PerConsumerMax);
+        Gen -> broker_cluster:shared_claim(SubRef, P, ClientId, Max, High,
+                                           Blocked, PerConsumerMax, Gen)
+    end.
+
+shared_ack(SubRef, P, Offset, ClientId) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_ack(SubRef, P, Offset, ClientId);
+        Gen -> broker_cluster:shared_ack(SubRef, P, Offset, ClientId, Gen)
+    end.
+
+shared_release(SubRef, P, ClientId) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_release(SubRef, P, ClientId);
+        Gen -> broker_cluster:shared_release(SubRef, P, ClientId, Gen)
+    end.
+
+shared_purge(SubRef, P, Ready, Other, Limit) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_purge(SubRef, P, Ready, Other, Limit);
+        Gen -> broker_cluster:shared_purge(SubRef, P, Ready, Other, Limit, Gen)
+    end.
+
+shared_reclaim(SubRef, P, FromId, ToId, Offsets) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_reclaim(SubRef, P, FromId, ToId,
+                                                    Offsets);
+        Gen -> broker_cluster:shared_reclaim(SubRef, P, FromId, ToId, Offsets,
+                                             Gen)
+    end.
+
+shared_join(SubRef, ClientId, Node) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_join(SubRef, ClientId, Node);
+        Gen -> broker_cluster:shared_join(SubRef, ClientId, Node, Gen)
+    end.
+
+shared_leave(SubRef, ClientId) ->
+    case queue_generation(SubRef) of
+        undefined -> broker_cluster:shared_leave(SubRef, ClientId);
+        Gen -> broker_cluster:shared_leave(SubRef, ClientId, Gen)
+    end.
+
 persist_entity(SubRef, #{kind := Kind, key := Key, filter := Filter, qos := QoS,
                          consumers := Consumers, init_cursors := Init} = Info) ->
+    Base = #{kind => Kind, key => Key, filter => Filter, qos => QoS,
+             consumers => Consumers, init_cursors => Init,
+             tenant_id => maps:get(tenant_id, Info, <<"*">>),
+             created_at => maps:get(created_at, Info, 0)},
     broker_subscription_files:write_subs(
-      SubRef, #{kind => Kind, key => Key, filter => Filter, qos => QoS,
-                consumers => Consumers, init_cursors => Init,
-                tenant_id => maps:get(tenant_id, Info, <<"*">>),
-                created_at => maps:get(created_at, Info, 0)}).
+      SubRef, maps:merge(Base, maps:with([anchor, queue_owned, generation], Info))).
 
 %%%_* unsubscribe / leave ---------------------------------------------------
 
@@ -1321,20 +1862,63 @@ remove_subscription(SubRef = {_Kind, _Key, _Filter}, State) ->
             {reply, ok, drop_dirty(SubRef, State)}
     end.
 
+prepare_shared_leave(Kind, SubRef, ClientId, State) ->
+    case Kind =:= shared andalso cluster_flag() of
+        true ->
+            case track_shared_leave(Kind, SubRef, ClientId) of
+                ok ->
+                    lists:foreach(
+                      fun({{S, P}, _Row}) when S =:= SubRef ->
+                              update_shared_mirror(SubRef, P);
+                         (_Entry) -> ok
+                      end, ets:match_object(?CURSORS, {{SubRef, '_'}, '_'})),
+                    {ok, State};
+                {error, Reason} -> {error, Reason, State}
+            end;
+        false ->
+            maybe_release(SubRef, ClientId, State)
+    end.
+
 %% A member's claimed-but-unacked offsets go back to the pool. Only shared rows
 %% have assignments; the plain rows of a departed exclusive subscriber keep
 %% their scalar cursor, which is the session that will resume.
 maybe_release(SubRef, ClientId, State) ->
-    lists:foreach(
-      fun({{S, P}, Row}) when S =:= SubRef ->
+    lists:foldl(
+      fun({{S, P}, Row}, Acc) when S =:= SubRef ->
               case maps:get(kind, Row, undefined) of
-                  shared -> true = ets:insert(?CURSORS, {{S, P}, broker_cursor:release(Row, ClientId)});
-                  _ -> ok
+                  shared ->
+                      case release_shared_member(S, P, ClientId) of
+                          ok -> Acc;
+                          {error, Reason} -> {error, Reason, State}
+                      end;
+                  _ -> Acc
               end;
-         (_) ->
-              ok
-      end, ets:match_object(?CURSORS, {{SubRef, '_'}, '_'})),
-    State.
+         (_Entry, Acc) ->
+              Acc
+      end, {ok, State}, ets:match_object(?CURSORS, {{SubRef, '_'}, '_'})).
+
+%% A leave/detach must release through the same authority as claim and purge.
+%% Mutating only the local mirror in RA mode would strand the old owner's leases
+%% after the queue's last consumer departed, so a later purge could not count
+%% those now-ready records and another consumer could never reclaim them.
+release_shared_member(SubRef, PartitionId, ClientId) ->
+    case cluster_flag() of
+        false ->
+            [{_, Row}] = ets:lookup(?CURSORS, {SubRef, PartitionId}),
+            true = ets:insert(?CURSORS,
+                              {{SubRef, PartitionId},
+                               broker_cursor:release(Row, ClientId)}),
+            ok;
+        true ->
+            case shared_release(SubRef, PartitionId, ClientId) of
+                {ok, _Released} ->
+                    update_shared_mirror(SubRef, PartitionId),
+                    ok;
+                {error, _} = Error ->
+                    broker_metrics:inc(shared_rebalance_no_quorum),
+                    Error
+            end
+    end.
 
 %%%_* ack / cursor aggregation ------------------------------------------------
 
@@ -1405,6 +1989,27 @@ flush_sub_cursors(SubRef, State) ->
                     %% degrades to "as good as the next tick", which is what the
                     %% interval knob already promises.
                     State
+            end
+    end.
+
+%% Purge cannot use the batched `absorb_advance/3' contract: holes above an
+%% unacked low do not advance it. This write is the success barrier and reports
+%% failure to the caller; a failed write stays dirty for the periodic retry.
+force_flush_sub_cursors(SubRef, State) ->
+    #{cursor_dirty := Dirty} = State,
+    case ets:lookup(?ENTITIES, SubRef) of
+        [] ->
+            {error, subscription_removed,
+             State#{cursor_dirty := maps:remove(SubRef, Dirty)}};
+        [_] ->
+            case broker_subscription_files:write_cursors(SubRef, cursors_body(SubRef)) of
+                ok ->
+                    _ = replicate_cursor_async(SubRef),
+                    {ok, compute_committed(
+                           State#{cursor_dirty := maps:remove(SubRef, Dirty)})};
+                {error, Reason} ->
+                    {error, Reason,
+                     State#{cursor_dirty := Dirty#{SubRef => 1}}}
             end
     end.
 
@@ -1782,13 +2387,17 @@ flush_all_dirty_inflight(State) ->
 do_detach(ClientId, Pid, State) ->
     case ets:lookup(?ATTACHMENTS, ClientId) of
         [{_, #{pid := Pid, ref := Ref, persist := Persist}}] ->
-            _ = erlang:demonitor(Ref, [flush]),
-            true = ets:delete(?ATTACHMENTS, ClientId),
-            State1 = release_member_claims(ClientId, State),
-            State2 = refresh_all_active(subs_of(ClientId), State1),
-            case Persist of
-                true -> {ok, State2};
-                false -> {ok, teardown_session(ClientId, State2)}
+            case release_member_claims(ClientId) of
+                {error, _} ->
+                    {ok, refresh_all_active(subs_of(ClientId), State)};
+                {ok, _} ->
+                    _ = erlang:demonitor(Ref, [flush]),
+                    true = ets:delete(?ATTACHMENTS, ClientId),
+                    State1 = refresh_all_active(subs_of(ClientId), State),
+                    case Persist of
+                        true -> {ok, State1};
+                        false -> {ok, teardown_session(ClientId, State1)}
+                    end
             end;
         _ ->
             {ok, State}
@@ -1798,23 +2407,33 @@ do_detach(ClientId, Pid, State) ->
 %% gone, whether or not its session survives: a claim is a lease tied to a live
 %% attachment, and an offset held by a dead reader would pin `low' forever
 %% (ADR-019 §19.2 -- this is also why S2-D needs no retry timer).
-release_member_claims(ClientId, State) ->
-    lists:foreach(
-      fun({SubRef, _}) ->
-              lists:foreach(
-                fun({{S, P}, Row}) when S =:= SubRef ->
-                        case maps:get(kind, Row, undefined) of
-                            shared ->
-                                true = ets:insert(?CURSORS,
-                                                  {{S, P}, broker_cursor:release(Row, ClientId)});
-                            _ ->
-                                ok
-                        end;
-                   (_) ->
-                        ok
-                end, ets:match_object(?CURSORS, {{SubRef, '_'}, '_'}))
-      end, entities_of(ClientId)),
-    State.
+release_member_claims(ClientId) ->
+    Refs = entities_of(ClientId),
+    case cluster_flag() of
+        false ->
+            lists:foldl(
+              fun({SubRef, _}, Acc) ->
+                      case Acc of
+                          {error, _} -> Acc;
+                          {ok, _} -> maybe_release(SubRef, ClientId, #{})
+                      end
+              end, {ok, #{}}, Refs);
+        true ->
+            Members = [{SubRef, queue_generation(SubRef)} || {SubRef, _} <- Refs],
+            case broker_cluster:shared_leave_many(Members, ClientId) of
+                {ok, _} ->
+                    lists:foreach(
+                      fun({SubRef, _}) ->
+                              lists:foreach(
+                                fun({{S, P}, _Row}) when S =:= SubRef ->
+                                        update_shared_mirror(SubRef, P);
+                                   (_Entry) -> ok
+                                end, ets:match_object(?CURSORS, {{SubRef, '_'}, '_'}))
+                      end, Refs),
+                    ok;
+                {error, _} = Error -> Error
+            end
+    end.
 
 %% clean_session teardown (§4.2): disk first, then Router, then memory, so a
 %% crash mid-teardown restarts with *less* than it had, never a session whose
@@ -1846,16 +2465,30 @@ teardown_one(SubRef, #{kind := exclusive}, _ClientId) ->
     remove_local(SubRef),
     removed;
 teardown_one(SubRef, #{consumers := Consumers} = Info, ClientId) ->
-    case lists:delete(ClientId, Consumers) of
-        [] ->
-            ok = broker_subscription_files:delete_subscription(SubRef),
-            _ = broker_router:unregister(SubRef),
-            remove_local(SubRef),
-            removed;
-        Rest ->
-            ok = persist_entity(SubRef, Info#{consumers => Rest}),
-            true = ets:insert(?ENTITIES, {SubRef, Info#{consumers => Rest}}),
-            kept
+    Rest = lists:delete(ClientId, Consumers),
+    case track_shared_leave(maps:get(kind, Info), SubRef, ClientId) of
+        {error, _} -> kept;
+        ok ->
+            case {Rest, maps:get(queue_owned, Info, false)} of
+                {[], true} ->
+                    %% AMQP queue cursors are queue state, not connection state. A clean
+                    %% session detach releases leases but must not reset purge progress.
+                    ok = persist_entity(SubRef, Info#{consumers => []}),
+                    true = ets:insert(?ENTITIES, {SubRef, Info#{consumers => []}}),
+                    true = ets:delete(?MEMBERS, {ClientId, SubRef}),
+                    kept;
+                {[], false} ->
+                    ok = broker_subscription_files:delete_subscription(SubRef),
+                    _ = broker_router:unregister(SubRef),
+                    remove_local(SubRef),
+                    true = ets:delete(?MEMBERS, {ClientId, SubRef}),
+                    removed;
+                _ ->
+                    ok = persist_entity(SubRef, Info#{consumers => Rest}),
+                    true = ets:insert(?ENTITIES, {SubRef, Info#{consumers => Rest}}),
+                    true = ets:delete(?MEMBERS, {ClientId, SubRef}),
+                    kept
+            end
     end.
 
 remove_local(SubRef) ->

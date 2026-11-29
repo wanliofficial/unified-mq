@@ -408,15 +408,13 @@ handle_channel_method(Channel, 50, 10, Args, St) ->
     case {Passive, amqp_topo:queue_exists(Queue0)} of
         {true, false} ->
             channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 10, St);
+        {_, true} ->
+            case queue_owned(Queue0, St) of
+                false -> queue_access_denied(Channel, 50, 10, Queue0, St);
+                true -> declare_queue(Channel, Queue0, Durable, Exclusive, NoWait, St)
+            end;
         _ ->
-            case amqp_topo:declare_queue(Queue0, Durable, Exclusive) of
-                {ok, Queue} ->
-                    Count = consumer_count(Queue, St),
-                    ReplyArgs = <<(amqp_codec:encode_shortstr(Queue))/binary, 0:32, Count:32>>,
-                    {noreply, reply_ok(Channel, 50, 11, NoWait, ReplyArgs, St)};
-                {error, Reason} ->
-                    channel_error(Channel, 406, reason(Reason), 50, 10, St)
-            end
+            declare_queue(Channel, Queue0, Durable, Exclusive, NoWait, St)
     end;
 handle_channel_method(Channel, 50, 20, Args, St) ->
     %% queue.bind
@@ -426,9 +424,19 @@ handle_channel_method(Channel, 50, 20, Args, St) ->
     {RK, Rest3} = amqp_codec:get_shortstr(Rest2),
     {[NoWait], Rest4} = amqp_codec:get_bits(Rest3, 1),
     {Table, _} = amqp_codec:get_table(Rest4),
-    case amqp_topo:bind(Exchange, Queue, RK, Table) of
-        ok -> {noreply, reply_ok(Channel, 50, 21, NoWait, St)};
-        {error, Reason} -> channel_error(Channel, 404, reason(Reason), 50, 20, St)
+    case amqp_topo:queue_exists(Queue) of
+        false ->
+            channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 20, St);
+        true ->
+            case queue_owned(Queue, St) of
+                false -> queue_access_denied(Channel, 50, 20, Queue, St);
+                true ->
+                    case amqp_topo:bind(Exchange, Queue, RK, Table) of
+                        ok -> {noreply, reply_ok(Channel, 50, 21, NoWait, St)};
+                        {error, Reason} ->
+                            channel_error(Channel, 404, reason(Reason), 50, 20, St)
+                    end
+            end
     end;
 handle_channel_method(Channel, 50, 50, Args, St) ->
     %% queue.unbind: a missing binding is NOT_FOUND, not a crash (RQ-19).
@@ -437,26 +445,97 @@ handle_channel_method(Channel, 50, 50, Args, St) ->
     {Exchange, Rest2} = amqp_codec:get_shortstr(Rest1),
     {RK, Rest3} = amqp_codec:get_shortstr(Rest2),
     {Table, _} = amqp_codec:get_table(Rest3),
-    case amqp_topo:unbind(Exchange, Queue, RK, Table) of
-        ok -> {noreply, send_method(Channel, 50, 51, <<>>, St)};
-        {error, Reason} -> channel_error(Channel, 404, reason(Reason), 50, 50, St)
+    case amqp_topo:queue_exists(Queue) of
+        false ->
+            channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 50, St);
+        true ->
+            case queue_owned(Queue, St) of
+                false -> queue_access_denied(Channel, 50, 50, Queue, St);
+                true ->
+                    case amqp_topo:unbind(Exchange, Queue, RK, Table) of
+                        ok -> {noreply, send_method(Channel, 50, 51, <<>>, St)};
+                        {error, Reason} ->
+                            channel_error(Channel, 404, reason(Reason), 50, 50, St)
+                    end
+            end
     end;
 handle_channel_method(Channel, 50, 30, Args, St) ->
-    %% queue.purge
+    %% queue.purge: existence errors win over no-wait (RQ-12). Success is
+    %% returned only after the queue cursor's synchronous durability barrier.
     <<_Ticket:16, Rest0/binary>> = Args,
-    {_Queue, Rest1} = amqp_codec:get_shortstr(Rest0),
+    {Queue, Rest1} = amqp_codec:get_shortstr(Rest0),
     {[NoWait], _} = amqp_codec:get_bits(Rest1, 1),
-    {noreply, reply_ok(Channel, 50, 31, NoWait, <<0:32>>, St)};
+    case amqp_topo:queue_exists(Queue) of
+        false ->
+            channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 30, St);
+        true ->
+            case queue_owned(Queue, St) of
+                false -> queue_access_denied(Channel, 50, 30, Queue, St);
+                true ->
+                    case acl_allowed(subscribe, queue_filter(Queue), St) of
+                        false ->
+                            broker_metrics:inc(authz_failures),
+                            logger:warning("amqp purge not authorized queue=~p "
+                                           "principal=~p", [Queue, St#st.principal]),
+                            channel_error(Channel, 403, <<"ACCESS_REFUSED">>, 50, 30, St);
+                        true ->
+                            case broker_subscription:ensure_queue(Queue, St#st.tenant) of
+                                {ok, Ref} ->
+                                    case broker_subscription:purge_ready(Ref, queue_filter(Queue)) of
+                                        {ok, Count} ->
+                                            {noreply, reply_ok(Channel, 50, 31, NoWait,
+                                                               <<Count:32>>, St)};
+                                        {error, Reason} ->
+                                            channel_error(Channel, 406, reason(Reason), 50, 30, St)
+                                    end;
+                                {error, Reason} ->
+                                    channel_error(Channel, 406, reason(Reason), 50, 30, St)
+                            end
+                    end
+            end
+    end;
 handle_channel_method(Channel, 50, 40, Args, St) ->
     %% queue.delete
     <<_Ticket:16, Rest0/binary>> = Args,
     {Queue, Rest1} = amqp_codec:get_shortstr(Rest0),
     {[IfUnused, _IfEmpty, NoWait], _} = amqp_codec:get_bits(Rest1, 3),
-    case IfUnused andalso consumer_count(Queue, St) > 0 of
-        true -> channel_error(Channel, 406, <<"PRECONDITION_FAILED - queue in use">>, 50, 40, St);
+    case amqp_topo:queue_exists(Queue) of
         false ->
-            ok = amqp_topo:delete_queue(Queue),
-            {noreply, reply_ok(Channel, 50, 41, NoWait, <<0:32>>, St)}
+            channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 40, St);
+        true ->
+            case queue_owned(Queue, St) of
+                false -> queue_access_denied(Channel, 50, 40, Queue, St);
+                true ->
+                    case acl_allowed(admin, queue_filter(Queue), St) of
+                        false ->
+                            broker_metrics:inc(authz_failures),
+                            logger:warning("amqp delete not authorized queue=~p "
+                                           "principal=~p", [Queue, St#st.principal]),
+                            channel_error(Channel, 403, <<"ACCESS_REFUSED">>, 50, 40, St);
+                        true ->
+                            case IfUnused andalso consumer_count(Queue, St) > 0 of
+                                true ->
+                                    channel_error(Channel, 406,
+                                                  <<"PRECONDITION_FAILED - queue in use">>,
+                                                  50, 40, St);
+                                false ->
+                                    case broker_subscription:delete_queue(Queue, St#st.tenant) of
+                                        ok ->
+                                            case amqp_topo:delete_queue(Queue, St#st.tenant) of
+                                                ok ->
+                                                    St1 = reply_ok(Channel, 50, 41, NoWait,
+                                                                   <<0:32>>, St),
+                                                    {noreply, cancel_queue_consumers(Queue, St1)};
+                                                {error, {tenant_conflict, _}} ->
+                                                    queue_access_denied(Channel, 50, 40, Queue, St)
+                                            end;
+                                        {error, Reason} ->
+                                            channel_error(Channel, 406, reason(Reason),
+                                                          50, 40, St)
+                                    end
+                            end
+                    end
+            end
     end;
 handle_channel_method(Channel, 60, 10, Args, St) ->
     %% basic.qos
@@ -479,44 +558,9 @@ handle_channel_method(Channel, 60, 20, Args, St) ->
         false ->
             channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 60, 20, St);
         true ->
-            Filter = queue_filter(Queue),
-            %% ACL gate on the subscribe: same gap as the publish path had --
-            %% an authenticated user could consume any queue's backlog
-            %% regardless of the rule list. authorize(subscribe, amqp/<queue>)
-            %% with the connection principal/tenant, refusing with AMQP's own
-            %% channel-level access-refusal (403) and registering no consumer.
-            %% Anonymous stays out of the ACL under `allow'/rule-list postures,
-            %% refused only under `deny', matching the publish gate and the
-            %% other protocols.
-            case acl_allowed(subscribe, Filter, St) of
-                false ->
-                    broker_metrics:inc(authz_failures),
-                    logger:warning("amqp subscribe not authorized queue=~p "
-                                   "principal=~p", [Queue, St#st.principal]),
-                    channel_error(Channel, 403,
-                                  <<"ACCESS_REFUSED - subscribe not authorized">>,
-                                  60, 20, St);
-                true ->
-                    %% RQ-01: an AMQP queue is queue state, not a live feed --
-                    %% the group anchors at 0 at entity birth so messages
-                    %% published before the first consumer joined stay
-                    %% deliverable.
-                    case broker_subscription:join(shared, Queue, St#st.client_id,
-                                                  Filter, 1, St#st.tenant,
-                                                  #{anchor => earliest}) of
-                        {ok, Ref} ->
-                            Consumer = #{ref => Ref, queue => Queue,
-                                         no_ack => NoAck, no_local => NoLocal},
-                            Ch = ch(Channel, St),
-                            Ch1 = Ch#ch{consumers =
-                                            (Ch#ch.consumers)#{Tag => Consumer}},
-                            St1 = put_ch(Channel, Ch1, St),
-                            St2 = reply_ok(Channel, 60, 21, NoWait,
-                                           amqp_codec:encode_shortstr(Tag), St1),
-                            {noreply, arm_tick(pull_all(St2))};
-                        {error, Reason} ->
-                            channel_error(Channel, 406, reason(Reason), 60, 20, St)
-                    end
+            case queue_owned(Queue, St) of
+                false -> queue_access_denied(Channel, 60, 20, Queue, St);
+                true -> subscribe_queue(Channel, Queue, Tag, NoLocal, NoAck, NoWait, St)
             end
     end;
 handle_channel_method(Channel, 60, 30, Args, St) ->
@@ -567,11 +611,22 @@ handle_channel_method(Channel, 60, 70, Args, St) ->
     <<_Ticket:16, Rest0/binary>> = Args,
     {Queue, Rest1} = amqp_codec:get_shortstr(Rest0),
     {[NoAck], _} = amqp_codec:get_bits(Rest1, 1),
-    case amqp_topo:queue_exists(Queue) of
+    case acl_allowed(subscribe, queue_filter(Queue), St) of
         false ->
-            channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 60, 70, St);
+            broker_metrics:inc(authz_failures),
+            logger:warning("amqp get not authorized queue=~p "
+                           "principal=~p", [Queue, St#st.principal]),
+            channel_error(Channel, 403, <<"ACCESS_REFUSED">>, 60, 70, St);
         true ->
-            {noreply, basic_get(Channel, Queue, bitval(NoAck), St)}
+            case amqp_topo:queue_exists(Queue) of
+                false ->
+                    channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 60, 70, St);
+                true ->
+                    case queue_owned(Queue, St) of
+                        false -> queue_access_denied(Channel, 60, 70, Queue, St);
+                        true -> {noreply, basic_get(Channel, Queue, bitval(NoAck), St)}
+                    end
+            end
     end;
 handle_channel_method(Channel, 60, 80, Args, St) ->
     %% basic.ack
@@ -628,8 +683,7 @@ reply_ok(_Channel, _Class, _Method, true, St) ->
 reply_ok(Channel, Class, Method, false, St) ->
     send_method(Channel, Class, Method, <<>>, St).
 
-reply_ok(Channel, Class, Method, true, _Args, St) ->
-    send_method(Channel, Class, Method, <<>>, St),
+reply_ok(_Channel, _Class, _Method, true, _Args, St) ->
     St;
 reply_ok(Channel, Class, Method, false, Args, St) ->
     send_method(Channel, Class, Method, Args, St).
@@ -790,7 +844,7 @@ publish(Channel, Exchange, RK, Mandatory, Body, Headers, Props, St0) ->
 first_denied_queue([], _St) ->
     none;
 first_denied_queue([Q | Qs], St) ->
-    case acl_allowed(publish, queue_filter(Q), St) of
+    case queue_owned(Q, St) andalso acl_allowed(publish, queue_filter(Q), St) of
         true -> first_denied_queue(Qs, St);
         false -> Q
     end.
@@ -895,28 +949,88 @@ all_consumers(St) ->
               [{Channel, Tag, C} || {Tag, C} <- maps:to_list(Cs)]
       end, maps:to_list(St#st.channels)).
 
-pull_consumer(Channel, _Tag, #{ref := Ref, no_ack := NoAck, queue := Queue}, St) ->
-    lists:foldl(
-      fun(P, Acc) ->
-              case room(Channel, NoAck, Acc) of
-                  0 -> Acc;
-                  Max -> pull_partition(Channel, Ref, Queue, NoAck, Max, P, Acc)
-              end
-      end, St, broker_queue:partition_ids()).
+consumer_current(Ref, undefined) ->
+    broker_subscription:generation(Ref) =:= undefined;
+consumer_current(Ref, Generation) ->
+    broker_subscription:generation(Ref) =:= Generation.
+
+retire_consumer(Channel, Tag, St) ->
+    Ch = ch(Channel, St),
+    put_ch(Channel, Ch#ch{consumers = maps:remove(Tag, Ch#ch.consumers)}, St).
+
+%% basic.get must not re-join a replacement queue through a stale consumer on
+%% any channel. Retire every stale registration for this queue; a live one may
+%% share its fenced ref, while an all-stale set makes this get empty.
+queue_consumer(Queue, St) ->
+    Matches = [{Channel, Tag, Consumer} ||
+                  {Channel, Tag, #{queue := Q} = Consumer} <- all_consumers(St),
+                  Q =:= Queue],
+    {Live, Stale} = lists:partition(
+                      fun({_Channel, _Tag, Consumer}) ->
+                              consumer_current(maps:get(ref, Consumer),
+                                               maps:get(generation, Consumer,
+                                                        undefined))
+                      end, Matches),
+    St1 = lists:foldl(fun({Channel, Tag, _Consumer}, Acc) ->
+                              retire_consumer(Channel, Tag, Acc)
+                      end, St, Stale),
+    case {Live, Stale} of
+        {[], []} -> {St1, none};
+        {[], _} -> {St1, stale};
+        {[{_Channel, _Tag, #{ref := Ref} = Consumer} | _], _} ->
+            Generation = maps:get(generation, Consumer, undefined),
+            {St1, {ok, Ref, Generation}}
+    end.
+
+pull_consumer(Channel, Tag, #{ref := Ref, no_ack := NoAck, queue := Queue} = Consumer,
+              St) ->
+    Generation = maps:get(generation, Consumer, undefined),
+    case consumer_current(Ref, Generation) of
+        true ->
+            lists:foldl(
+              fun(P, Acc) ->
+                      case room(Channel, NoAck, Acc) of
+                          0 -> Acc;
+                          Max -> pull_partition(Channel, Ref, Queue, NoAck, Max, P,
+                                                Generation, Acc)
+                      end
+              end, St, broker_queue:partition_ids());
+        false ->
+            %% The queue was deleted/recreated elsewhere. Never let this old
+            %% registration join or claim through the replacement generation.
+            retire_consumer(Channel, Tag, St)
+    end.
+
+%% Legacy non-queue subscriptions have no generation and keep their original
+%% API. The worker still rejects generationless claims for queue-owned refs.
+subscription_claim(Ref, P, Max, Client, undefined) ->
+    broker_subscription:claim(Ref, P, Max, Client);
+subscription_claim(Ref, P, Max, Client, Generation) when is_integer(Generation) ->
+    broker_subscription:claim(Ref, P, Max, Client, Generation).
+
+subscription_ack(Ref, P, O, Client, undefined) ->
+    broker_subscription:ack(Ref, P, O, Client);
+subscription_ack(Ref, P, O, Client, Generation) when is_integer(Generation) ->
+    broker_subscription:ack(Ref, P, O, Client, Generation).
+
+subscription_release(Ref, P, Offsets, Client, undefined) ->
+    broker_subscription:release(Ref, P, Offsets, Client);
+subscription_release(Ref, P, Offsets, Client, Generation)
+  when is_integer(Generation) ->
+    broker_subscription:release(Ref, P, Offsets, Client, Generation).
 
 %% basic.qos prefetch counts unacked deliveries on the channel. NoAck
 %% consumers are not limited (AMQP says prefetch applies only when acks are on).
 room(_Channel, true, _St) ->
-    32;
-room(Channel, false, St) ->
+    32;room(Channel, false, St) ->
     Ch = ch(Channel, St),
     case Ch#ch.prefetch of
         0 -> 32;
         N -> max(0, N - maps:size(Ch#ch.deliveries))
     end.
 
-pull_partition(Channel, Ref, Queue, NoAck, Max, P, St) ->
-    try broker_subscription:claim(Ref, P, Max, St#st.client_id) of
+pull_partition(Channel, Ref, Queue, NoAck, Max, P, Generation, St) ->
+    try subscription_claim(Ref, P, Max, St#st.client_id, Generation) of
         {ok, []} ->
             St;
         {ok, Offsets} ->
@@ -924,17 +1038,20 @@ pull_partition(Channel, Ref, Queue, NoAck, Max, P, St) ->
             Expected = queue_filter(Queue),
             St1 = lists:foldl(
                     fun({O, Msg}, Acc) ->
-                            case Msg#broker_message.destination =:= Expected of
+                            case Msg#broker_message.destination =:= Expected andalso
+                                 Msg#broker_message.tenant_id =:= St#st.tenant of
                                 true ->
-                                    deliver(Channel, Ref, Queue, NoAck, P, O, Msg, Acc);
+                                    deliver(Channel, Ref, Queue, NoAck, P, O, Msg,
+                                            Generation, Acc);
                                 false ->
                                     %% Another AMQP queue's message landed in the
                                     %% same partition. A shared cursor scans the
                                     %% whole partition, so consume the offset for
                                     %% this group without delivering it.
                                     _ = try
-                                        broker_subscription:ack(
-                                        Ref, P, O, St#st.client_id)
+                                        subscription_ack(Ref, P, O,
+                                                         St#st.client_id,
+                                                         Generation)
                                     catch
                                         _:_ -> ok
                                     end,
@@ -944,7 +1061,8 @@ pull_partition(Channel, Ref, Queue, NoAck, Max, P, St) ->
             case Missing of
                 [] -> ok;
                 _ -> _ = try
-                    broker_subscription:release(Ref, P, Missing, St1#st.client_id)
+                    subscription_release(Ref, P, Missing,
+                                         St1#st.client_id, Generation)
                 catch
                     _:_ -> ok
                 end
@@ -972,14 +1090,16 @@ read_offsets(P, Offsets) ->
                         end, {[], []}, lists:sort(Offsets)),
     {lists:reverse(Read), lists:reverse(Missing)}.
 
-deliver(Channel, Ref, _Queue, NoAck, P, O, Msg, St) ->
+deliver(Channel, Ref, _Queue, NoAck, P, O, Msg, Generation, St) ->
     Ch = ch(Channel, St),
     Tag = Ch#ch.next_tag,
-    Consumers = [T || {T, #{ref := R}} <- maps:to_list(Ch#ch.consumers), R =:= Ref],
+    Consumers = [T || {T, #{ref := R} = C} <- maps:to_list(Ch#ch.consumers),
+                      R =:= Ref,
+                      maps:get(generation, C, undefined) =:= Generation],
     case Consumers of
         [] ->
             _ = try
-                broker_subscription:release(Ref, P, [O], St#st.client_id)
+                subscription_release(Ref, P, [O], St#st.client_id, Generation)
             catch
                 _:_ -> ok
             end,
@@ -1000,14 +1120,15 @@ deliver(Channel, Ref, _Queue, NoAck, P, O, Msg, St) ->
             case NoAck of
                 true ->
                     _ = try
-                        broker_subscription:ack(Ref, P, O, St2#st.client_id)
+                        subscription_ack(Ref, P, O, St2#st.client_id, Generation)
                     catch
                         _:_ -> ok
                     end,
                     put_ch(Channel, Ch#ch{next_tag = Tag + 1}, St2);
                 false ->
                     Ch1 = Ch#ch{next_tag = Tag + 1,
-                                deliveries = (Ch#ch.deliveries)#{Tag => {Ref, P, O}}},
+                                deliveries = (Ch#ch.deliveries)#{
+                                                Tag => {Ref, P, O, Generation}}},
                     put_ch(Channel, Ch1, St2)
             end
     end.
@@ -1021,57 +1142,73 @@ props_of(#broker_message{proto_meta = Meta} = Msg) ->
     end.
 
 %% RQ-09 (unblocked by RQ-01): claim one ready message off the queue. The
-%% membership is created with `anchor => earliest' only when the group is new,
-%% so pre-consumer backlog is readable, and is kept for as long as the
-%% delivery can come back for an ack (see #ch.gets) -- `leave/2' releases
-%% claimed-but-unacked offsets, so leaving early would hand the message to
-%% another consumer while this channel still owes the ack.
+%% membership is queue-owned and retained; do not call leave here, because one
+%% connection can have active consumers of the same queue on other channels.
 basic_get(Channel, Queue, NoAck, St0) ->
-    Client = St0#st.client_id,
-    try broker_subscription:join(shared, Queue, Client,
-                                 queue_filter(Queue), 1,
-                                 St0#st.tenant,
-                                 #{anchor => earliest}) of
-        {ok, Ref} ->
-            get_scan(Channel, Ref, Queue, NoAck, broker_queue:partition_ids(), St0);
-        _ ->
-            get_empty(Channel, St0)
-    catch
-        _:_ -> get_empty(Channel, St0)
+    {St1, Existing} = queue_consumer(Queue, St0),
+    case Existing of
+        stale ->
+            get_empty(Channel, St1);
+        {ok, Ref, Generation} ->
+            get_scan(Channel, Ref, Queue, NoAck, broker_queue:partition_ids(),
+                     Generation, St1);
+        none ->
+            Client = St1#st.client_id,
+            try broker_subscription:join_queue(Queue, St1#st.tenant, Client) of
+                {ok, Ref} ->
+                    Generation = broker_subscription:generation(Ref),
+                    get_scan(Channel, Ref, Queue, NoAck,
+                             broker_queue:partition_ids(), Generation, St1);
+                _ ->
+                    get_empty(Channel, St1)
+            catch
+                _:_ -> get_empty(Channel, St1)
+            end
     end.
 
-get_scan(Channel, Ref, _Queue, _NoAck, [], St) ->
-    %% Nothing ready anywhere: drop the transient membership, answer empty.
-    _ = try broker_subscription:leave(Ref, St#st.client_id) catch _:_ -> ok end,
+get_scan(Channel, _Ref, _Queue, _NoAck, [], _Generation, St) ->
+    %% Queue-owned membership persists even on an empty get; leaving here could
+    %% detach another live consumer sharing this connection's queue identity.
     get_empty(Channel, St);
-get_scan(Channel, Ref, Queue, NoAck, [P | Ps], St0) ->
+get_scan(Channel, Ref, Queue, NoAck, [P | Ps], Generation, St0) ->
     Client = St0#st.client_id,
-    try broker_subscription:claim(Ref, P, 1, Client) of
+    try subscription_claim(Ref, P, 1, Client, Generation) of
         {ok, [_ | _] = Offsets} ->
             {Read, Missing} = read_offsets(P, Offsets),
             _ = case Missing of
                     [] -> ok;
-                    _ -> try broker_subscription:release(Ref, P, Missing, Client)
+                    _ -> try subscription_release(Ref, P, Missing, Client,
+                                                  Generation)
                         catch _:_ -> ok
                         end
                 end,
             Expected = queue_filter(Queue),
             case [{O, M} || {O, M} <- Read,
-                            M#broker_message.destination =:= Expected] of
+                            M#broker_message.destination =:= Expected andalso
+                            M#broker_message.tenant_id =:= St0#st.tenant] of
                 [{O, Msg} | _] ->
-                    get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg, St0);
+                    get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg,
+                                Generation, St0);
                 [] ->
-                    %% The offsets were another queue's traffic (consumed
-                    %% above); keep scanning the remaining partitions.
-                    get_scan(Channel, Ref, Queue, NoAck, Ps, St0)
+                    %% This claim named another destination in the shared
+                    %% partition. ACK it on this queue's cursor so an empty get
+                    %% makes progress, but never deliver or count it as ours.
+                    lists:foreach(
+                      fun({O, _M}) ->
+                              _ = try subscription_ack(Ref, P, O, Client,
+                                                       Generation)
+                                  catch _:_ -> ok end
+                      end, Read),
+                    get_scan(Channel, Ref, Queue, NoAck, [P | Ps], Generation,
+                             St0)
             end;
         _ ->
-            get_scan(Channel, Ref, Queue, NoAck, Ps, St0)
+            get_scan(Channel, Ref, Queue, NoAck, Ps, Generation, St0)
     catch
-        _:_ -> get_scan(Channel, Ref, Queue, NoAck, Ps, St0)
+        _:_ -> get_scan(Channel, Ref, Queue, NoAck, Ps, Generation, St0)
     end.
 
-get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg, St0) ->
+get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg, Generation, St0) ->
     Ch = ch(Channel, St0),
     Tag = Ch#ch.next_tag,
     #{<<"amqp">> := #{<<"exchange">> := Exchange,
@@ -1093,7 +1230,7 @@ get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg, St0) ->
             %% In NoAck mode the broker trusts the client to have processed the
             %% message; if ack fails here the subscription cursor will not
             %% advance, leading to redelivery on reconnect. Log the gap.
-            try broker_subscription:ack(Ref, P, O, St2#st.client_id)
+            try subscription_ack(Ref, P, O, St2#st.client_id, Generation)
             catch Class:Reason ->
                 logger:error("AMQP ack failed (NoAck mode) for client ~p "
                              "partition ~p offset ~p: ~p:~p (cursor will not "
@@ -1104,7 +1241,8 @@ get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg, St0) ->
         _ ->
             put_ch(Channel, Ch#ch{next_tag = Tag + 1,
                                   deliveries =
-                                      (Ch#ch.deliveries)#{Tag => {Ref, P, O}}},
+                                      (Ch#ch.deliveries)#{
+                                        Tag => {Ref, P, O, Generation}}},
                    St2)
     end.
 
@@ -1116,17 +1254,22 @@ get_empty(Channel, St) ->
 %% deliveries resolve their transient membership too.
 basic_recover(Channel, St0) ->
     Ch = ch(Channel, St0),
-    Red = lists:foldl(
-            fun({_T, {Ref, P, O}}, Acc) ->
-                    _ = try
-                        broker_subscription:release(Ref, P, [O],
-                        St0#st.client_id)
-                    catch
-                        _:_ -> ok
-                    end,
-                    Acc#{{P, O} => true}
-            end, St0#st.redelivered, maps:to_list(Ch#ch.deliveries)),
-    St1 = put_ch(Channel, Ch#ch{deliveries = #{}},
+    {Held, Red} = lists:foldl(
+            fun({T, {Ref, P, O, Generation}}, {Keep, Acc}) ->
+                    Result = try
+                                subscription_release(Ref, P, [O],
+                                                     St0#st.client_id, Generation)
+                            catch
+                                _:_ -> {error, delivery_completion}
+                            end,
+                    case Result of
+                        ok -> {Keep, Acc#{{P, O} => true}};
+                        {error, {stale_generation, _}} ->
+                            {Keep, Acc#{{P, O} => true}};
+                        _ -> {[{T, {Ref, P, O, Generation}} | Keep], Acc}
+                    end
+            end, {[], St0#st.redelivered}, maps:to_list(Ch#ch.deliveries)),
+    St1 = put_ch(Channel, Ch#ch{deliveries = maps:from_list(Held)},
                  St0#st{redelivered = Red}),
     send_method(Channel, 60, 111, <<>>, St1).
 
@@ -1148,35 +1291,46 @@ ack_deliveries(Channel, Tag, Multiple, Mode, MethodId, St0) ->
                                <<"PRECONDITION_FAILED - unknown delivery tag">>,
                                60, MethodId, St0);
         _ ->
-            {Red, St1} =
+            {Red, St1, Retained} =
                 lists:foldl(
-                  fun({_T, {Ref, P, O}}, {Acc, StAcc}) ->
+                  fun({T, {Ref, P, O, Generation}}, {Acc, StAcc, Held}) ->
                           case Mode of
                               ack ->
-                                  _ = try
-                                      broker_subscription:ack(Ref, P, O,
-                                      StAcc#st.client_id)
-                                  catch
-                                      _:_ -> ok
-                                  end,
-                                  %% An acked position can never be redelivered on
-                                  %% this connection (queue offsets are unique per
-                                  %% append), so drop its marker. Keeping it made
-                                  %% `redelivered' grow by one entry per message
-                                  %% ever delivered -- an unbounded leak on a
-                                  %% long-lived channel.
-                                  {maps:remove({P, O}, Acc), StAcc};
+                                  Result = try
+                                              subscription_ack(Ref, P, O,
+                                                               StAcc#st.client_id,
+                                                               Generation)
+                                          catch
+                                              _:_ -> {error, delivery_completion}
+                                          end,
+                                  case Result of
+                                      ok ->
+                                          {maps:remove({P, O}, Acc), StAcc, Held};
+                                      {error, {stale_generation, _}} ->
+                                          {maps:remove({P, O}, Acc), StAcc, Held};
+                                      _ ->
+                                          {Acc, StAcc, [{T, {Ref, P, O, Generation}} | Held]}
+                                  end;
                               release ->
-                                  _ = try
-                                      broker_subscription:release(Ref, P, [O],
-                                      StAcc#st.client_id)
-                                  catch
-                                      _:_ -> ok
-                                  end,
-                                  {Acc#{{P, O} => true}, StAcc}
+                                  Result = try
+                                              subscription_release(Ref, P, [O],
+                                                                   StAcc#st.client_id,
+                                                                   Generation)
+                                          catch
+                                              _:_ -> {error, delivery_completion}
+                                          end,
+                                  case Result of
+                                      ok ->
+                                          {Acc#{{P, O} => true}, StAcc, Held};
+                                      {error, {stale_generation, _}} ->
+                                          {Acc#{{P, O} => true}, StAcc, Held};
+                                      _ ->
+                                          {Acc, StAcc, [{T, {Ref, P, O, Generation}} | Held]}
+                                  end
                           end
-                  end, {St0#st.redelivered, St0}, Do),
-            put_ch(Channel, Ch#ch{deliveries = Keep},
+                  end, {St0#st.redelivered, St0, []}, Do),
+            put_ch(Channel, Ch#ch{deliveries = maps:merge(Keep,
+                                                         maps:from_list(Retained))},
                    St1#st{redelivered = Red})
     end.
 
@@ -1294,11 +1448,11 @@ drop_channel(Channel, St) ->
 close_channel(Channel, St) ->
     case maps:find(Channel, St#st.channels) of
         {ok, #ch{deliveries = Deliveries, consumers = Consumers}} ->
-            St1 = maps:fold(
-                    fun(_T, {Ref, P, O}, Acc) ->
+            Released = maps:fold(
+                    fun(_T, {Ref, P, O, Generation}, Acc) ->
                             _ = try
-                                broker_subscription:release(
-                                Ref, P, [O], Acc#st.client_id)
+                                subscription_release(Ref, P, [O],
+                                                     Acc#st.client_id, Generation)
                             catch
                                 _:_ -> ok
                             end,
@@ -1307,15 +1461,22 @@ close_channel(Channel, St) ->
                             %% redelivered=1 (RQ-11).
                             mark_redelivered(P, O, Acc)
                     end, St, Deliveries),
+            St1 = drop_channel(Channel, Released),
+            Remaining = lists:usort([Ref || {_C, _T, #{ref := Ref}}
+                                           <- all_consumers(St1)]),
             lists:foreach(
               fun({_T, #{ref := Ref}}) ->
-                      _ = try
-                          broker_subscription:leave(Ref, St1#st.client_id)
-                      catch
-                          _:_ -> ok
+                      case lists:member(Ref, Remaining) of
+                          true -> ok;
+                          false ->
+                              _ = try
+                                  broker_subscription:leave(Ref, St1#st.client_id)
+                              catch
+                                  _:_ -> ok
+                              end
                       end
               end, maps:to_list(Consumers)),
-            drop_channel(Channel, St1);
+            St1;
         error ->
             St
     end.
@@ -1323,6 +1484,20 @@ close_channel(Channel, St) ->
 consumer_count(Queue, St) ->
     length([1 || {_, #ch{consumers = Cs}} <- maps:to_list(St#st.channels),
                  #{queue := Q} <- maps:values(Cs), Q =:= Queue]).
+
+cancel_queue_consumers(Queue, St) ->
+    maps:fold(
+      fun(Channel, #ch{consumers = Consumers}, Acc) ->
+              maps:fold(
+                fun(Tag, #{queue := Q}, ChAcc) when Q =:= Queue ->
+                        Args = <<(amqp_codec:encode_shortstr(Tag))/binary, 0:8>>,
+                        Ch1 = ch(Channel, ChAcc),
+                        put_ch(Channel, Ch1#ch{consumers = maps:remove(Tag,
+                                                                        Consumers)},
+                               send_method(Channel, 60, 31, Args, ChAcc));
+                   (_Tag, _Consumer, ChAcc) -> ChAcc
+                end, Acc, Consumers)
+      end, St, St#st.channels).
 
 ensure_client(#st{client_id = undefined} = St) ->
     ClientId = <<"amqp-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
@@ -1333,6 +1508,74 @@ ensure_client(St) ->
 
 queue_filter(Queue) ->
     <<"amqp/", Queue/binary>>.
+
+queue_owned(Queue, #st{tenant = Tenant}) ->
+    amqp_topo:queue_tenant(Queue) =:= {ok, Tenant}.
+
+queue_access_denied(Channel, Class, Method, Queue, St) ->
+    broker_metrics:inc(authz_failures),
+    logger:warning("amqp queue access denied queue=~p principal=~p tenant=~p",
+                   [Queue, St#st.principal, St#st.tenant]),
+    channel_error(Channel, 403, <<"ACCESS_REFUSED">>, Class, Method, St).
+
+declare_queue(Channel, Queue0, Durable, Exclusive, NoWait, St) ->
+    Existed = Queue0 =/= <<>> andalso amqp_topo:queue_exists(Queue0),
+    case amqp_topo:declare_queue(Queue0, Durable, Exclusive, St#st.tenant) of
+        {ok, Queue} ->
+            case broker_subscription:ensure_queue(Queue, St#st.tenant) of
+                {ok, Ref} ->
+                    case broker_subscription:ready_count(Ref, queue_filter(Queue)) of
+                        {ok, Ready} ->
+                            Count = consumer_count(Queue, St),
+                            ReplyArgs = <<(amqp_codec:encode_shortstr(Queue))/binary,
+                                          Ready:32, Count:32>>,
+                            {noreply, reply_ok(Channel, 50, 11, NoWait, ReplyArgs, St)};
+                        {error, Reason} ->
+                            rollback_declare(Queue, Existed, St#st.tenant),
+                            channel_error(Channel, 406, reason(Reason), 50, 10, St)
+                    end;
+                {error, Reason} ->
+                    rollback_declare(Queue, Existed, St#st.tenant),
+                    channel_error(Channel, 406, reason(Reason), 50, 10, St)
+            end;
+        {error, Reason} ->
+            channel_error(Channel, 406, reason(Reason), 50, 10, St)
+    end.
+
+rollback_declare(_Queue, true, _Tenant) ->
+    ok;
+rollback_declare(Queue, false, Tenant) ->
+    _ = amqp_topo:delete_queue(Queue, Tenant),
+    ok.
+
+subscribe_queue(Channel, Queue, Tag, NoLocal, NoAck, NoWait, St) ->
+    Filter = queue_filter(Queue),
+    case acl_allowed(subscribe, Filter, St) of
+        false ->
+            broker_metrics:inc(authz_failures),
+            logger:warning("amqp subscribe not authorized queue=~p principal=~p",
+                           [Queue, St#st.principal]),
+            channel_error(Channel, 403,
+                          <<"ACCESS_REFUSED - subscribe not authorized">>,
+                          60, 20, St);
+        true ->
+            case broker_subscription:join_queue(Queue, St#st.tenant,
+                                                St#st.client_id) of
+                {ok, Ref} ->
+                    Generation = broker_subscription:generation(Ref),
+                    Consumer = #{ref => Ref, queue => Queue,
+                                 no_ack => NoAck, no_local => NoLocal,
+                                 generation => Generation},
+                    Ch = ch(Channel, St),
+                    Ch1 = Ch#ch{consumers = (Ch#ch.consumers)#{Tag => Consumer}},
+                    St1 = put_ch(Channel, Ch1, St),
+                    St2 = reply_ok(Channel, 60, 21, NoWait,
+                                   amqp_codec:encode_shortstr(Tag), St1),
+                    {noreply, arm_tick(pull_all(St2))};
+                {error, Reason} ->
+                    channel_error(Channel, 406, reason(Reason), 60, 20, St)
+            end
+    end.
 
 %% ACL decision for an AMQP publish/subscribe, same shape as the other
 %% protocols' gate: authorize/2 with the connection principal and tenant, and
@@ -1375,9 +1618,10 @@ cleanup(#st{} = St) ->
     lists:foreach(
       fun({Channel, #ch{} = Ch}) ->
               lists:foreach(
-                fun({_T, {Ref, P, O}}) ->
+                fun({_T, {Ref, P, O, Generation}}) ->
                         _ = try
-                            broker_subscription:release(Ref, P, [O], St#st.client_id)
+                            subscription_release(Ref, P, [O],
+                                                 St#st.client_id, Generation)
                         catch
                             _:_ -> ok
                         end

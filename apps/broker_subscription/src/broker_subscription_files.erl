@@ -44,6 +44,7 @@
          subref_name/1, subref_from_name/2,
          subs_path/1, cursors_path/1, inflight_path/1,
          write_subs/2, write_cursors/2, write_inflight/2,
+         next_generation/1,
          read_subscription/1, read_cursors/1, read_inflight/1,
          list_subscriptions/0, prune_orphan_cursors/0,
          delete_subscription/1, delete_inflight/1,
@@ -149,6 +150,28 @@ write_cursors(SubRef, Body) ->
 -spec write_inflight(binary(), term()) -> ok | {error, term()}.
 write_inflight(ClientId, Term) ->
     write_fsynced(inflight_path(ClientId), encode(ClientId, Term)).
+
+-spec next_generation({atom(), binary(), binary()}) ->
+          {ok, pos_integer()} | {error, term()}.
+%% Kept outside .subs so deleting a queue cannot make an old delivery valid again.
+next_generation(SubRef) ->
+    Path = filename:join(sessions_dir(), subref_name(SubRef) ++ ".generation"),
+    case read(Path, [safe]) of
+        {ok, none} -> write_generation(Path, SubRef, 1);
+        {ok, #{generation := Generation}} when is_integer(Generation),
+                                               Generation >= 1 ->
+            write_generation(Path, SubRef, Generation + 1);
+        {ok, _} ->
+            {error, {corrupt_generation, Path}};
+        {error, _} = Error ->
+            Error
+    end.
+
+write_generation(Path, SubRef, Generation) ->
+    case write_fsynced(Path, encode(SubRef, #{generation => Generation})) of
+        ok -> {ok, Generation};
+        {error, _} = Error -> Error
+    end.
 
 %%%_* Reads ----------------------------------------------------------------
 

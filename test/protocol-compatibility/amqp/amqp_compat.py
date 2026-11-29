@@ -40,7 +40,7 @@ GO = os.environ.get("GO_BIN", "/home/wanli/Development/go1.26.10/bin/go")
 
 
 def erl_bin(name="erl"):
-    otp = os.environ.get("OTP_ROOT", "/home/wanli/Development/otp-28.3.1/bin")
+    otp = os.environ.get("OTP_ROOT", "/home/wanli/Development/otp-29.1.2/bin")
     cand = Path(otp) / name
     return str(cand) if cand.exists() else name
 

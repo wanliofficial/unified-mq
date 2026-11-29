@@ -9,7 +9,8 @@ official **`github.com/rabbitmq/amqp091-go` v1.10.0** client to it — the AMQP
 0-9-1 client named in the S0.4 client matrix. The wire protocol is AMQP 0-9-1,
 implemented independently by `amqp091-go`. The Go program never speaks the wire
 protocol by hand: it uses `amqp.Dial`, `Channel`, `ExchangeDeclare`,
-`QueueDeclare`, `QueueBind`, `Consume`, `Publish`, `Ack`, `Nack` and `Qos`.
+`QueueDeclare`, `QueueBind`, `QueuePurge`, `Consume`, `Publish`, `Ack`, `Nack`
+and `Qos`.
 
 | Client | Version | Where it runs |
 |---|---|---|
@@ -22,10 +23,10 @@ init_per_testcase` exactly: same env, same ephemeral binding, same
 ## Run
 
 ```sh
-export PATH="/home/wanli/Development/otp-28.3.1/bin:$PATH"
+export PATH="/home/wanli/Development/otp-29.1.2/bin:$PATH"
 export PATH="/home/wanli/Development/go1.26.10/bin:$PATH"
 
-# whole suite (starts one broker, runs all 13 cases)
+# whole suite (starts one broker, runs all 14 cases)
 python3 test/protocol-compatibility/amqp/amqp_compat.py --all
 
 # one case
@@ -54,19 +55,17 @@ from a clean data dir so a previous run cannot leak into a case.
 | `amqp-nack-requeue` | `nack(requeue=true)` puts the message back and it is redelivered |
 | `amqp-unbind` | delivery stops after `queue.unbind` |
 | `amqp-queue-delete` | `queue.delete` removes the queue; a later passive declare fails |
+| `amqp-purge-counts` | purge returns the ready count, preserves held delivery tags, supports no-wait/empty purge, and exposes fresh post-purge messages |
 | `amqp-passive-missing` | passive declare of a missing exchange/queue closes the channel with 404 |
 | `amqp-prefetch-qos` | `basic.qos(1)` allows one unacked delivery at a time |
 | `amqp-multi-channel` | two channels on one connection stay isolated |
 
 ## Scope / known limits (AMQP v1)
 
-* **AMQP 0-9-1 subset** — no `basic.get` (answers `basic.get-empty`), no
-  `mandatory` `basic.return`, no headers-exchange routing, no publisher
-  confirms or transactions.
+* **AMQP 0-9-1 subset** — no headers-exchange routing or transactions; the Go
+  cases cover the implemented direct/fanout/topic, consume, purge and delete paths.
 * **transient topology** — exchanges/queues/bindings live in ETS and are lost on
-  broker restart; message bodies are still fsynced in `broker_queue`.
-* **consumer-join anchor** — a shared cursor is anchored at the partition tail
-  when a consumer joins, so messages published before the first consumer
-  attaches are not replayed. v1 targets the "consumer online, then publish"
-  flow; documented in §4.7.
-* **single tenant** (`t0`) until S6.
+  broker restart; message bodies are still fsynced in `broker_queue`, while
+  queue-owned cursor files preserve logical purge state.
+* **tenant scope** — compatibility cases use `t0`; tenant-private queue identity
+  and compound destination/tenant filtering are covered by Common Test.

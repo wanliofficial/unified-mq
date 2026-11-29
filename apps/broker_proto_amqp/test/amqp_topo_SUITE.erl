@@ -16,6 +16,9 @@ all() ->
      declare_exchange_type_mismatch_fails,
      declare_queue_auto_generates_name,
      declare_queue_durable_mismatch_fails,
+     declare_queue_records_its_tenant,
+     declare_queue_rejects_a_foreign_tenant,
+     legacy_queue_declaration_is_adopted_by_first_tenant,
      bind_requires_existing_queue_and_exchange,
      unbind_removes_routing,
      direct_exchange_exact_match_only,
@@ -24,6 +27,7 @@ all() ->
      topic_exchange_hash_matches_zero_or_more,
      delete_exchange_cascades_bindings,
      delete_queue_cascades_bindings,
+     delete_queue_requires_the_declaring_tenant,
      exchange_type_query,
      queue_exists_query].
 
@@ -88,6 +92,24 @@ declare_queue_durable_mismatch_fails(_Config) ->
     {ok, _} = amqp_topo:declare_queue(<<"myq">>, true, false),
     ?assertMatch({error, {precondition_failed, durable_mismatch}},
                  amqp_topo:declare_queue(<<"myq">>, false, false)).
+
+declare_queue_records_its_tenant(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"owned">>, true, false, <<"t0">>),
+    ?assertEqual({ok, <<"t0">>}, amqp_topo:queue_tenant(<<"owned">>)),
+    ?assertEqual({error, not_found}, amqp_topo:queue_tenant(<<"missing">>)).
+
+declare_queue_rejects_a_foreign_tenant(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"owned">>, true, false, <<"t0">>),
+    ?assertEqual({error, {tenant_conflict, <<"t0">>}},
+                 amqp_topo:declare_queue(<<"owned">>, true, false, <<"t1">>)),
+    ?assertEqual({ok, <<"t0">>}, amqp_topo:queue_tenant(<<"owned">>)).
+
+legacy_queue_declaration_is_adopted_by_first_tenant(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"legacy">>, true, false),
+    {ok, _} = amqp_topo:declare_queue(<<"legacy">>, true, false, <<"t0">>),
+    ?assertEqual({ok, <<"t0">>}, amqp_topo:queue_tenant(<<"legacy">>)),
+    ?assertEqual({error, {tenant_conflict, <<"t0">>}},
+                 amqp_topo:declare_queue(<<"legacy">>, true, false, <<"t1">>)).
 
 %% Binding requires both queue and exchange to exist
 bind_requires_existing_queue_and_exchange(_Config) ->
@@ -165,6 +187,17 @@ delete_queue_cascades_bindings(_Config) ->
     ?assertEqual([], amqp_topo:queues_for(<<"ex">>, <<"key">>)).
 
 %% Query exchange type
+delete_queue_requires_the_declaring_tenant(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"owned">>, true, false, <<"t0">>),
+    ok = amqp_topo:declare_exchange(<<"ex">>, <<"direct">>, true),
+    ok = amqp_topo:bind(<<"ex">>, <<"owned">>, <<"key">>, #{}),
+    ?assertEqual({error, {tenant_conflict, <<"t0">>}},
+                 amqp_topo:delete_queue(<<"owned">>, <<"t1">>)),
+    ?assertEqual(true, amqp_topo:queue_exists(<<"owned">>)),
+    ok = amqp_topo:delete_queue(<<"owned">>, <<"t0">>),
+    ?assertEqual(false, amqp_topo:queue_exists(<<"owned">>)),
+    ok.
+
 exchange_type_query(_Config) ->
     ok = amqp_topo:declare_exchange(<<"tex">>, <<"topic">>, true),
     ?assertEqual({ok, topic}, amqp_topo:exchange_type(<<"tex">>)),

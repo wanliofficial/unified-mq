@@ -103,7 +103,20 @@ all() ->
      dlq_template_validation_and_rendering,
      a_bad_dlq_template_refuses_boot,
      a_failed_dead_letter_keeps_the_cursor,
-     retry_progress_survives_a_restart].
+     retry_progress_survives_a_restart,
+     %% RQ-12: queue-owned cursors and destination-aware logical purge.
+     ready_count_excludes_acked_and_assigned_offsets,
+     purge_ready_preserves_assignments_and_noncontiguous_progress,
+     purge_ready_enforces_the_shared_state_budget,
+     purge_ready_promotes_a_contiguous_prefix_without_growing_state,
+     queue_entity_survives_leave_restart_and_delete_resets_it,
+     queue_identity_includes_tenant,
+     purge_forces_cursor_persistence_below_an_unacked_low,
+     purge_failure_is_not_reported_as_success,
+     purge_scan_failure_does_not_mutate_earlier_partitions,
+     purge_commit_read_failure_does_not_mutate_the_partition,
+     purge_later_partition_read_failure_rolls_back_earlier_partitions,
+     purge_overflow_does_not_mutate_the_cursor].
 
 %%%_* Fixtures ------------------------------------------------------------
 
@@ -143,6 +156,7 @@ init_per_testcase(Case, Config) ->
     %% the quota cases (same J10 rule as the knobs above).
     ok = application:set_env(broker_subscription, shared_state_max, 4096),
     ok = application:set_env(broker_subscription, shared_per_consumer_max, 0),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, false),
     ok = application:set_env(broker_subscription, dlq_name_pattern,
                              <<"$dlq/{tenant}/{original}">>),
     {ok, _Started} = application:ensure_all_started(broker_storage),
@@ -1373,7 +1387,278 @@ retry_progress_survives_a_restart(_Config) ->
     _Copy = find_message(dlq_partition(Dest), Dest),
     ok.
 
+%%%_* RQ-12: queue-owned logical purge -----------------------------------------
+
+ready_count_excludes_acked_and_assigned_offsets(_Config) ->
+    R0 = broker_cursor:new_shared(1),
+    {ok, [1, 2, 3, 4, 5], R1} = broker_cursor:claim(R0, 5, 100, <<"a">>, 4096),
+    R2 = broker_cursor:release(R1, <<"a">>),
+    R3 = R2#{assigned := #{1 => <<"a">>, 3 => <<"a">>, 5 => <<"a">>}},
+    R4 = broker_cursor:grow(R3, 4),
+    2 = broker_cursor:ready_count(R4, [1, 2, 3, 4, 5, 6]),
+    %% A retry is released (therefore ready), not an unacked assignment.
+    R5 = broker_cursor:retry(R4, 2, 60000, 1, ack_timeout),
+    2 = broker_cursor:ready_count(R5, [1, 2, 3, 4, 5, 6]),
+    ok.
+
+purge_ready_preserves_assignments_and_noncontiguous_progress(_Config) ->
+    R0 = broker_cursor:new_shared(1),
+    {ok, [1, 2, 3, 4, 5], R1} = broker_cursor:claim(R0, 5, 100, <<"a">>, 4096),
+    R2 = broker_cursor:release(R1, <<"a">>),
+    R3 = R2#{assigned := #{1 => <<"a">>, 3 => <<"a">>, 5 => <<"a">>}},
+    R4 = broker_cursor:grow(R3, 4),
+    R5 = broker_cursor:retry(R4, 2, 60000, 1, ack_timeout),
+    {ok, 2, R6} = broker_cursor:purge_ready(R5, [1, 2, 3, 4, 5, 6], [], 4096),
+    %% low cannot move over the held offset 1, but 2 and 6 are durably skipped.
+    1 = broker_cursor:next_read(R6),
+    #{1 := <<"a">>, 3 := <<"a">>, 5 := <<"a">>} = maps:get(assigned, R6),
+    #{2 := true, 4 := true, 6 := true} = maps:get(acked, R6),
+    #{} = maps:get(retries, R6),
+    {ok, R7} = broker_cursor:ack_shared(R6, 1, <<"a">>),
+    {ok, R8} = broker_cursor:ack_shared(R7, 3, <<"a">>),
+    {ok, R9} = broker_cursor:ack_shared(R8, 5, <<"a">>),
+    7 = broker_cursor:next_read(R9),
+    %% A restart drops live leases, not the logical purge holes.
+    Restored = broker_cursor:restore(broker_cursor:persist(R6)),
+    #{} = maps:get(assigned, Restored),
+    3 = broker_cursor:ready_count(Restored, [1, 2, 3, 4, 5, 6]),
+    ok.
+
+purge_ready_enforces_the_shared_state_budget(_Config) ->
+    R0 = broker_cursor:new_shared(1),
+    {ok, [1, 2], R1} = broker_cursor:claim(R0, 2, 100, <<"held">>, 4096),
+    %% Offset 2 stays assigned; only 3, 4 and 5 join the three-map budget.
+    {error, overflow} = broker_cursor:purge_ready(R1, [2, 3, 4], [5], 4),
+    {ok, 2, R2} = broker_cursor:purge_ready(R1, [2, 3, 4], [5], 5),
+    #{1 := <<"held">>, 2 := <<"held">>} = maps:get(assigned, R2),
+    #{3 := true, 4 := true, 5 := true} = maps:get(acked, R2),
+    ok.
+
+purge_ready_promotes_a_contiguous_prefix_without_growing_state(_Config) ->
+    R0 = broker_cursor:new_shared(1),
+    {ok, 1000, R1} = broker_cursor:purge_ready(R0, lists:seq(1, 1000), [], 1),
+    1001 = broker_cursor:next_read(R1),
+    #{} = maps:get(acked, R1),
+    ok.
+
+queue_entity_survives_leave_restart_and_delete_resets_it(_Config) ->
+    ok = application:set_env(broker_subscription, cursor_flush_interval_ms, ?LONG_FLUSH_MS),
+    ok = boot(),
+    Queue = <<"persistent-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:join_queue(Queue, <<"t0">>, <<"c1">>),
+    {ok, 1} = append(0, Filter),
+    ok = broker_subscription:leave(Ref, <<"c1">>),
+    present = read_subs_or_none(Ref),
+    #{consumers := [], queue_owned := true, anchor := earliest} = read_sub_body(Ref),
+    ok = bounce_subscription_app(),
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, Ref} = broker_subscription:join_queue(Queue, <<"t0">>, <<"c2">>),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 10, <<"c2">>,
+                                           broker_subscription:generation(Ref)),
+    ok = broker_subscription:ack(Ref, 0, 1, <<"c2">>),
+    ok = broker_subscription:delete_queue(Queue, <<"t0">>),
+    none = read_subs_or_none(Ref),
+    {error, {unknown_subscription, Ref}} = broker_subscription:cursor(Ref, 0),
+    [] = route_refs(Filter),
+    %% Re-declaring creates a fresh queue cursor at the queue's earliest anchor.
+    %% Physical deletion of old log records remains the documented RQ-12 limit.
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    ok = broker_subscription:delete_queue(Queue, <<"t0">>),
+    ok.
+
+queue_identity_includes_tenant(_Config) ->
+    ok = boot(),
+    Queue = <<"tenant-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, A} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, B} = broker_subscription:ensure_queue(Queue, <<"t1">>),
+    true = A =/= B,
+    {ok, 1} = append_tenant(0, Filter, <<"t0">>),
+    {ok, 2} = append_tenant(0, Filter, <<"t1">>),
+    {ok, 1} = broker_subscription:purge_ready(A, Filter),
+    {ok, 1} = broker_subscription:ready_count(B, Filter),
+    {ok, 1} = broker_subscription:purge_ready(B, Filter),
+    ok = broker_subscription:delete_queue(Queue, <<"t0">>),
+    true = filelib:is_regular(broker_subscription_files:subs_path(B)),
+    ok = broker_subscription:delete_queue(Queue, <<"t1">>),
+    ok.
+
+purge_forces_cursor_persistence_below_an_unacked_low(_Config) ->
+    ok = application:set_env(broker_subscription, cursor_flush_interval_ms, ?LONG_FLUSH_MS),
+    ok = boot(),
+    Queue = <<"pinned-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, Ref} = broker_subscription:join_queue(Queue, <<"t0">>, <<"c1">>),
+    [_, _, _] = [element(2, append(0, Filter)) || _ <- [1, 2, 3]],
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c1">>,
+                                           broker_subscription:generation(Ref)),
+    {ok, 2} = broker_subscription:purge_ready(Ref, Filter),
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    %% No flush tick or low movement was needed: purge itself fsynced the holes.
+    {ok, #{rows := #{0 := Row}}} = broker_subscription_files:read_cursors(Ref),
+    #{low := 1, acked := #{2 := true, 3 := true}} = Row,
+    false = maps:is_key(assigned, Row),
+    ok = broker_subscription:leave(Ref, <<"c1">>),
+    ok = bounce_subscription_app(),
+    {ok, Ref} = broker_subscription:join_queue(Queue, <<"t0">>, <<"c2">>),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 10, <<"c2">>,
+                                           broker_subscription:generation(Ref)),
+    ok.
+
+purge_failure_is_not_reported_as_success(_Config) ->
+    ok = application:set_env(broker_subscription, cursor_flush_interval_ms, ?LONG_FLUSH_MS),
+    ok = boot(),
+    Queue = <<"fail-purge-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, 1} = append(0, Filter),
+    Path = broker_subscription_files:cursors_path(Ref),
+    ok = file:make_dir(Path),
+    try
+        {error, {persist_cursors, _}} = broker_subscription:purge_ready(Ref, Filter)
+    after
+        ok = file:del_dir(Path)
+    end,
+    %% A failed durability barrier must leave both memory and disk unchanged.
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    {ok, 1} = broker_subscription:ready_count(Ref, Filter),
+    {ok, 1} = broker_subscription:purge_ready(Ref, Filter),
+    {ok, #{rows := #{0 := #{low := 2, acked := #{}}}}} =
+        broker_subscription_files:read_cursors(Ref),
+    ok.
+
+purge_scan_failure_does_not_mutate_earlier_partitions(_Config) ->
+    ok = boot(),
+    Queue = <<"fail-scan-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, 1} = append(0, Filter),
+    {ok, 1} = append(1, Filter),
+    Previous = persistent_term:get({broker_queue, router}, undefined),
+    Router = fun(read_from, 1, _Args) -> {error, injected_scan_failure};
+                (Op, P, Args) ->
+                    case Previous of
+                        undefined -> local;
+                        _ -> Previous(Op, P, Args)
+                    end
+             end,
+    ok = persistent_term:put({broker_queue, router}, Router),
+    try
+        {error, {purge_scan_failed, 1, injected_scan_failure}} =
+            broker_subscription:purge_ready(Ref, Filter)
+    after
+        restore_router(Previous)
+    end,
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    {ok, 1} = broker_subscription:cursor(Ref, 1),
+    false = filelib:is_regular(broker_subscription_files:cursors_path(Ref)),
+    {ok, 2} = broker_subscription:ready_count(Ref, Filter),
+    ok.
+
+purge_commit_read_failure_does_not_mutate_the_partition(_Config) ->
+    ok = boot(),
+    Queue = <<"commit-scan-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    [ok = element(1, append(0, Filter)) || _ <- lists:seq(1, 600)],
+    Previous = persistent_term:get({broker_queue, router}, undefined),
+    Key = make_ref(),
+    ok = persistent_term:put(Key, 0),
+    Router = fun(read_from, 0, Args) ->
+                     case Args of
+                         [257 | _] ->
+                             N = persistent_term:get(Key),
+                             ok = persistent_term:put(Key, N + 1),
+                             case N of
+                                 1 -> {error, injected_commit_scan_failure};
+                                 _ -> call_previous(Previous, read_from, 0, Args)
+                             end;
+                         _ -> call_previous(Previous, read_from, 0, Args)
+                     end;
+                (Op, P, Args) -> call_previous(Previous, Op, P, Args)
+             end,
+    ok = persistent_term:put({broker_queue, router}, Router),
+    try
+        {error, {purge_scan_failed, 0, injected_commit_scan_failure}} =
+            broker_subscription:purge_ready(Ref, Filter)
+    after
+        restore_router(Previous),
+        persistent_term:erase(Key)
+    end,
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    {ok, 600} = broker_subscription:ready_count(Ref, Filter),
+    false = filelib:is_regular(broker_subscription_files:cursors_path(Ref)),
+    {ok, 600} = broker_subscription:purge_ready(Ref, Filter),
+    {ok, 601} = broker_subscription:cursor(Ref, 0),
+    ok.
+
+purge_later_partition_read_failure_rolls_back_earlier_partitions(_Config) ->
+    ok = boot(),
+    Queue = <<"multi-rollback-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    {ok, 1} = append(0, Filter),
+    {ok, 1} = append(1, Filter),
+    Previous = persistent_term:get({broker_queue, router}, undefined),
+    Key = make_ref(),
+    ok = persistent_term:put(Key, 0),
+    Router = fun(read_from, 1, Args) ->
+                     N = persistent_term:get(Key),
+                     ok = persistent_term:put(Key, N + 1),
+                     case N of
+                         1 -> {error, injected_later_partition_failure};
+                         _ -> call_previous(Previous, read_from, 1, Args)
+                     end;
+                (Op, P, Args) -> call_previous(Previous, Op, P, Args)
+             end,
+    ok = persistent_term:put({broker_queue, router}, Router),
+    try
+        {error, {purge_scan_failed, 1, injected_later_partition_failure}} =
+            broker_subscription:purge_ready(Ref, Filter)
+    after
+        restore_router(Previous),
+        persistent_term:erase(Key)
+    end,
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    {ok, 1} = broker_subscription:cursor(Ref, 1),
+    {ok, 2} = broker_subscription:ready_count(Ref, Filter),
+    false = filelib:is_regular(broker_subscription_files:cursors_path(Ref)),
+    {ok, 2} = broker_subscription:purge_ready(Ref, Filter),
+    ok.
+
+call_previous(undefined, _Op, _P, _Args) -> local;
+call_previous(Previous, Op, P, Args) -> Previous(Op, P, Args).
+
+purge_overflow_does_not_mutate_the_cursor(_Config) ->
+    ok = application:set_env(broker_subscription, shared_state_max, 1),
+    ok = boot(),
+    Queue = <<"overflow-q">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, <<"t0">>),
+    [_, _, _] = [element(2, append(0, Filter)) || _ <- [1, 2, 3]],
+    {ok, Ref} = broker_subscription:join_queue(Queue, <<"t0">>, <<"held">>),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"held">>,
+                                           broker_subscription:generation(Ref)),
+    {error, overflow} = broker_subscription:purge_ready(Ref, Filter),
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    [{_, #{low := 1, assigned := #{1 := <<"held">>}, acked := #{}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, 0}),
+    false = filelib:is_regular(broker_subscription_files:cursors_path(Ref)),
+    {ok, 2} = broker_subscription:ready_count(Ref, Filter),
+    ok.
+
+restore_router(undefined) ->
+    persistent_term:erase({broker_queue, router});
+restore_router(Previous) ->
+    persistent_term:put({broker_queue, router}, Previous).
+
 %%%_* Helpers -------------------------------------------------------------------
+
+append_tenant(Partition, Dest, Tenant) ->
+    broker_queue:append(Partition, msg(Dest, Tenant), fsync).
 
 append(Partition, Dest) ->
     append(Partition, Dest, fsync).
@@ -1382,7 +1667,10 @@ append(Partition, Dest, Mode) ->
     broker_queue:append(Partition, msg(Dest), Mode).
 
 msg(Dest) ->
-    #broker_message{message_id = <<"m">>, tenant_id = <<"t0">>,
+    msg(Dest, <<"t0">>).
+
+msg(Dest, Tenant) ->
+    #broker_message{message_id = <<"m">>, tenant_id = Tenant,
                     destination = Dest, partition_id = 0,
                     payload = <<"p">>, payload_encoding = raw,
                     headers = #{}, proto_meta = #{},

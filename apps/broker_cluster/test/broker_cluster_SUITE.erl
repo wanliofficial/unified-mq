@@ -32,6 +32,15 @@ all() ->
      session_hook_installed_when_enabled,
      %% MQ-15: shared assignment through the real ra command path.
      shared_claim_ack_release_through_ra,
+     shared_queue_lifecycle_fences_stale_commands,
+     shared_queue_generation_survives_worker_restart,
+     shared_queue_legacy_entity_gains_a_generation,
+     shared_queue_restart_rehydrates_ra_purge_after_persist_failure,
+     shared_queue_join_failure_does_not_persist_membership,
+     shared_queue_crash_after_ra_delete_recovers_local_state,
+     shared_queue_delete_without_quorum_keeps_local_state,
+     shared_ack_without_quorum_preserves_the_assignment,
+     shared_leave_without_quorum_preserves_membership_and_assignment,
      shared_consumers_on_reports_a_joined_node].
 
 %%%_* Fixtures --------------------------------------------------------------
@@ -55,6 +64,9 @@ init_per_testcase(Case, Config) ->
     %% so every other case runs byte-for-byte single-node; the session-hook
     %% cases flip it explicitly and restore it here.
     ok = application:set_env(broker_cluster, session_replication, false),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, false),
+    ok = application:set_env(broker_subscription, shared_state_max, 4096),
+    ok = application:set_env(broker_subscription, shared_per_consumer_max, 0),
     %% `set_env' before `load' is overwritten by the .app file's env, so the
     %% apps under test are loaded explicitly first (the same lesson
     %% broker_queue_SUITE's init_per_suite records).
@@ -72,10 +84,12 @@ init_per_testcase(Case, Config) ->
 
 end_per_testcase(_Case, _Config) ->
     stop_node(),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, false),
     ok.
 
 stop_node() ->
     _ = try broker_cluster:uninstall_hooks() catch _:_ -> ok end,
+    _ = application:stop(broker_subscription),
     _ = application:stop(broker_queue),
     _ = application:stop(broker_storage),
     _ = try gen_server:stop(broker_cluster_meta_ctl) catch _:_ -> ok end,
@@ -264,6 +278,193 @@ shared_claim_ack_release_through_ra(_Config) ->
          end)(),
     ok.
 
+shared_queue_lifecycle_fences_stale_commands(_Config) ->
+    Sub = {shared, term_to_binary({<<"t">>, <<"q">>}), <<"amqp/q">>},
+    {ok, G1} = broker_cluster:shared_restore(Sub, new, #{}),
+    {ok, Node} = broker_cluster:shared_join(Sub, <<"c1">>, node(), G1),
+    ?assertEqual(Node, node()),
+    {ok, [1, 2]} = broker_cluster:shared_claim(Sub, 0, <<"c1">>, 2, 100,
+                                               #{}, 0, G1),
+    {ok, [2]} = broker_cluster:shared_reclaim(Sub, 0, <<"c1">>, <<"c2">>,
+                                              [2], G1),
+    {ok, 2} = broker_cluster:shared_ack(Sub, 0, 1, <<"c1">>, G1),
+    {ok, 1} = broker_cluster:shared_release(Sub, 0, <<"c2">>, G1),
+    {ok, 1} = broker_cluster:shared_purge(Sub, 0, [2], [], 4096, G1),
+    {ok, removed} = broker_cluster:shared_leave(Sub, <<"c1">>, G1),
+    {ok, deleted} = broker_cluster:shared_delete(Sub, G1),
+    {error, {stale_generation, deleted, _, G1}} =
+        broker_cluster:shared_purge(Sub, 0, [1, 2], [], 4096, G1),
+    {error, {stale_generation, deleted, _, G1}} =
+        broker_cluster:shared_claim(Sub, 0, <<"old">>, 1, 100, #{}, 0, G1),
+    {ok, G2} = broker_cluster:shared_restore(Sub, new, #{}),
+    ?assert(G2 > G1),
+    ?assertEqual([], broker_cluster:shared_consumers_on(node())),
+    ?assertEqual({error, {stale_consumer, Sub, <<"new">>}},
+                 broker_cluster:shared_claim(Sub, 0, <<"new">>, 1, 100,
+                                            #{}, 0, G2)),
+    {ok, _} = broker_cluster:shared_join(Sub, <<"new">>, node(), G2),
+    {ok, [1]} = broker_cluster:shared_claim(Sub, 0, <<"new">>, 1, 100,
+                                            #{}, 0, G2),
+    ok.
+
+shared_queue_generation_survives_worker_restart(Config) ->
+    start_subscription(Config),
+    Queue = <<"generation-q">>,
+    Tenant = <<"t">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, #{generation := G1}} = broker_subscription_files:read_subscription(Ref),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    {ok, 1} = broker_queue:append(0, (msg(#{destination => Filter,
+                                          tenant_id => Tenant})), fsync),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c1">>, broker_subscription:generation(Ref)),
+    ok = application:stop(broker_subscription),
+    {ok, _} = application:ensure_all_started(broker_subscription),
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, #{generation := G1}} = broker_subscription_files:read_subscription(Ref),
+    {ok, Node} = broker_cluster:shared_join(Ref, <<"c2">>, node(), G1),
+    ?assertEqual(node(), Node),
+    ok = broker_subscription:delete_queue(Queue, Tenant),
+    {ok, none} = broker_subscription_files:read_subscription(Ref),
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, #{generation := G2}} = broker_subscription_files:read_subscription(Ref),
+    ?assert(G2 > G1),
+    ?assertEqual({error, {generation_required, Ref}},
+                 broker_cluster:shared_claim(Ref, 0, <<"old">>, 1, 100, #{}, 0)),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"new">>),
+    ?assertEqual({error, {generation_required, Ref}},
+                 broker_subscription:claim(Ref, 0, 1, <<"new">>)),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"new">>,
+                                           broker_subscription:generation(Ref)),
+    ok = broker_subscription:delete_queue(Queue, Tenant),
+    ok.
+
+shared_queue_legacy_entity_gains_a_generation(Config) ->
+    start_subscription(Config),
+    Queue = <<"legacy-generation-q">>,
+    Tenant = <<"t">>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, Legacy} = broker_subscription_files:read_subscription(Ref),
+    ok = application:stop(broker_subscription),
+    ok = broker_subscription_files:write_subs(Ref, maps:remove(generation, Legacy)),
+    {ok, _} = application:ensure_all_started(broker_subscription),
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, #{generation := Generation}} =
+        broker_subscription_files:read_subscription(Ref),
+    ?assert(is_integer(Generation) andalso Generation > 0),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    ok = broker_subscription:delete_queue(Queue, Tenant),
+    ok.
+
+shared_queue_restart_rehydrates_ra_purge_after_persist_failure(Config) ->
+    ok = application:set_env(broker_subscription, cursor_flush_interval_ms, 3600000),
+    start_subscription(Config),
+    Queue = <<"ra-purge-restart-q">>,
+    Tenant = <<"t">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, 1} = broker_queue:append(0, msg(#{destination => Filter,
+                                          tenant_id => Tenant}), fsync),
+    {ok, 2} = broker_queue:append(0, msg(#{destination => Filter,
+                                          tenant_id => Tenant}), fsync),
+    Path = broker_subscription_files:cursors_path(Ref),
+    ok = file:make_dir(Path),
+    {error, {persist_cursors, _}} = broker_subscription:purge_ready(Ref, Filter),
+    {ok, #{low := 3}} = broker_cluster_cache:shared_assignment(Ref, 0),
+    ok = application:stop(broker_subscription),
+    ok = file:del_dir(Path),
+    {ok, _} = application:ensure_all_started(broker_subscription),
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, 3} = broker_subscription:cursor(Ref, 0),
+    {ok, 0} = broker_subscription:ready_count(Ref, Filter),
+    ok.
+
+shared_queue_join_failure_does_not_persist_membership(Config) ->
+    start_subscription(Config),
+    Queue = <<"failed-join-q">>,
+    Tenant = <<"t">>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    ok = ra:stop_server(default, ?SERVER),
+    {error, {cluster_restore, _}} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    [{_, #{consumers := []}}] = ets:lookup(broker_subscription_entities, Ref),
+    [] = ets:lookup(broker_subscription_members, {<<"c1">>, Ref}),
+    ok.
+
+shared_queue_crash_after_ra_delete_recovers_local_state(Config) ->
+    start_subscription(Config),
+    Queue = <<"crash-after-delete-q">>,
+    Tenant = <<"t">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, #{generation := G1}} = broker_subscription_files:read_subscription(Ref),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    {ok, 1} = broker_queue:append(0, msg(#{destination => Filter,
+                                          tenant_id => Tenant}), fsync),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c1">>, broker_subscription:generation(Ref)),
+    {ok, deleted} = broker_cluster:shared_delete(Ref, G1),
+    ok = application:stop(broker_subscription),
+    {ok, _} = application:ensure_all_started(broker_subscription),
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, #{generation := G2}} = broker_subscription_files:read_subscription(Ref),
+    ?assert(G2 > G1),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c2">>),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c2">>, broker_subscription:generation(Ref)),
+    ok = broker_subscription:delete_queue(Queue, Tenant),
+    ok.
+
+shared_queue_delete_without_quorum_keeps_local_state(Config) ->
+    start_subscription(Config),
+    Queue = <<"no-quorum-q">>,
+    Tenant = <<"t">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    {ok, 1} = broker_queue:append(0, (msg(#{destination => Filter,
+                                          tenant_id => Tenant})), fsync),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c1">>, broker_subscription:generation(Ref)),
+    ok = ra:stop_server(default, ?SERVER),
+    {error, _} = broker_subscription:delete_queue(Queue, Tenant),
+    {ok, #{generation := _Generation}} =
+        broker_subscription_files:read_subscription(Ref),
+    {ok, 1} = broker_subscription:cursor(Ref, 0),
+    [{_, #{assigned := #{1 := <<"c1">>}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, 0}),
+    ok.
+
+shared_ack_without_quorum_preserves_the_assignment(Config) ->
+    start_subscription(Config),
+    Queue = <<"no-quorum-ack-q">>,
+    Tenant = <<"t">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    {ok, 1} = broker_queue:append(0, msg(#{destination => Filter,
+                                          tenant_id => Tenant}), fsync),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c1">>, broker_subscription:generation(Ref)),
+    ok = ra:stop_server(default, ?SERVER),
+    ?assertMatch({error, _}, broker_subscription:ack(Ref, 0, 1, <<"c1">>,
+                                                      broker_subscription:generation(Ref))),
+    [{_, #{assigned := #{1 := <<"c1">>}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, 0}),
+    ok.
+
+shared_leave_without_quorum_preserves_membership_and_assignment(Config) ->
+    start_subscription(Config),
+    Queue = <<"no-quorum-leave-q">>,
+    Tenant = <<"t">>,
+    Filter = <<"amqp/", Queue/binary>>,
+    {ok, Ref} = broker_subscription:ensure_queue(Queue, Tenant),
+    {ok, Ref} = broker_subscription:join_queue(Queue, Tenant, <<"c1">>),
+    {ok, 1} = broker_queue:append(0, msg(#{destination => Filter,
+                                          tenant_id => Tenant}), fsync),
+    {ok, [1]} = broker_subscription:claim(Ref, 0, 1, <<"c1">>, broker_subscription:generation(Ref)),
+    ok = ra:stop_server(default, ?SERVER),
+    ?assertMatch({error, _}, broker_subscription:leave(Ref, <<"c1">>)),
+    [{_, #{consumers := [<<"c1">>]}}] = ets:lookup(broker_subscription_entities, Ref),
+    [{_, #{assigned := #{1 := <<"c1">>}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, 0}),
+    ok.
+
 %% `shared_consumers_on/1' answers the nodedown handler's query: it returns
 %% exactly the ClientIds joined on the queried node, and nothing else.
 shared_consumers_on_reports_a_joined_node(_Config) ->
@@ -294,6 +495,15 @@ msg(ProtoMeta) ->
        created_at = erlang:system_time(millisecond),
        expires_at = undefined,
        event = undefined}.
+
+start_subscription(Config) ->
+    start_queue(Config),
+    _ = application:load(broker_subscription),
+    ok = application:set_env(broker_subscription, data_dir,
+                             filename:join([?config(data_dir, Config), "subs"])),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, true),
+    {ok, _} = application:ensure_all_started(broker_subscription),
+    ok.
 
 start_queue(Config) ->
     _ = application:load(broker_storage),

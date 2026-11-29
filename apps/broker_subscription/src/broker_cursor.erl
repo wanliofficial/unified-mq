@@ -25,6 +25,7 @@
          advance_plain/2, ack_shared/3, grow/2,
          claim/5, claim/6, claim/7, release/2, release_offset/2, rollback/3, settle/2,
          retry/5, attempts/2, backoff/3, due/3, blocked/3,
+         ready_count/2, purge_ready/4,
          retries/1, pause/2,
          next_read/1, committed/1,
          persist/1, restore/1]).
@@ -263,6 +264,50 @@ settle(#{kind := shared, acked := Acked, assigned := Assigned} = Row, Offset) ->
     Cleared = clear_retry(Row, Offset),
     promote(Cleared#{acked := Acked#{Offset => true},
                      assigned := maps:remove(Offset, Assigned)}).
+
+%%%_* Destination-aware ready purge (RQ-12) ------------------------------------
+
+%% The worker supplies offsets backed by real records, already filtered by the
+%% queue destination. This module decides which of those records are still ready:
+%% an ack hole or a live assignment is never a purge candidate. In particular a
+%% released retry IS ready; its backoff entry must be removed by the purge.
+-spec ready_count(row(), [offset()]) -> non_neg_integer().
+ready_count(#{kind := shared, low := Low} = Row, Offsets) ->
+    Acked = maps:get(acked, Row, #{}),
+    Assigned = maps:get(assigned, Row, #{}),
+    length([O || O <- lists:usort(Offsets), O >= Low, not maps:is_key(O, Acked),
+                 not maps:is_key(O, Assigned)]);
+ready_count(_Row, _Offsets) ->
+    0.
+
+%% Logical deletion, not log truncation: both the queue's ready offsets and the
+%% offsets skipped on its behalf become ack holes, but only the former count as
+%% purged messages. `assigned' is copied unchanged, so every unacked delivery
+%% keeps its owner and can still be acked with its original tag. Sparse holes
+%% count against the same shared-state budget as assignments and retries.
+-spec purge_ready(row(), [offset()], [offset()], non_neg_integer()) ->
+    {ok, non_neg_integer(), row()} | {error, overflow}.
+purge_ready(#{kind := shared, low := Low} = Row, Ready, Other, Limit) ->
+    ReadySet = maps:from_keys(Ready, true),
+    Candidates = [O || O <- lists:usort(Ready ++ Other), O >= Low,
+                       not maps:is_key(O, maps:get(acked, Row, #{})),
+                       not maps:is_key(O, maps:get(assigned, Row, #{}))],
+    Acked = lists:foldl(fun(O, Acc) -> Acc#{O => true} end,
+                        maps:get(acked, Row, #{}), Candidates),
+    Cleared = lists:foldl(fun(O, Acc) -> clear_retry(Acc, O) end, Row, Candidates),
+    Row1 = promote(Cleared#{acked := Acked}),
+    Size = map_size(maps:get(acked, Row1, #{})) +
+        map_size(maps:get(assigned, Row1, #{})) +
+        map_size(maps:get(retries, Row1, #{})),
+    case Size =< Limit of
+        true ->
+            Count = length([O || O <- Candidates, maps:is_key(O, ReadySet)]),
+            {ok, Count, Row1};
+        false ->
+            {error, overflow}
+    end;
+purge_ready(Row, _Ready, _Other, _Limit) ->
+    {ok, 0, Row}.
 
 %%%_* Retry state (S2-E, ADR-015) --------------------------------------------
 

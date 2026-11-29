@@ -11,6 +11,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("broker_core/include/broker_message.hrl").
 
 -define(N, 2).
 -define(REF, {amqp, 0}).
@@ -56,9 +57,16 @@ all() ->
      cancel_keeps_inflight_deliveries_ackable,
      cancel_does_not_steal_another_channels_claims,
      channel_close_requeues_unacked_deliveries,
+     channel_close_preserves_another_channels_membership,
+     recover_without_quorum_keeps_the_delivery_tag,
      table_types_roundtrip,
      unknown_table_type_closes_with_503,
      basic_get_reads_the_backlog_and_then_answers_empty,
+     queue_purge_counts_ready_and_preserves_unacked_tags,
+     queue_purge_empty_missing_and_no_wait,
+     queue_purge_isolated_in_a_shared_partition,
+     queue_purge_survives_departure_and_broker_restart,
+     basic_get_acks_only_its_cross_destination_scan,
      backlog_published_before_consume_is_delivered,
      start_declares_implemented_capabilities,
      %% docs/security.md §4: the ACL gate on the publish and subscribe paths.
@@ -66,7 +74,18 @@ all() ->
      acl_allows_a_publish_inside_the_rule,
      acl_denies_a_subscribe_outside_the_rule,
      acl_allows_a_subscribe_inside_the_rule,
-     acl_denies_a_fanout_publish_without_a_partial_write].
+     acl_denies_a_purge_outside_the_rule,
+     acl_denies_a_fanout_publish_without_a_partial_write,
+     acl_gates_basic_get_before_claiming,
+     acl_gates_queue_delete_before_removing_state,
+     foreign_tenant_cannot_access_queue_topology_or_payload,
+     basic_get_filters_foreign_tenant_records,
+     consume_filters_foreign_tenant_records,
+     queue_generation_fences_stale_ack,
+     queue_generation_fences_stale_requeue,
+     local_queue_generation_fences_stale_ack,
+     stale_consumer_cannot_rejoin_recreated_queue,
+     queue_delete_cancels_consumers_before_recreation].
 
 suite() -> [{timetrap, {seconds, 90}}].
 
@@ -99,13 +118,18 @@ init_per_testcase(Case, Config) ->
     ok = application:set_env(broker_subscription, cursor_max_regress, 64),
     ok = application:set_env(broker_subscription, cursor_flush_interval_ms, 20),
     ok = application:set_env(broker_subscription, inflight_flush_interval_ms, 20),
+    ok = application:set_env(broker_subscription, shared_state_max, 4096),
+    ok = application:set_env(broker_subscription, shared_per_consumer_max, 0),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, false),
     ok = application:set_env(broker_event, policy, pass_through),
     %% S7: the AMQP handshake's PLAIN credential resolves against the shared
     %% broker_security identity table, so the suite needs a user the test
     %% client's `guest/guest' can authenticate as.
     ok = application:set_env(broker_security, users,
                              [{<<"guest">>, #{password => <<"guest">>,
-                                             tenant_id => <<"t0">>}}]),
+                                             tenant_id => <<"t0">>}},
+                              {<<"bob">>, #{password => <<"bob">>,
+                                            tenant_id => <<"t1">>}}]),
     ok = application:set_env(broker_security, acl, allow),
     %% S12-B: the admission gate's budget. Written in every case so a case that
     %% pushes it down to one cannot starve the next one.
@@ -122,6 +146,7 @@ init_per_testcase(Case, Config) ->
 
 end_per_testcase(_Case, _Config) ->
     stop_all(),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, false),
     %% S12-B: the admission budget is node state, not case state. A case that
     %% pushed it down to one must hand it back, or every later suite in this
     %% shared CT node inherits "capacity 1" and its second connection is refused.
@@ -154,6 +179,10 @@ stop_all() ->
     _ = application:stop(broker_queue),
     _ = application:stop(broker_router),
     _ = application:stop(broker_storage),
+    _ = try gen_server:stop(broker_cluster_meta_ctl) catch _:_ -> ok end,
+    _ = try ra:stop_server(default, {broker_cluster_meta, node()}) catch _:_ -> ok end,
+    _ = try ra_system:stop_default() catch _:_ -> ok end,
+    _ = try gen_server:stop(broker_cluster_cache) catch _:_ -> ok end,
     ok.
 
 %% S12-B (ADR-032 D7): the negative control the ADR asks for. Before this, only
@@ -526,6 +555,125 @@ recv_n_bodies(C, N, Acc) ->
     {D, C1} = recv_deliver(C),
     recv_n_bodies(C1, N - 1, [maps:get(body, D) | Acc]).
 
+%% RQ-12: purge counts only ready records. The held delivery keeps its original
+%% channel delivery tag and remains ACKable after the purge has committed.
+queue_purge_counts_ready_and_preserves_unacked_tags(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, <<"ct.purge.held">>),
+    C2 = qos(C1, 1, 1),
+    {_, C3} = consume(C2, 1, <<"ct.purge.held">>, <<"held">>, false),
+    C4 = publish(C3, 1, <<>>, <<"ct.purge.held">>, <<"unacked">>),
+    C5 = publish(C4, 1, <<>>, <<"ct.purge.held">>, <<"ready-1">>),
+    C6 = publish(C5, 1, <<>>, <<"ct.purge.held">>, <<"ready-2">>),
+    {D, C7} = recv_deliver(C6),
+    ?assertEqual(<<"unacked">>, maps:get(body, D)),
+    {1, 50, 31, <<2:32>>, C8} = queue_purge(C7, 1, <<"ct.purge.held">>, false),
+    %% The old tag still resolves against the same assignment; no channel error.
+    C9 = ack(C8, 1, maps:get(delivery_tag, D)),
+    ?assertEqual(timeout, recv_frame(C9, 300)),
+    %% Neither purged ready message is redelivered after the held one is ACKed.
+    {1, 60, 72, <<0>>, C10} = basic_get(C9, 1, <<"ct.purge.held">>),
+    C11 = publish(C10, 1, <<>>, <<"ct.purge.held">>, <<"after">>),
+    {D2, C12} = recv_deliver(C11),
+    ?assertEqual(<<"after">>, maps:get(body, D2)),
+    C13 = ack(C12, 1, maps:get(delivery_tag, D2)),
+    {1, 50, 31, <<0:32>>, C14} = queue_purge(C13, 1, <<"ct.purge.held">>, false),
+    close(C14),
+    ok.
+
+queue_purge_empty_missing_and_no_wait(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = open_channel(C0, 2),
+    C2 = open_channel(C1, 3),
+    {_, C3} = declare_queue(C2, 1, <<"ct.purge.empty">>),
+    {1, 50, 31, <<0:32>>, C4} = queue_purge(C3, 1, <<"ct.purge.empty">>, false),
+    %% A no-wait success emits no method. A following no-wait purge on the same
+    %% channel is also silent; use a waiting purge as the processing barrier.
+    C5 = queue_purge(C4, 1, <<"ct.purge.empty">>, true),
+    ?assertEqual(timeout, recv_frame(C5, 250)),
+    C6 = queue_purge(C5, 1, <<"ct.purge.empty">>, true),
+    ?assertEqual(timeout, recv_frame(C6, 250)),
+    {1, 50, 31, <<0:32>>, C7} = queue_purge(C6, 1, <<"ct.purge.empty">>, false),
+    %% Missing queues are channel 404 even when no-wait is set.
+    {2, 20, 40, Args2, _} = purge_expect_error(C7, 2, <<"ct.purge.missing">>, false, 404),
+    <<404:16, _/binary>> = Args2,
+    {3, 20, 40, Args3, _} = purge_expect_error(C7, 3, <<"ct.purge.missing">>, true, 404),
+    <<404:16, _/binary>> = Args3,
+    close(C7),
+    ok.
+
+queue_purge_isolated_in_a_shared_partition(Config) ->
+    {QA, QB, P} = same_partition_queues(<<"ct.purge.iso">>),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, QA),
+    {_, C2} = declare_queue(C1, 1, QB),
+    C3 = publish(C2, 1, <<>>, QB, <<"other">>),
+    C4 = publish(C3, 1, <<>>, QA, <<"mine">>),
+    {1, 50, 31, <<1:32>>, C5} = queue_purge(C4, 1, QA, false),
+    {1, 60, 72, <<0>>, C6} = basic_get(C5, 1, QA),
+    %% Purging A acknowledged A's scan of B's offset, not B's own cursor.
+    {1, 60, 71, Args, C7b} = basic_get(C6, 1, QB),
+    {QB, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, 1, _, C8} = recv_frame(C7b),
+    {3, 1, <<"other">>, C9} = recv_frame(C8),
+    C10 = ack(C9, 1, Tag),
+    ?assertEqual({QB, P}, partition_of(QB)),
+    close(C10),
+    ok.
+
+queue_purge_survives_departure_and_broker_restart(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, <<"ct.purge.restart">>),
+    C2 = publish(C1, 1, <<>>, <<"ct.purge.restart">>, <<"departed">>),
+    {_, C3} = consume(C2, 1, <<"ct.purge.restart">>, <<"departing">>, false),
+    {D, C4} = recv_deliver(C3),
+    ?assertEqual(<<"departed">>, maps:get(body, D)),
+    %% Depart with an unacked assignment: the queue-owned entity remains and
+    %% the lease becomes ready again, without resetting any purge progress.
+    close(C4),
+    C5 = open_channel(connect(Config), 1),
+    C6 = wait_ready_count(C5, 1, <<"ct.purge.restart">>, 1, 100),
+    {1, 50, 31, <<1:32>>, C7} = queue_purge(C6, 1, <<"ct.purge.restart">>, false),
+    close(C7),
+    %% Full broker restart loses transient topology, not the queue cursor file.
+    Config1 = restart_broker(Config),
+    C8 = open_channel(connect(Config1), 1),
+    {_, C9} = declare_queue(C8, 1, <<"ct.purge.restart">>),
+    {1, 60, 72, <<0>>, C10} = basic_get(C9, 1, <<"ct.purge.restart">>),
+    C11 = publish(C10, 1, <<>>, <<"ct.purge.restart">>, <<"fresh">>),
+    {1, 60, 71, Args, C12b} = basic_get(C11, 1, <<"ct.purge.restart">>),
+    {_Q, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, 1, _, C13} = recv_frame(C12b),
+    {3, 1, <<"fresh">>, C14} = recv_frame(C13),
+    close(ack(C14, 1, Tag)),
+    ok.
+
+basic_get_acks_only_its_cross_destination_scan(Config) ->
+    {QA, QB, _P} = same_partition_queues(<<"ct.get.scan">>),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, QA),
+    {_, C2} = declare_queue(C1, 1, QB),
+    C3 = publish(C2, 1, <<>>, QB, <<"skip-on-a">>),
+    C4 = publish(C3, 1, <<>>, QA, <<"deliver-on-a">>),
+    C4a = wait_ready_count(C4, 1, QA, 1, 100),
+    C4b = wait_ready_count(C4a, 1, QB, 1, 100),
+    {1, 60, 71, Args, C5b} = basic_get(C4b, 1, QA),
+    {QA, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, 1, _, C6} = recv_frame(C5b),
+    {3, 1, <<"deliver-on-a">>, C7} = recv_frame(C6),
+    C8 = ack(C7, 1, Tag),
+    %% B's cursor was untouched by A's scan, so its first record remains readable.
+    {1, 60, 71, ArgsB, C9b} = basic_get(C8, 1, QB),
+    {QB, RestB} = amqp_codec:get_shortstr(ArgsB),
+    <<TagB:64, _:8, _/binary>> = RestB,
+    {2, 1, _, C10} = recv_frame(C9b),
+    {3, 1, <<"skip-on-a">>, C11} = recv_frame(C10),
+    close(ack(C11, 1, TagB)),
+    ok.
+
 %%%_* Byte-level client -----------------------------------------------------
 
 mandatory_unroutable_gets_basic_return(Config) ->
@@ -766,6 +914,56 @@ channel_close_requeues_unacked_deliveries(Config) ->
     close(C10),
     ok.
 
+channel_close_preserves_another_channels_membership(Config) ->
+    Queue = <<"ct.chanclose.cross">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    C1 = open_channel(C0, 2),
+    {_, C2} = declare_queue(C1, 1, Queue),
+    C3 = qos(C2, 1, 1),
+    C4 = qos(C3, 2, 1),
+    {_, C5} = consume(C4, 1, Queue, <<"one">>, false),
+    {_, C6} = consume(C5, 2, Queue, <<"two">>, false),
+    C7 = publish(C6, 1, <<>>, Queue, <<"a">>),
+    C8 = publish(C7, 1, <<>>, Queue, <<"b">>),
+    {D1, C9} = recv_deliver(C8),
+    {D2, C10} = recv_deliver(C9),
+    Ch1 = maps:get(channel, D1),
+    Ch2 = maps:get(channel, D2),
+    ?assertNotEqual(Ch1, Ch2),
+    C11 = send_method(C10, Ch1, 20, 40, <<200:16, 0:16, 0:16>>),
+    {Ch1, 20, 41, _, C12} = recv_method(C11),
+    C13 = ack(C12, Ch2, maps:get(delivery_tag, D2)),
+    {Redelivered, C14} = recv_deliver(C13),
+    ?assertEqual(maps:get(body, D1), maps:get(body, Redelivered)),
+    ?assertEqual(true, maps:get(redelivered, Redelivered)),
+    ?assertEqual(Ch2, maps:get(channel, Redelivered)),
+    C15 = ack(C14, Ch2, maps:get(delivery_tag, Redelivered)),
+    ?assertEqual(timeout, recv_frame(C15, 500)),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    ?assertEqual({ok, 3}, broker_subscription:cursor(Ref, P)),
+    close(C15),
+    ok.
+
+recover_without_quorum_keeps_the_delivery_tag(Config) ->
+    start_shared_cluster(Config),
+    Queue = <<"ct.recover.noquorum">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"held">>),
+    {_, C3} = consume(C2, 1, Queue, <<"held">>, false),
+    {Delivery, C4} = recv_deliver(C3),
+    ok = ra:stop_server(default, {broker_cluster_meta, node()}),
+    C5 = recover(C4, 1),
+    C6 = ack(C5, 1, maps:get(delivery_tag, Delivery)),
+    ?assertEqual(timeout, recv_frame(C6, 500)),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    [{_, #{assigned := #{1 := _}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    close(C6),
+    ok.
+
 %% RQ-04: the field-table types a Java client sends survive the round trip.
 table_types_roundtrip(Config) ->
     C0 = open_channel(connect(Config), 1),
@@ -911,6 +1109,22 @@ acl_allows_a_subscribe_inside_the_rule(Config) ->
     close(C4),
     ok.
 
+acl_denies_a_purge_outside_the_rule(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, <<"ct.aclsub.deny">>),
+    C2 = publish(C1, 1, <<>>, <<"ct.aclsub.deny">>, <<"keep">>),
+    C3 = wait_ready_count(C2, 1, <<"ct.aclsub.deny">>, 1, 100),
+    close(C3),
+    ok = application:set_env(broker_security, acl, acl_allow_rules()),
+    C4 = open_channel(connect(Config), 1),
+    {1, 20, 40, CloseArgs, C5} = purge_expect_error(
+                                    C4, 1, <<"ct.aclsub.deny">>, false, 403),
+    <<403:16, _/binary>> = CloseArgs,
+    C6 = open_channel(C5, 2),
+    _ = wait_ready_count(C6, 2, <<"ct.aclsub.deny">>, 1, 100),
+    close(C6),
+    ok.
+
 %% The publish gate authorises every bound queue *before* storing to any, so a
 %% fanout that reaches one denied queue is refused whole -- no partial write. A
 %% rule list that allows publish to ct.aclfan.a but not ct.aclfan.b proves it:
@@ -944,8 +1158,365 @@ acl_denies_a_fanout_publish_without_a_partial_write(Config) ->
     close(C9),
     ok.
 
+acl_gates_basic_get_before_claiming(Config) ->
+    Queue = <<"ct.aclget">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"keep">>),
+    _ = wait_ready_count(C2, 1, Queue, 1, 100),
+    ok = application:set_env(broker_security, acl,
+                             acl_rule(admin, Queue)),
+    C4 = open_channel(connect(Config), 1),
+    C5 = basic_get_expect_error(C4, 1, Queue, 403),
+    C6 = open_channel(C5, 2),
+    _ = wait_ready_count(C6, 2, Queue, 1, 100),
+    ok = application:set_env(broker_security, acl,
+                             acl_rule(subscribe, Queue)),
+    {2, 60, 71, _Args, C7} = basic_get(C6, 2, Queue),
+    {2, 2, _Header, C8} = recv_frame(C7),
+    {3, 2, <<"keep">>, C9} = recv_frame(C8),
+    close(C9),
+    ok.
+
+acl_gates_queue_delete_before_removing_state(Config) ->
+    Queue = <<"ct.acldelete">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"keep">>),
+    _ = wait_ready_count(C2, 1, Queue, 1, 100),
+    ok = application:set_env(broker_security, acl,
+                             acl_rule(subscribe, Queue)),
+    C4 = open_channel(connect(Config), 1),
+    C5 = queue_delete_expect_error(C4, 1, Queue, 403),
+    C6 = open_channel(C5, 2),
+    _ = wait_ready_count(C6, 2, Queue, 1, 100),
+    ok = application:set_env(broker_security, acl,
+                             acl_rule(admin, Queue)),
+    C7 = queue_delete(C6, 2, Queue),
+    C8 = open_channel(C7, 3),
+    _ = declare_queue_passive_expect_error(C8, 3, Queue, 404),
+    close(C8),
+    ok.
+
+foreign_tenant_cannot_access_queue_topology_or_payload(Config) ->
+    Queue = <<"ct.tenant.owned">>,
+    Exchange = <<"ct.tenant.ex">>,
+    C0 = open_channel(connect(Config), 1),
+    C1 = declare_exchange(C0, 1, Exchange, <<"direct">>),
+    {_, C2} = declare_queue(C1, 1, Queue),
+    C3 = bind(C2, 1, Queue, Exchange, <<"key">>),
+    C4 = publish(C3, 1, <<>>, Queue, <<"keep">>),
+    Owner = wait_ready_count(C4, 1, Queue, 1, 100),
+    F0 = open_channel(connect_as(Config, <<"bob">>, <<"bob">>), 1),
+    F1 = declare_queue_passive_expect_error(F0, 1, Queue, 403),
+    F2 = open_channel(F1, 2),
+    F3 = declare_queue_expect_error(F2, 2, Queue, 403),
+    F4 = open_channel(F3, 3),
+    {3, 20, 40, _, F5} = purge_expect_error(F4, 3, Queue, false, 403),
+    F6 = open_channel(F5, 4),
+    F7 = consume_expect_error(F6, 4, Queue, <<"foreign">>, 403),
+    F8 = open_channel(F7, 5),
+    F9 = basic_get_expect_error(F8, 5, Queue, 403),
+    F10 = open_channel(F9, 6),
+    F11 = queue_delete_expect_error(F10, 6, Queue, 403),
+    F12 = open_channel(F11, 7),
+    F13 = bind_expect_error(F12, 7, Queue, Exchange, <<"key">>, 403),
+    F14 = open_channel(F13, 8),
+    F15 = unbind_expect_error(F14, 8, Queue, Exchange, <<"key">>, 403),
+    F16 = open_channel(F15, 9),
+    F17 = publish_expect_error(F16, 9, <<>>, Queue, 403),
+    ?assertEqual([Queue], amqp_topo:queues_for(Exchange, <<"key">>)),
+    ?assert(amqp_topo:queue_exists(Queue)),
+    Owner1 = wait_ready_count(Owner, 1, Queue, 1, 100),
+    {1, 60, 71, Args, Owner2} = basic_get(Owner1, 1, Queue),
+    {Queue, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, 1, _, Owner3} = recv_frame(Owner2),
+    {3, 1, <<"keep">>, Owner4} = recv_frame(Owner3),
+    close(F17),
+    close(ack(Owner4, 1, Tag)),
+    ok.
+
+basic_get_filters_foreign_tenant_records(Config) ->
+    Queue = <<"ct.tenant.get">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    {ok, _} = append_amqp_record(P, Queue, <<"t1">>, <<"foreign">>),
+    {ok, _} = append_amqp_record(P, Queue, <<"t0">>, <<"mine">>),
+    C2 = wait_ready_count(C1, 1, Queue, 1, 100),
+    {1, 60, 71, Args, C3} = basic_get(C2, 1, Queue),
+    {Queue, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, 1, _, C4} = recv_frame(C3),
+    {3, 1, <<"mine">>, C5} = recv_frame(C4),
+    C6 = ack(C5, 1, Tag),
+    {1, 60, 72, <<0>>, C7} = basic_get(C6, 1, Queue),
+    close(C7),
+    ok.
+
+consume_filters_foreign_tenant_records(Config) ->
+    Queue = <<"ct.tenant.consume">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    {ok, _} = append_amqp_record(P, Queue, <<"t1">>, <<"foreign">>),
+    {ok, _} = append_amqp_record(P, Queue, <<"t0">>, <<"mine">>),
+    {_, C2} = consume(C1, 1, Queue, <<"mine">>, true),
+    {Delivery, C3} = recv_deliver(C2),
+    ?assertEqual(<<"mine">>, maps:get(body, Delivery)),
+    close(C3),
+    ok.
+
+queue_generation_fences_stale_ack(Config) ->
+    start_shared_cluster(Config),
+    Queue = <<"ct.generation.ack">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    C1 = open_channel(C0, 2),
+    {_, C2} = declare_queue(C1, 1, Queue),
+    C3 = publish(C2, 1, <<>>, Queue, <<"old">>),
+    {OldTag, C4} = get_delivery(C3, 1, Queue),
+    C5 = queue_delete(C4, 2, Queue),
+    {_, C6} = declare_queue(C5, 1, Queue),
+    {NewTag, C7} = get_delivery(C6, 1, Queue),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    [{_, #{assigned := #{1 := _}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    C8 = ack(C7, 1, OldTag),
+    {1, 60, 72, <<0>>, C9} = basic_get(C8, 1, Queue),
+    ?assertEqual({ok, 1}, broker_subscription:cursor(Ref, P)),
+    [{_, #{assigned := #{1 := _}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    C10 = ack(C9, 1, NewTag),
+    {1, 60, 72, <<0>>, C11} = basic_get(C10, 1, Queue),
+    ?assertEqual({ok, 2}, broker_subscription:cursor(Ref, P)),
+    close(C11),
+    ok.
+
+queue_generation_fences_stale_requeue(Config) ->
+    start_shared_cluster(Config),
+    Queue = <<"ct.generation.requeue">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"old">>),
+    {OldTag, C3} = get_delivery(C2, 1, Queue),
+    C4 = queue_delete(C3, 1, Queue),
+    {_, C5} = declare_queue(C4, 1, Queue),
+    {NewTag, C6} = get_delivery(C5, 1, Queue),
+    C7 = qos(C6, 1, 0),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    [{_, #{assigned := #{1 := _}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    C8 = nack(C7, 1, OldTag, false, true),
+    C9 = qos(C8, 1, 0),
+    [{_, #{assigned := #{1 := _}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    C10 = ack(C9, 1, NewTag),
+    C11 = qos(C10, 1, 0),
+    ?assertEqual({ok, 2}, broker_subscription:cursor(Ref, P)),
+    close(C11),
+    ok.
+
+local_queue_generation_fences_stale_ack(Config) ->
+    Queue = <<"ct.local.generation.ack">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    C1 = open_channel(C0, 2),
+    {_, C2} = declare_queue(C1, 1, Queue),
+    C3 = publish(C2, 1, <<>>, Queue, <<"old">>),
+    {OldTag, C4} = get_delivery(C3, 1, Queue),
+    C5 = queue_delete(C4, 2, Queue),
+    {_, C6} = declare_queue(C5, 1, Queue),
+    {NewTag, C7} = get_delivery(C6, 1, Queue),
+    ?assertNotEqual(OldTag, NewTag),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    C8 = ack(C7, 1, OldTag),
+    {1, 60, 72, <<0>>, C9} = basic_get(C8, 1, Queue),
+    ?assertEqual({ok, 1}, broker_subscription:cursor(Ref, P)),
+    [{_, #{assigned := #{1 := _}}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    C10 = ack(C9, 1, NewTag),
+    {1, 60, 72, <<0>>, C11} = basic_get(C10, 1, Queue),
+    ?assertEqual({ok, 2}, broker_subscription:cursor(Ref, P)),
+    close(C11),
+    ok.
+
+%% A remote queue.delete cannot cancel this connection's consumer. Once another
+%% connection recreates the queue, neither the push loop nor basic.get may adopt
+%% the new generation through that stale registration.
+stale_consumer_cannot_rejoin_recreated_queue(Config) ->
+    %% Keep the poll loop from retiring the registration before the explicit
+    %% get below; consume itself still performs one immediate pull.
+    ok = application:set_env(broker_proto_amqp, poll_ms, 60000),
+    try
+        Queue = <<"ct.stale.consumer">>,
+        {Queue, P} = partition_of(Queue),
+        C0 = open_channel(connect(Config), 1),
+        {_, C1} = declare_queue(C0, 1, Queue),
+        R0 = open_channel(connect(Config), 1),
+        {_, R1} = consume(R0, 1, Queue, <<"stale">>, false),
+        %% Bypass dispatch so this old-generation record is still ready when
+        %% the queue is deleted and recreated.
+        {ok, _} = append_amqp_record(P, Queue, <<"t0">>, <<"old">>),
+        C2 = queue_delete(C1, 1, Queue),
+        {_, C3} = declare_queue(C2, 1, Queue),
+        %% A get on the surviving connection must not re-join the recreated
+        %% queue or drain either its inherited old record or a later new one.
+        {1, 60, 72, <<0>>, R2} = basic_get(R1, 1, Queue),
+        C4 = publish(C3, 1, <<>>, Queue, <<"new-generation">>),
+        C5 = wait_ready_count(C4, 1, Queue, 2, 100),
+        ?assertEqual(timeout, recv_frame(R2, 300)),
+        %% A newly registered consumer still joins and receives both records.
+        {_, R3} = consume(R2, 1, Queue, <<"fresh">>, true),
+        {Old, R4} = recv_deliver(R3),
+        ?assertEqual(<<"old">>, maps:get(body, Old)),
+        {New, R5} = recv_deliver(R4),
+        ?assertEqual(<<"new-generation">>, maps:get(body, New)),
+        ?assertEqual(<<"fresh">>, maps:get(consumer_tag, New)),
+        close(R5),
+        close(C5),
+        ok
+    after
+        ok = application:set_env(broker_proto_amqp, poll_ms, 25)
+    end.
+
+queue_delete_cancels_consumers_before_recreation(Config) ->
+    Queue = <<"ct.delete.consumer">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    R0 = open_channel(connect(Config), 1),
+    {_, R1} = declare_queue(R0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"old">>),
+    {_, C3} = consume(C2, 1, Queue, <<"old-consumer">>, false),
+    {Delivery, C4} = recv_deliver(C3),
+    ?assertEqual(<<"old">>, maps:get(body, Delivery)),
+    C5 = ack(C4, 1, maps:get(delivery_tag, Delivery)),
+    {_, R2} = consume(R1, 1, Queue, <<"remote-consumer">>, true),
+    C6 = queue_delete(C5, 2, Queue),
+    {1, 60, 31, _, C7} = recv_method(C6),
+    C8 = open_channel(C7, 3),
+    {_, C9} = declare_queue(C8, 3, Queue),
+    %% queue.delete deliberately does not remove shared-WAL records (RQ-12).
+    %% Purge the recreated cursor so the fresh publish is the only ready record.
+    {3, 50, 31, _Purged, C10} = queue_purge(C9, 3, Queue, false),
+    C11 = publish(C10, 3, <<>>, Queue, <<"new">>),
+    C12 = wait_ready_count(C11, 3, Queue, 1, 100),
+    ?assertEqual(timeout, recv_frame(C12)),
+    ?assertEqual(timeout, recv_frame(R2)),
+    {3, 60, 71, Args, C13} = basic_get(C12, 3, Queue),
+    {Queue, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, 3, _, C14} = recv_frame(C13),
+    {3, 3, <<"new">>, C15} = recv_frame(C14),
+    close(ack(C15, 3, Tag)),
+    ok.
+
+start_shared_cluster(Config) ->
+    ok = application:set_env(broker_cluster, data_dir,
+                             filename:join([?config(data_dir, Config), "ra"])),
+    ok = application:set_env(broker_cluster, members, []),
+    ok = application:set_env(broker_cluster, quorum_timeout_ms, 3000),
+    ok = application:set_env(broker_subscription, cluster_shared_rebalance, true),
+    {ok, Cache} = broker_cluster_cache:start_link(),
+    unlink(Cache),
+    {ok, Meta} = broker_cluster_meta:start_link(),
+    unlink(Meta),
+    ok.
+
+get_delivery(C, Ch, Queue) ->
+    {Ch, 60, 71, Args, C1} = basic_get(C, Ch, Queue),
+    {Queue, Rest} = amqp_codec:get_shortstr(Args),
+    <<Tag:64, _:8, _/binary>> = Rest,
+    {2, Ch, _, C2} = recv_frame(C1),
+    {3, Ch, _, C3} = recv_frame(C2),
+    {Tag, C3}.
+
+acl_rule(Action, Queue) ->
+    [#{effect => allow, principal => <<"guest">>, action => Action,
+       pattern => queue_filter(Queue)}].
+
+queue_filter(Queue) ->
+    <<"amqp/", Queue/binary>>.
+
+restart_broker(Config) ->
+    stop_all(),
+    {ok, _} = application:ensure_all_started(broker_storage),
+    ok = create_partitions(),
+    {ok, _} = application:ensure_all_started(broker_proto_amqp),
+    [{port, listener_port()} | proplists:delete(port, Config)].
+
+same_partition_queues(Base) ->
+    {QA, P} = partition_of(<<Base/binary, ".a">>),
+    {QB, P} = partition_of_same(<<Base/binary, ".b">>, 1, P),
+    {QA, QB, P}.
+
+partition_of_same(Base, N, P) ->
+    Queue = <<Base/binary, (integer_to_binary(N))/binary>>,
+    case partition_of(Queue) of
+        {Queue, P} -> {Queue, P};
+        {Queue, _Other} -> partition_of_same(Base, N + 1, P)
+    end.
+
+partition_of(Queue) ->
+    {ok, Env} = broker_router:env(),
+    Destination = <<"amqp/", Queue/binary>>,
+    {ok, [{P, _Refs}]} = broker_router_hash:route(Destination, #{}, Env),
+    {Queue, P}.
+
+append_amqp_record(Partition, Queue, Tenant, Body) ->
+    Msg = #broker_message{
+              message_id = Body, tenant_id = Tenant,
+              destination = queue_filter(Queue), partition_id = Partition,
+              payload = Body, payload_encoding = raw, headers = #{},
+              proto_meta = #{<<"amqp">> => #{<<"exchange">> => <<>>,
+                                              <<"routing_key">> => Queue}},
+              persistence = durable, reliability = fsync,
+              created_at = erlang:system_time(millisecond)},
+    broker_queue:append(Partition, Msg, fsync).
+
+wait_ready_count(C, Ch, Queue, Want, Budget) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([true, false, false, false, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    C1 = send_method(C, Ch, 50, 10, Args),
+    {Ch, 50, 11, Reply, C2} = recv_method(C1),
+    {_Q, Rest} = amqp_codec:get_shortstr(Reply),
+    <<Ready:32, _Consumers:32>> = Rest,
+    case Ready of
+        Want -> C2;
+        _ when Budget > 0 ->
+            timer:sleep(25),
+            wait_ready_count(C2, Ch, Queue, Want, Budget - 1);
+        _ -> ct:fail({ready_count, Ready, Want})
+    end.
+
+queue_purge(C, Ch, Queue, NoWait) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([NoWait]))/binary>>,
+    C1 = send_method(C, Ch, 50, 30, Args),
+    case NoWait of
+        true -> C1;
+        false ->
+            {Ch, 50, 31, Reply, C2} = recv_method(C1),
+            <<Count:32>> = Reply,
+            {Ch, 50, 31, <<Count:32>>, C2}
+    end.
+
+purge_expect_error(C, Ch, Queue, NoWait, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([NoWait]))/binary>>,
+    C1 = send_method(C, Ch, 50, 30, Args),
+    {Ch, 20, 40, CloseArgs, C2} = recv_method(C1),
+    <<Code:16, _/binary>> = CloseArgs,
+    {Ch, 20, 40, CloseArgs, C2}.
+
 connect(Config) ->
-    C2 = connect_with(Config, <<"guest">>, <<"guest">>),
+    connect_as(Config, <<"guest">>, <<"guest">>).
+
+connect_as(Config, User, Pass) ->
+    C2 = connect_with(Config, User, Pass),
     {0, 10, 30, _Tune, C3} = recv_method(C2),
     C4 = send_method(C3, 0, 10, 31, <<2047:16, 131072:32, 0:16>>),
     Open = <<(amqp_codec:encode_shortstr(<<"/">>))/binary,
@@ -1016,6 +1587,45 @@ declare_queue(C, Ch, Name) ->
     {Queue, _} = amqp_codec:get_shortstr(Reply),
     {Queue, C2}.
 
+declare_queue_expect_error(C, Ch, Name, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Name))/binary,
+             (amqp_codec:encode_bits([false, false, false, false, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    method_expect_error(C, Ch, 50, 10, Args, Code).
+
+bind_expect_error(C, Ch, Queue, Exchange, RK, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_shortstr(Exchange))/binary,
+             (amqp_codec:encode_shortstr(RK))/binary,
+             (amqp_codec:encode_bits([false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    method_expect_error(C, Ch, 50, 20, Args, Code).
+
+unbind_expect_error(C, Ch, Queue, Exchange, RK, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_shortstr(Exchange))/binary,
+             (amqp_codec:encode_shortstr(RK))/binary,
+             (amqp_codec:encode_bits([false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    method_expect_error(C, Ch, 50, 50, Args, Code).
+
+publish_expect_error(C, Ch, Exchange, RK, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Exchange))/binary,
+             (amqp_codec:encode_shortstr(RK))/binary,
+             (amqp_codec:encode_bits([false, false]))/binary>>,
+    C1 = send_method(C, Ch, 60, 40, Args),
+    C2 = send_frame(C1, 2, Ch, amqp_codec:encode_content_header(0)),
+    channel_error_reply(C2, Ch, Code).
+
+method_expect_error(C, Ch, Class, Method, Args, Code) ->
+    C1 = send_method(C, Ch, Class, Method, Args),
+    channel_error_reply(C1, Ch, Code).
+
+channel_error_reply(C, Ch, Code) ->
+    {Ch, 20, 40, CloseArgs, C2} = recv_method(C),
+    <<Code:16, _/binary>> = CloseArgs,
+    C2.
+
 declare_queue_passive_expect_error(C, Ch, Name, Code) ->
     Args = <<0:16, (amqp_codec:encode_shortstr(Name))/binary,
              (amqp_codec:encode_bits([true, false, false, false, false]))/binary,
@@ -1049,6 +1659,22 @@ queue_delete(C, Ch, Queue) ->
              (amqp_codec:encode_bits([false, false, false]))/binary>>,
     C1 = send_method(C, Ch, 50, 40, Args),
     {Ch, 50, 41, _, C2} = recv_method(C1),
+    C2.
+
+queue_delete_expect_error(C, Ch, Queue, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([false, false, false]))/binary>>,
+    C1 = send_method(C, Ch, 50, 40, Args),
+    {Ch, 20, 40, CloseArgs, C2} = recv_method(C1),
+    <<Code:16, _/binary>> = CloseArgs,
+    C2.
+
+basic_get_expect_error(C, Ch, Queue, Code) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([false]))/binary>>,
+    C1 = send_method(C, Ch, 60, 70, Args),
+    {Ch, 20, 40, CloseArgs, C2} = recv_method(C1),
+    <<Code:16, _/binary>> = CloseArgs,
     C2.
 
 %% basic.consume that the broker must refuse: expect a channel.close with the
