@@ -18,6 +18,7 @@
 
 all() ->
     [put_is_visible_and_survives_a_restart,
+     overwrite_shrinks_bytes_when_the_payload_is_smaller,
      overwrite_keeps_one_entry_per_topic,
      delete_removes_the_entry,
      entries_are_sorted_by_topic,
@@ -95,6 +96,22 @@ overwrite_keeps_one_entry_per_topic(_Config) ->
     %% The byte gauge tracks the replacement, not the sum of both.
     #{bytes := Bytes} = broker_retain:stats(),
     ?assertEqual(byte_size(<<"a/b">>) + byte_size(<<"v2-and-longer">>), Bytes),
+    ok.
+
+%% The counterpart of overwrite_keeps_one_entry_per_topic: when the new value
+%% is smaller the bytes gauge must shrink by exactly (OldSize - NewSize),
+%% because insert/2 computes `bytes = bytes - OldBytes + size_of(Msg)'.
+%% A missing subtraction would inflate the gauge and make the max_retained_bytes
+%% overflow check too eager; a double subtraction would under-count and let
+%% the store silently exceed its advertised capacity.
+overwrite_shrinks_bytes_when_the_payload_is_smaller(_Config) ->
+    ok = broker_retain:put(msg(<<"a/b">>, <<"v1-and-longer">>), sync),
+    #{count := 1, bytes := OldBytes} = broker_retain:stats(),
+    ok = broker_retain:put(msg(<<"a/b">>, <<"s">>), sync),
+    #{count := 1, bytes := NewBytes} = broker_retain:stats(),
+    ?assertEqual(OldBytes - NewBytes,
+                 byte_size(<<"a/b">>) + byte_size(<<"v1-and-longer">>)
+                 - (byte_size(<<"a/b">>) + byte_size(<<"s">>))),
     ok.
 
 delete_removes_the_entry(_Config) ->
