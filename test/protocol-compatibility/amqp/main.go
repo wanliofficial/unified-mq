@@ -833,7 +833,7 @@ func topologyFlags() (string, error) {
 	if err := chA.ExchangeDeclare(exchange, "direct", false, false, false, false, nil); err != nil {
 		return "", fmt.Errorf("declare exchange: %w", err)
 	}
-	if _, err := chA.QueueDeclare(queue, false, false, true, false, nil); err != nil {
+	if _, err := chA.QueueDeclare(queue, false, true, false, false, nil); err != nil {
 		return "", fmt.Errorf("declare auto-delete queue: %w", err)
 	}
 	if err := chA.QueueBind(queue, "key", exchange, false, nil); err != nil {
@@ -844,7 +844,7 @@ func topologyFlags() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := chB.QueueDeclarePassive(queue, false, false, true, false, nil)
+	info, err := chB.QueueDeclarePassive(queue, false, true, false, false, nil)
 	if err != nil || info.Consumers != 0 {
 		return "", fmt.Errorf("initial passive declare: count=%d err=%v", info.Consumers, err)
 	}
@@ -920,7 +920,7 @@ func exclusiveTopology() (string, error) {
 		return "", err
 	}
 	const queue = "compat.exclusive.queue"
-	if _, err := ch.QueueDeclare(queue, false, true, false, false, nil); err != nil {
+	if _, err := ch.QueueDeclare(queue, false, false, true, false, nil); err != nil {
 		return "", fmt.Errorf("declare exclusive queue: %w", err)
 	}
 
@@ -976,6 +976,7 @@ func queueDeleteCancelsConsumer() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("consume: %w", err)
 	}
+	closed := consumerCh.NotifyClose(make(chan *amqp.Error, 1))
 	deleteCh, err := deleter.Channel()
 	if err != nil {
 		return "", err
@@ -992,7 +993,12 @@ func queueDeleteCancelsConsumer() (string, error) {
 		return "", errors.New("timeout waiting for broker basic.cancel")
 	}
 	if consumerCh.IsClosed() {
-		return "", errors.New("queue deletion closed the consumer channel")
+		select {
+		case closeErr := <-closed:
+			return "", fmt.Errorf("queue deletion closed the consumer channel: %v", closeErr)
+		default:
+			return "", errors.New("queue deletion closed the consumer channel")
+		}
 	}
 	if err := waitQueueAbsent(consumer, queue); err != nil {
 		return "", err
