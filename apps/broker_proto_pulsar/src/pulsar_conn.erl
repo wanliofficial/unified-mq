@@ -892,13 +892,13 @@ created_at(Meta) ->
 
 metadata(Msg) ->
     Proto = maps:get(<<"pulsar">>, Msg#broker_message.proto_meta, #{}),
+    %% Stored records are already split; a batch count makes clients reparse raw payloads.
     Base = #{producer_name => maps:get(producer_name, Proto, <<"unified-mq">>),
              sequence_id => maps:get(sequence_id, Proto, 0),
              publish_time => Msg#broker_message.created_at,
              properties => maps:to_list(Msg#broker_message.headers),
              event_time => maps:get(event_time, Proto, 0),
              null_value => maps:get(null_value, Proto, false),
-             num_messages_in_batch => maps:get(num_messages_in_batch, Proto, 1),
              compression => maps:get(compression, Proto, 0),
              uncompressed_size => maps:get(uncompressed_size, Proto,
                                            byte_size(Msg#broker_message.payload))},

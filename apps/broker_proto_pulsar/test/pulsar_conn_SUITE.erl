@@ -1323,7 +1323,7 @@ batch_metadata_fallback_and_split_delivery(Config) ->
     FirstFrame = recv_raw(C),
     {ok, #{type := message}, FirstTail} = pulsar_codec:decode_frame(FirstFrame),
     {ok, Delivered, <<"a">>} = pulsar_codec:decode_payload(FirstTail),
-    ?assertEqual(1, maps:get(num_messages_in_batch, Delivered)),
+    ?assertEqual(undefined, maps:get(num_messages_in_batch, Delivered, undefined)),
     ?assertEqual(5678, maps:get(event_time, Delivered)),
     ?assertEqual(<<"message-a-order">>, maps:get(ordering_key, Delivered)),
     ?assertEqual({1, <<"b">>}, recv_message(C)),
@@ -2114,7 +2114,7 @@ pulsar_metadata_round_trips(Config) ->
     ?assertEqual(5678, maps:get(event_time, DeliveredMeta)),
     ?assertEqual(<<"ordering-key">>, maps:get(ordering_key, DeliveredMeta)),
     ?assertEqual(true, maps:get(null_value, DeliveredMeta)),
-    ?assertEqual(1, maps:get(num_messages_in_batch, DeliveredMeta)),
+    ?assertEqual(undefined, maps:get(num_messages_in_batch, DeliveredMeta, undefined)),
     ok.
 
 handshake_timeout_closes_a_silent_connection(Config) ->
