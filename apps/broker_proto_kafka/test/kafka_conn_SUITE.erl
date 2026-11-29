@@ -38,6 +38,7 @@ all() ->
      immediate_sync_success_discards_previous_generation,
      immediate_sync_error_discards_previous_generation,
      offset_commit_and_fetch,
+     offset_commit_fences_stale_members,
      offset_commit_response_uses_the_authorization_that_allowed_the_mutation,
      leave_group_removes_member,
      correlation_id_is_echoed,
@@ -526,6 +527,29 @@ offset_commit_and_fetch(Config) ->
                             [{<<"ct.commit">>, [{0, 2, <<"meta">>}]}]),
     {2, [{<<"ct.commit">>, 0, 2, <<"meta">>, 0}]} =
         fetch_offsets(C, Group, [{<<"ct.commit">>, [0]}]),
+    ?assertEqual({-1, [{<<"ct.commit">>, 1, -1, <<>>, 0}]},
+                 fetch_offsets(C, Group, [{<<"ct.commit">>, [1]}])),
+    ok.
+
+offset_commit_fences_stale_members(Config) ->
+    C = connect(Config),
+    Group = <<"ct-commit-fencing">>,
+    Topic = <<"ct.commit.fencing">>,
+    #{member_id := MemberId} = join_group(C, Group, <<>>, []),
+    #{error := 0, generation := Generation} =
+        join_group(C, Group, MemberId, []),
+    Parts = [{0, 5, <<"committed">>}],
+    {0, [{Topic, [{0, 22}]}]} =
+        commit_offsets(C, Group, Generation + 1, MemberId, [{Topic, Parts}]),
+    {0, [{Topic, [{0, 25}]}]} =
+        commit_offsets(C, Group, Generation, <<"unknown-member">>,
+                       [{Topic, Parts}]),
+    ?assertEqual({-1, [{Topic, 0, -1, <<>>, 0}]},
+                 fetch_offsets(C, Group, [{Topic, [0]}])),
+    {0, [{Topic, [{0, 0}]}]} =
+        commit_offsets(C, Group, Generation, MemberId, [{Topic, Parts}]),
+    ?assertEqual({5, [{Topic, 0, 5, <<"committed">>, 0}]},
+                 fetch_offsets(C, Group, [{Topic, [0]}])),
     ok.
 
 offset_commit_response_uses_the_authorization_that_allowed_the_mutation(Config) ->
@@ -541,7 +565,7 @@ offset_commit_response_uses_the_authorization_that_allowed_the_mutation(Config) 
     %% recheck return TOPIC_AUTHORIZATION_FAILED for an already committed offset.
     GroupPid = whereis(kafka_group),
     ok = sys:suspend(GroupPid),
-    Commit = async(fun() -> commit_offsets(C, Group, 0, <<"member">>,
+    Commit = async(fun() -> commit_offsets(C, Group, -1, <<>>,
                                            [{Topic, Parts}]) end),
     try
         ok = wait_for_group_commit(GroupPid, <<"t1">>, Group, [{Topic, Parts}]),
@@ -870,7 +894,7 @@ consume_acl_denial_has_no_data_count_or_metadata_side_channel(Config) ->
     Other = <<"acl.hidden">>,
     Group = <<"acl-offsets">>,
     ?assertEqual({0, 0}, produce_one(Writer, Topic, 0, undefined, <<"secret">>)),
-    {0, _} = commit_offsets(Writer, Group, 0, <<"writer">>,
+    {0, _} = commit_offsets(Writer, Group, -1, <<>>,
                             [{Topic, [{0, 5, <<"visible">>}]},
                              {Other, [{0, 9, <<"hidden">>}]}]),
     ok = application:set_env(broker_security, acl,
@@ -1024,7 +1048,7 @@ wait_for_group_commit(_Pid, _Tenant, _Group, _Topics, 0) ->
 wait_for_group_commit(Pid, Tenant, Group, Topics, Left) ->
     Offsets = [{T, P, O, M} || {T, Parts} <- Topics, {P, O, M} <- Parts],
     {messages, Messages} = process_info(Pid, messages),
-    case lists:any(fun({'$gen_call', _, {commit, {T, G}, _, Offs}}) ->
+    case lists:any(fun({'$gen_call', _, {commit, {T, G}, _, _, Offs}}) ->
                            T =:= Tenant andalso G =:= Group andalso Offs =:= Offsets;
                       (_) -> false
                    end, Messages) of

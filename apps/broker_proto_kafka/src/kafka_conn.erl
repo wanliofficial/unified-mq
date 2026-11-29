@@ -972,7 +972,7 @@ handle_offset_commit(Corr, Body, St) ->
     {_InstanceId, R4} = kafka_codec:get_nullable_string(R3),
     {Topics, _R5} = kafka_codec:get_array(fun get_commit_topic/1, R4),
     %% Decide once per topic: the same decision must govern both the mutation
-    %% and its response, even if the ACL is revoked while commit/4 is running.
+    %% and its response, even if the ACL is revoked while commit/5 is running.
     Decisions = [{Topic, Parts, acl_consume_allowed(Topic, St)}
                  || {Topic, Parts} <- Topics],
     lists:foreach(fun({Topic, _Parts, false}) -> deny_consume(Topic, St);
@@ -981,14 +981,18 @@ handle_offset_commit(Corr, Body, St) ->
     Offsets = [{Topic, Partition, Offset, Meta}
                || {Topic, Parts, true} <- Decisions,
                   {Partition, Offset, Meta} <- Parts],
-    _ = kafka_group:commit(St#st.tenant, Group, MemberId, Offsets),
-    _ = Generation,
+    CommitResult = kafka_group:commit(St#st.tenant, Group, Generation, MemberId,
+                                      Offsets),
+    CommitCode = case CommitResult of
+                     ok -> 0;
+                     {error, ErrCode} -> ErrCode
+                 end,
     Responses =
         [iolist_to_binary(
            [kafka_codec:string(Topic),
             kafka_codec:array(
               fun({Partition, _Offset, _Meta}) ->
-                      Code = case Allowed of true -> 0; false -> 29 end,
+                      Code = case Allowed of true -> CommitCode; false -> 29 end,
                       <<Partition:32/signed, Code:16/signed>>
               end, Parts)])
          || {Topic, Parts, Allowed} <- Decisions],

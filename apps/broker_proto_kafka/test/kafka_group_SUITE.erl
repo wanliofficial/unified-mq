@@ -39,6 +39,7 @@
          leave_removes_member_and_triggers_rebalance/1,
          last_member_leave_drops_group/1,
          commit_and_fetch_offsets/1,
+         commit_fences_member_and_generation/1,
          session_timeout_sweeps_dead_member/1,
          same_group_name_scopes_members_generation_and_assignments_by_tenant/1,
          same_group_name_scopes_committed_offsets_by_tenant/1]).
@@ -59,6 +60,7 @@ all() ->
      leave_removes_member_and_triggers_rebalance,
      last_member_leave_drops_group,
      commit_and_fetch_offsets,
+     commit_fences_member_and_generation,
      session_timeout_sweeps_dead_member,
      same_group_name_scopes_members_generation_and_assignments_by_tenant,
      same_group_name_scopes_committed_offsets_by_tenant].
@@ -308,7 +310,7 @@ commit_and_fetch_offsets(_Config) ->
     Offsets = [{<<"t1">>, 0, 100, <<>>},
                {<<"t1">>, 1, 200, <<>>},
                {<<"t2">>, 0, 300, <<>>}],
-    ?assertEqual(ok, kafka_group:commit(?TENANT, ?GROUP, <<"m1">>, Offsets)),
+    ?assertEqual(ok, kafka_group:commit(?TENANT, ?GROUP, -1, <<>>, Offsets)),
     All = kafka_group:fetch_offsets(?TENANT, ?GROUP, all),
     ?assertMatch([{<<"t1">>, 0, 100, _},
                   {<<"t1">>, 1, 200, _},
@@ -316,6 +318,28 @@ commit_and_fetch_offsets(_Config) ->
     T1 = kafka_group:fetch_offsets(?TENANT, ?GROUP, [{<<"t1">>, [0, 1]}]),
     ?assertMatch([{<<"t1">>, 0, 100, _}, {<<"t1">>, 1, 200, _}],
                  lists:sort(T1)).
+
+commit_fences_member_and_generation(_Config) ->
+    {ok, Join} = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined,
+                                  <<"consumer">>, [{<<"range">>, <<>>}],
+                                  10000, 5000),
+    Generation = maps:get(generation, Join),
+    Topic = <<"fenced-topic">>,
+    Offsets = [{Topic, 0, 9, <<"meta">>}],
+    ?assertEqual({error, 22},
+                 kafka_group:commit(?TENANT, ?GROUP, Generation + 1, <<"m1">>,
+                                   Offsets)),
+    ?assertEqual({error, 25},
+                 kafka_group:commit(?TENANT, ?GROUP, Generation, <<"unknown">>,
+                                   Offsets)),
+    ?assertEqual([{Topic, 0, -1, <<>>}],
+                 kafka_group:fetch_offsets(?TENANT, ?GROUP, [{Topic, [0]}])),
+    ?assertEqual(ok,
+                 kafka_group:commit(?TENANT, ?GROUP, Generation, <<"m1">>,
+                                   Offsets)),
+    ?assertEqual([{Topic, 0, 9, <<"meta">>}],
+                 kafka_group:fetch_offsets(?TENANT, ?GROUP, [{Topic, [0]}])),
+    ok.
 
 %% A member whose session lapses is swept and removed, opening a rebalance.
 %% Uses a short session timeout so the 1s sweep drops the member promptly.
@@ -403,9 +427,9 @@ same_group_name_scopes_members_generation_and_assignments_by_tenant(_Config) ->
 same_group_name_scopes_committed_offsets_by_tenant(_Config) ->
     OtherTenant = <<"t2">>,
     Topic = <<"shared-topic">>,
-    ok = kafka_group:commit(?TENANT, ?GROUP, <<"same-member">>,
+    ok = kafka_group:commit(?TENANT, ?GROUP, -1, <<>>,
                             [{Topic, 0, 7, <<"one">>}]),
-    ok = kafka_group:commit(OtherTenant, ?GROUP, <<"same-member">>,
+    ok = kafka_group:commit(OtherTenant, ?GROUP, -1, <<>>,
                             [{Topic, 0, 19, <<"two">>}]),
     ?assertEqual([{Topic, 0, 7, <<"one">>}],
                  kafka_group:fetch_offsets(?TENANT, ?GROUP, [{Topic, [0]}])),

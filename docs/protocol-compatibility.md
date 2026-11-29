@@ -469,8 +469,8 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 - 每个 API 只广告**一个精确的非 flexible 版本**（`ApiVersions` 除外）：Produce 8、Fetch 11、ListOffsets 5、Metadata 8、OffsetCommit 7、**OffsetFetch 5**、FindCoordinator 2、JoinGroup 5、Heartbeat 3、LeaveGroup 3、SyncGroup 3、InitProducerId 0、ApiVersions 0–3。
 - **topic 模型**：Kafka topic `t` 映射 destination `kafka/t`；Kafka 分区数 = `broker_queue` 分区数（`partitions` 配置）。Produce(p) 追加到 broker 分区 p，Fetch(p) 读 broker 分区 p 并按 destination 过滤。Metadata 对任意 topic 自动回全量分区（`auto.create.topics` 无需真实建 topic）。
 - **offset 语义**：broker 分区被多个 topic 共享，因此 Kafka offset 是「该 topic 在该分区内的记录序号」（从 0 起）。Produce 返回 `base_offset`，Fetch/ListOffsets 用同一换算；消费组提交的 offset 也是这个值。该 destination 相对逻辑 offset 由租户共享：异租户记录推进共享 offset 但不投递；payload 不跨租户，group/offset 状态按 `{Tenant, Group}` 与 `{{Tenant, Group}, Topic, Partition}` 隔离（ADR-036）。
-- **记录**：RecordBatch v2（magic=2、CRC32C 覆盖 attributes 起至 batch 末尾）、单条/多条 record、key、value、headers、timestamp；未压缩（attributes 压缩位非 0 时回 `unsupported_compression`）。
-- **消费组**（`kafka_group`）：FindCoordinator 指向本节点；JoinGroup 用 barrier 完成 rebalance（rebalance_timeout 兜底），SyncGroup 下发 leader 的分配，Heartbeat 维持成员，LeaveGroup 移除成员；offset 由客户端提交（`OffsetCommit`/`OffsetFetch`），不做服务端自动提交。协调器、pending SyncGroup 关联与 offset 状态均按认证租户隔离；Metadata/Fetch/ListOffsets/OffsetCommit/OffsetFetch 在解析 topic 前要求 consume ACL，null-topic OffsetFetch 只返回当前租户且 ACL 允许的 offset。
+- **记录**：RecordBatch v2（magic=2、CRC32C 覆盖 attributes 起至 batch 末尾）、单条/多条 record、同一 Produce record set 内的多个连续 RecordBatch、key、value、headers、timestamp；未压缩（attributes 压缩位非 0 时回 `unsupported_compression`）。
+- **消费组**（`kafka_group`）：FindCoordinator 指向本节点；JoinGroup 用 barrier 完成 rebalance（rebalance_timeout 兜底），SyncGroup 下发 leader 的分配，Heartbeat 维持成员，LeaveGroup 移除成员；offset 由客户端提交（`OffsetCommit`/`OffsetFetch`），不做服务端自动提交。带 generation/member 的提交必须命中当前成员与代数，旧代返回 `ILLEGAL_GENERATION`，未知成员返回 `UNKNOWN_MEMBER_ID`；未提交的 offset 返回 `-1`。协调器、pending SyncGroup 关联与 offset 状态均按认证租户隔离；Metadata/Fetch/ListOffsets/OffsetCommit/OffsetFetch 在解析 topic 前要求 consume ACL，null-topic OffsetFetch 只返回当前租户且 ACL 允许的 offset。
 - **幂等生产**：InitProducerId 返回固定 producer id/epoch，`acks=all` 的 Produce 正常应答；不做真正的幂等去重（见限制）。
 
 **能力矩阵行**（追加进 §2 末尾）：
@@ -497,15 +497,15 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 
 | 层 | 用例 |
 |---|---|
-| Kafka 原语/RecordBatch（`kafka_codec_SUITE`） | 12 例：uvarint/varint/varlong、string/bytes/array、compact 值、CRC32C 已知向量、批次往返、多记录偏移、headers/timestamp、CRC 篡改检测、截断批次、空批次、**`nullable_bytes` 往返（`undefined`↔int32(-1) 哨兵双向，2026-11-29）** |
-| Kafka 连接/协议（`kafka_conn_SUITE`） | **39 例（当前）**：S5 时点 14 例；S7 追加 SASL/PLAIN 三例；S12-B 追加连接计数与准入闸门三例；随后追加 ACL 发布/消费、重复 SASL 认证、匿名身份 fencing、null-topic OffsetFetch 过滤与读侧租户隔离回归 |
-| Kafka 消费组协调器（`kafka_group_SUITE`） | **14 例（当前）**：覆盖租户私有 group/offset、member/generation 范围下的 pending SyncGroup 关联、同组成员新 SyncGroup 清理旧关联与通知回显 |
+| Kafka 原语/RecordBatch（`kafka_codec_SUITE`） | 13 例：uvarint/varint/varlong、string/bytes/array、compact 值、CRC32C 已知向量、批次往返、多记录偏移、多 RecordBatch 顺序解码、headers/timestamp、CRC 篡改检测、截断批次、空批次、**`nullable_bytes` 往返（`undefined`↔int32(-1) 哨兵双向，2026-11-29）** |
+| Kafka 连接/协议（`kafka_conn_SUITE`） | **41 例（当前）**：S5 时点 14 例；S7 追加 SASL/PLAIN 三例；S12-B 追加连接计数与准入闸门三例；随后追加 ACL 发布/消费、重复 SASL 认证、匿名身份 fencing、null-topic OffsetFetch 过滤、读侧租户隔离、多 RecordBatch Produce 与 OffsetCommit member/generation fencing 回归 |
+| Kafka 消费组协调器（`kafka_group_SUITE`） | **16 例（当前）**：覆盖租户私有 group/offset、member/generation 范围下的 pending SyncGroup 关联、同组成员新 SyncGroup 清理旧关联与通知回显，以及 OffsetCommit 对旧代/未知成员的拒绝 |
 | 真实第三方客户端（`kafka_compat.py` + `kafka-clients` 3.7.1） | 12/12 PASS（见上） |
 
 **实现期修复**（测试暴露的真实缺陷，已修）：
 
 1. **RecordBatch CRC 范围**：CRC32C 原先从 `leaderEpoch` 起算，官方客户端按「attributes 起至 batch 末尾」校验；编码/解码两端统一为 attributes 起。
-2. **`decode_record_batches` 返回值**：改为 `{ok, Batches, Tail}` 以支持一个 Fetch 响应里的多个批次；空/`undefined` 仍回 `{ok, []}`。
+2. **`decode_record_batches` 返回值**：改为 `{ok, Batches, Tail}` 以支持一个 Fetch 响应里的多个批次；空/`undefined` 回 `{ok, [], <<>>}`。
 3. **JoinGroup v5 的 `protocolName`**：错误路径（`MEMBER_ID_REQUIRED`）也必须写非 nullable 字符串，否则客户端解析崩溃。
 4. **单成员组 barrier 永不完成**：`begin_rebalance` 会把「刚加入的成员」也标成 `joined => false`；改为先启动 rebalance、再把调用者标 `joined => true`，并且先登记 waiter 再判 barrier。
 5. **Heartbeat 的 `maps:find` 解构**：`{maps:find(...), Generation}` 里第一元素是 `{ok, Member}`，原模式 `{ok, M}` 永远不匹配，成员心跳触发 `case_clause`；改为 `{{ok, M}, _}` / `{{ok, _}, G}`。
@@ -515,6 +515,8 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 9. **Fetch 分区项**：v11 在 `high_watermark` 后还有 `last_stable_offset`、`log_start_offset`、aborted transactions、preferred read replica，再才是 records；补读这些字段。
 10. **ListOffsets 分区项**：v5 的响应在 `offset` 后还有 `leader_epoch`，漏读会把后续字段错位。
 11. **读侧跨租户泄漏与协调器串扰**：Fetch/OffsetFetch 等读路径现按 destination + tenant 复合过滤，异租户记录只推进共享逻辑 offset；group/offset/pending SyncGroup 关联按 tenant 隔离，pending key 同时绑定 member 与 generation，新的 SyncGroup 会清理同组成员旧关联。
+12. **同一 Produce 丢弃后续 RecordBatch**：解码器原先只消费第一个批次并把剩余字节当 Tail，连接层又忽略 Tail；现递归解码完整 record set，codec 与真实 socket 回归验证多个批次按顺序持久化。
+13. **OffsetCommit 缺少 fencing**：协调器原先不校验 member/generation，且缺失 offset 默认返回 0；现带成员身份的提交必须命中当前代，错误按分区返回 22/25，缺失 offset 返回 `-1`。
 
 ---
 

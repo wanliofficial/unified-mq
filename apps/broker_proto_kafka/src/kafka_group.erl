@@ -28,7 +28,7 @@
 
 -export([start_link/0,
          join/8, sync/5, heartbeat/4, leave/3, close_member/3,
-         commit/4, fetch_offsets/3]).
+         commit/5, fetch_offsets/3]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
@@ -76,8 +76,8 @@ leave(Tenant, Group, MemberId) ->
 close_member(Tenant, Group, MemberId) ->
     gen_server:call(?MODULE, {close_member, {Tenant, Group}, MemberId}).
 
-commit(Tenant, Group, MemberId, Offsets) ->
-    gen_server:call(?MODULE, {commit, {Tenant, Group}, MemberId, Offsets}).
+commit(Tenant, Group, Generation, MemberId, Offsets) ->
+    gen_server:call(?MODULE, {commit, {Tenant, Group}, Generation, MemberId, Offsets}).
 
 fetch_offsets(Tenant, Group, Topics) ->
     gen_server:call(?MODULE, {fetch_offsets, {Tenant, Group}, Topics}).
@@ -110,13 +110,18 @@ handle_call({leave, Group, MemberId}, _From, State) ->
     {reply, ok, remove_member(Group, MemberId, State)};
 handle_call({close_member, Group, MemberId}, _From, State) ->
     {reply, ok, remove_member(Group, MemberId, State)};
-handle_call({commit, Group, _MemberId, Offsets}, _From, State) ->
-    Persisted = maps:get(offsets, State),
-    New = lists:foldl(
-            fun({Topic, Partition, Offset, Meta}, Acc) ->
-                    Acc#{{Group, Topic, Partition} => {Offset, Meta}}
-            end, Persisted, Offsets),
-    {reply, ok, State#{offsets := New}};
+handle_call({commit, Group, Generation, MemberId, Offsets}, _From, State) ->
+    case commit_error(Group, Generation, MemberId, State) of
+        ok ->
+            Persisted = maps:get(offsets, State),
+            New = lists:foldl(
+                    fun({Topic, Partition, Offset, Meta}, Acc) ->
+                            Acc#{{Group, Topic, Partition} => {Offset, Meta}}
+                    end, Persisted, Offsets),
+            {reply, ok, State#{offsets := New}};
+        {error, _Code} = Error ->
+            {reply, Error, State}
+    end;
 handle_call({fetch_offsets, Group, Topics}, _From, State) ->
     Persisted = maps:get(offsets, State),
     Reply =
@@ -130,7 +135,7 @@ handle_call({fetch_offsets, Group, Topics}, _From, State) ->
                           [{T, P, O, M} || P <- Partitions,
                                            {O, M} <- [maps:get({Group, T, P},
                                                                Persisted,
-                                                               {0, <<>>})]]
+                                                               {-1, <<>>})]]
                   end, Topics)
         end,
     {reply, Reply, State};
@@ -430,6 +435,23 @@ rebalance_timeout(Grp) ->
     maps:get(rebalance_timeout, Grp, ?DEFAULT_REBALANCE_MS).
 
 %%%_* Helpers ------------------------------------------------------------
+
+commit_error(_Group, -1, <<>>, _State) ->
+    ok;
+commit_error(Group, Generation, MemberId, State) ->
+    case maps:find(Group, maps:get(groups, State)) of
+        error ->
+            {error, ?UNKNOWN_MEMBER_ID};
+        {ok, Grp} ->
+            case maps:is_key(MemberId, maps:get(members, Grp)) of
+                false -> {error, ?UNKNOWN_MEMBER_ID};
+                true ->
+                    case maps:get(generation, Grp) of
+                        Generation -> ok;
+                        _ -> {error, ?ILLEGAL_GENERATION}
+                    end
+            end
+    end.
 
 new_group() ->
     #{generation => 0,
