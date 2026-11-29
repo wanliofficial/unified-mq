@@ -693,13 +693,23 @@ func purgeCounts() (string, error) {
 		if err := fresh.Ack(false); err != nil {
 			return "", fmt.Errorf("ack fresh: %w", err)
 		}
-		// Missing queues remain channel 404 for both no-wait settings.
+		// Missing queues close the channel with 404. A no-wait call has no
+		// synchronous reply, so observe that close through NotifyClose.
 		for _, noWait := range []bool{false, true} {
 			missing, err := conn.Channel()
 			if err != nil {
 				return "", fmt.Errorf("missing channel: %w", err)
 			}
+			closed := missing.NotifyClose(make(chan *amqp.Error, 1))
 			_, err = missing.QueuePurge("compat.purge.missing", noWait)
+			if noWait && err == nil {
+				select {
+				case closeErr := <-closed:
+					err = closeErr
+				case <-time.After(5 * time.Second):
+					err = errors.New("timeout waiting for missing-queue channel close")
+				}
+			}
 			_ = missing.Close()
 			var ae *amqp.Error
 			if !errors.As(err, &ae) || ae.Code != 404 {
