@@ -980,11 +980,12 @@ func queueDeleteCancelsConsumer() (string, error) {
 	if err := declareQueue(consumerCh, queue); err != nil {
 		return "", err
 	}
-	msgs, err := consumerCh.Consume(queue, "remote", false, false, false, false, nil)
+	_, err = consumerCh.Consume(queue, "remote", false, false, false, false, nil)
 	if err != nil {
 		return "", fmt.Errorf("consume: %w", err)
 	}
 	closed := consumerCh.NotifyClose(make(chan *amqp.Error, 1))
+	cancels := consumerCh.NotifyCancel(make(chan string, 1))
 	deleteCh, err := deleter.Channel()
 	if err != nil {
 		return "", err
@@ -993,9 +994,9 @@ func queueDeleteCancelsConsumer() (string, error) {
 		return "", fmt.Errorf("delete: %w", err)
 	}
 	select {
-	case _, ok := <-msgs:
-		if ok {
-			return "", errors.New("deleted queue delivered a message")
+	case tag := <-cancels:
+		if tag != "remote" {
+			return "", fmt.Errorf("unexpected cancelled consumer tag %q", tag)
 		}
 	case <-time.After(5 * time.Second):
 		return "", errors.New("timeout waiting for broker basic.cancel")
