@@ -43,7 +43,8 @@ all() ->
      the_guard_refuses_a_volatile_mount_and_allows_a_durable_one,
      the_guard_can_be_waived_and_then_says_so,
      classify_fs_matches_the_longest_mount_on_a_path_boundary,
-     classify_fs_reports_unknown_when_no_mount_matches].
+     classify_fs_reports_unknown_when_no_mount_matches,
+     retention_info_reports_the_gc_facts].
 
 %% CT gives every testcase in a suite the SAME priv_dir, so each case gets its
 %% own subdirectory -- and that subdirectory is the partition under test.
@@ -223,6 +224,40 @@ truncate_is_persisted_with_the_committed_watermark(Config) ->
     kill(W),
     {ok, St} = wal_recovery:recover(1, priv(Config), #{}),
     #{committed := 2, truncate_before := 3, warnings := []} = St,
+    ok.
+
+%% ADR-014 §14.3: retention_info/1 is the GC's only window into the writer's
+%% watermarks and segment list.  It was exported but never exercised by a test,
+%% so a regression in any of its fields would be silent until a production GC
+%% run corrupted or missed segments.
+retention_info_reports_the_gc_facts(Config) ->
+    %% ADR-014 §14.3: retention_info/1 is the GC's only window into the
+    %% writer's watermarks and segment list.  It was exported but never
+    %% exercised by a test, so a regression in any of its fields would be
+    %% silent until a production GC run corrupted or missed segments.
+    W = start(Config, #{segment_max_records => 3}),
+    PrivDir = priv(Config),
+    %% Enough records to force rotations; seg_max=3 puts segment boundaries
+    %% at offsets 1, 4 and 7 (the same layout rotation_starts_a_new_segment pins).
+    Msgs = [msg(list_to_binary(integer_to_list(I))) || I <- lists:seq(1, 8)],
+    {ok, _} = wal_writer:append(W, Msgs, os_buffer),
+    ok = wal_writer:advance_committed(W, 8),
+    ok = wal_writer:truncate(W, 4),
+    Info = wal_writer:retention_info(W),
+    %% Every GC-relevant fact is present and consistent with what the writer
+    %% just did: the watermarks match the calls above, the active segment is
+    %% a real path, and the truncate across the segment-1 boundary retired it.
+    #{id := 1,
+      dir := PrivDir,
+      committed := 8,
+      truncate_before := 4,
+      high := 9,
+      active_segment := Active,
+      retired := Retired} = Info,
+    true = is_list(Active),
+    true = Active =/= [],
+    true = is_list(Retired),
+    true = Retired =/= [],
     ok.
 
 %%%_* Capability and lifecycle -------------------------------------------
