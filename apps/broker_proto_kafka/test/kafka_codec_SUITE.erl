@@ -13,6 +13,7 @@ all() ->
     [uvarint_roundtrip,
      varint_roundtrip,
      string_bytes_array_roundtrip,
+     nullable_bytes_roundtrip,
      compact_values_roundtrip,
      crc32c_known_vector,
      record_batch_roundtrip,
@@ -57,6 +58,23 @@ string_bytes_array_roundtrip(_Config) ->
     {[<<"a">>, <<"b">>], <<>>} =
         kafka_codec:get_array(fun kafka_codec:get_string/1, A),
     ?assertEqual(kafka_codec:int32(-1), kafka_codec:nullable_array(fun(X) -> X end, undefined)),
+    ok.
+
+%% The codec has three parallel nullable_* families -- string, bytes, array --
+%% each writing the -1 length sentinel for `undefined' and read back by its
+%% get_* counterpart. The string and array pairs already had codec-level
+%% assertions in string_bytes_array_roundtrip above; the bytes pair did not,
+%% and was only exercised transitively through the Produce request path in
+%% kafka_conn_SUITE. Pin both halves directly: undefined encodes to int32(-1),
+%% and a hand-built int32(-1) decodes back to undefined (so the Produce body,
+%% which carries a nullable_bytes batch, round-trips a null batch correctly).
+nullable_bytes_roundtrip(_Config) ->
+    ?assertEqual(kafka_codec:int32(-1), kafka_codec:nullable_bytes(undefined)),
+    ?assertEqual({undefined, <<>>},
+                 kafka_codec:get_nullable_bytes(kafka_codec:int32(-1))),
+    %% A present value still round-trips (the sentinel must not swallow it).
+    Enc = kafka_codec:nullable_bytes(<<"batch">>),
+    ?assertEqual({<<"batch">>, <<>>}, kafka_codec:get_nullable_bytes(Enc)),
     ok.
 
 compact_values_roundtrip(_Config) ->
