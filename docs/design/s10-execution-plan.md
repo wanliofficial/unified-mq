@@ -253,6 +253,12 @@
 | `max_peers_per_room` | 2 | 首期 1:1。超额 → `invalid_message` + close 1008。`join/4` 的 `Opts` 可带 `max_peers` 逐次覆盖（用例用它构造三人房间）；非正整数 → 启动失败 `{invalid_max_peers_per_room, V}`。**代码兜底，`.app.src` 未声明** |
 | `room_shards` | `undefined` → `schedulers_online` | 分片数（`phash2(Room, N) + 1`）。**改值必须重启**：分片进程不重建。非正整数 → 启动失败 `{invalid_room_shards, V}`。**代码兜底，`.app.src` 未声明** |
 
+**后续修补（`broker_proto_webrtc`，pre-Upgrade 读超时）**：
+
+| env | 默认 | 说明 |
+|---|---|---|
+| `handshake_read_timeout_ms` | 5000 | TCP/TLS 握手及 `set_active` 成功后启动的一次总窗口；部分字节不续期，完整 `\r\n\r\n` 撤销。超时直接关 socket，无 WebSocket close 帧，并正常退出释放 Ranch 槽。只接受正整数，否则 `{error, {invalid_handshake_read_timeout_ms, V}}` |
+
 **S10-C 已实现（`broker_ice`）**：
 
 | env | 默认 | 说明 |
@@ -430,12 +436,12 @@
    - 为什么：**刻意没有**为了让 aioice 通过而放宽 403——那会破坏冻结契约并削弱这条 403 本要保护的安全属性。这是 aioice 客户端局限，不是 `broker_ice` 缺陷（真实浏览器会先发 CreatePermission）。
    - 留痕：README「诚实偏差」第 2 条；`turn_evidence.jsonl` 的 `media_plane_boundary` 行；§3 就地批注。
 
-7. **D.3 安全专项：探测真实行为后冻结用例，含一处如实留痕的缺口**
+7. **D.3 安全专项：探测真实行为后冻结用例，含一处时点缺口（后续已补）**
    - 计划（§1 D.3 行）：列了「`unauthorized` / ACL 越权 / 跨房间 `to` / 未知 `peer_id` / 伪造 `peer_id` / 超大帧 / 认证窗口超时，逐条用例且不崩溃」。
    - 实际：上述计划项**大部分在 D.1/S10-B/S10-C 已冻结**（`webrtc_acl_SUITE` 13、`webrtc_route_SUITE` 已含未知/伪造 `to`、`webrtc_conn_SUITE` 已含超大帧 1009 与 `auth_timeout`）。D.3 因此是**行为探测 + 补缺口 + 补健壮性边界**，新增 8 个冻结用例，逐条先探测真实行为再钉死，不改动实现：
      - 信令面（route +3 / conn +3）：`to` 为非二进制（JSON 数字）→ `invalid_message`（类型混淆穿不过寻址层）；单连接连拒 50 条后合法信令仍路由（持续滥用退化探针，证明拒绝是纯状态转移）；把自己的 `peer_id` 当 `to` → 回环投递一次（良性，无循环无放大）；深嵌套 JSON 数组（2000 层，帧未超限）→ `invalid_message`（`json:decode` 不栈溢出，**无 JSON 深度专项防御也不需要**）；非法 UTF-8 文本帧 → `invalid_json` → `invalid_message`（连接存活）；超大 `to` 字段撑爆帧 → 1009（帧层大小界，非字段数界）。
      - ICE 面（turn_allocation +2）：channel number 闭区间 `16#4000..16#7FFF` 两边界值（各用独立 peer，因一 peer 只绑一 channel）钉成 `{ok}`、区间外已钉 400；畸形 LIFETIME（非 4 字节）→ 400 且 allocation 存活（健壮性探针）。
-   - **一处真实缺口（如实留痕，未擅自补）**：`webrtc_conn` 握手阶段（`ws_handshake:accept` 无读超时 + `{active, once}` 只武装一次）**无读超时**——连上后不发 / 半截静置不关；`auth_timeout_ms` 只在 101 之后生效。修补需动握手路径，按 S10-D「不改既有语义、偏差须记」纪律只留痕（`docs/security.md` §12.2 第 13 条），并**不**为「握手前静置」加 CT 用例以免把当前行为钉成契约。
+   - **一处真实缺口（S10-D 时点如实留痕，后续已补）**：S10-D 时 `webrtc_conn` 握手阶段无总读超时，连上后不发 / 半截静置不关；`auth_timeout_ms` 只在 101 之后生效，故当时按「不改既有语义、偏差须记」纪律只留痕（`docs/security.md` §12.2 第 13 条），未为「握手前静置」加 CT 用例。**后续修补**：`handshake_read_timeout_ms`（默认 5000，正整数门控）在 TCP/TLS 握手及 `set_active` 成功后启动一次总窗口，部分字节不续期，完整请求头到达即撤销；超时无 WebSocket close 帧地关 socket 并正常退出，释放 Ranch 槽。`webrtc_conn_SUITE` 新增 7 例覆盖静默 TCP、部分头、字节慢发、Upgrade 后存活、陈旧定时器、WSS 静默与 Ranch 单槽回收；`webrtc_validate_SUITE` 覆盖非法配置。
    - **三处探测后判定「不可达、不设用例」的边界（如实留痕）**：超大单 UDP 报文（单数据报 ≤ ~65507 字节，`recbuf_bytes=262144` 撑不爆，UDP 协议边界）；permission 过期重放（`PERMISSION_LIFETIME_S=300 s`，CT 等 5 分钟不现实，改有效期会动既有语义）；负数 / 非整数 Refresh lifetime（`stun_codec:lifetime/1` 解 32 位无符号，wire 不可达，畸形长度走「畸形 LIFETIME」分支）。
    - 留痕：`docs/security.md` §12.2 第 13 条（D.3 探测总览）、§12.3 第 9 条（TURN 侧）、§12.2 第 2/7 条补充；8 个新 CT 用例的 doc 内联了探测口径。
 

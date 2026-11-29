@@ -4,9 +4,10 @@
 %%
 %%   handshake -> authenticating -> active
 %%
-%%   * `handshake' -- collect the RFC 6455 upgrade request head, take the room
-%%     from the path (`/websocket/<room>', R-T1), then call
-%%     `ws_handshake:accept/2'. A client that offers no common subprotocol is
+%%   * `handshake' -- collect the RFC 6455 upgrade request head within one total
+%%     `handshake_read_timeout_ms' window, take the room from the path
+%%     (`/websocket/<room>', R-T1), then call `ws_handshake:accept/2'. A client
+%%     that offers no common subprotocol is
 %%     refused with HTTP 400, never silently upgraded (R-T6); so is a path that
 %%     names no room.
 %%   * `authenticating' -- the auth window (`auth_timeout_ms', default 5000)
@@ -42,6 +43,7 @@
 -define(SERVER, ?MODULE).
 -define(DEFAULT_SUBPROTOCOLS, [<<"webrtc.v1">>]).
 -define(DEFAULT_AUTH_TIMEOUT_MS, 5000).
+-define(DEFAULT_HANDSHAKE_READ_TIMEOUT_MS, 5000).
 -define(DEFAULT_IDLE_TIMEOUT_MS, 60000).
 -define(DEFAULT_MAX_FRAME_BYTES, 262144).
 -define(DEFAULT_MAX_PEERS_PER_ROOM, 2).
@@ -59,6 +61,7 @@
           tenant :: binary() | undefined,
           username :: binary() | undefined,
           peer_id :: binary() | undefined,
+          handshake_timer :: reference() | undefined,
           auth_timer :: reference() | undefined,
           idle_timer :: reference() | undefined,
           %% S12-B (ADR-032 D7): whether this connection holds a row in
@@ -102,7 +105,7 @@ handle_info({handshake, _Ref, RanchTransport, Socket, Timeout},
         {ok, HSock} ->
             St1 = St#st{transport = RanchTransport, socket = HSock},
             case set_active(St1) of
-                ok -> {noreply, St1};
+                ok -> {noreply, arm_handshake(St1)};
                 {error, Reason} -> {stop, {shutdown, {socket_error, Reason}}, St1}
             end;
         {error, Reason} ->
@@ -139,6 +142,15 @@ handle_info({text, Bin}, #st{phase = active} = St) ->
 handle_info({text, _Bin}, St) ->
     %% Arrives only after the room was left (a `left' broadcast racing the
     %% `leave'). Dropping it is correct: the socket is going away.
+    {noreply, St};
+
+handle_info({timeout, Ref, handshake_timeout},
+            #st{phase = handshake, handshake_timer = Ref} = St) ->
+    %% No Upgrade completed, so close the transport without a WS close frame.
+    {stop, normal, stop_now(St)};
+%% A cancelled timer (or any stale reference) is inert. This also covers a
+%% message already in the mailbox when `stop_now/1' moved us out of `handshake'.
+handle_info({timeout, _Ref, handshake_timeout}, St) ->
     {noreply, St};
 
 handle_info(auth_timeout, #st{phase = authenticating} = St) ->
@@ -231,7 +243,7 @@ on_handshake(Bin, St) ->
                     St#st{buffer = Bin}
             end;
         _ ->
-            do_handshake(Bin, St)
+            do_handshake(Bin, disarm_handshake(St))
     end.
 
 do_handshake(Bin, St) ->
@@ -576,6 +588,16 @@ anonymous() ->
 %%% Timers
 %%%===================================================================
 
+%% Armed once after set_active; incoming bytes never renew this total window.
+arm_handshake(#st{handshake_timer = undefined} = St) ->
+    St#st{handshake_timer = erlang:start_timer(handshake_read_timeout_ms(),
+                                               self(), handshake_timeout)};
+arm_handshake(St) ->
+    St.
+
+disarm_handshake(#st{handshake_timer = Timer} = St) ->
+    St#st{handshake_timer = disarm(Timer)}.
+
 arm_auth(#st{auth_timer = undefined} = St) ->
     St#st{auth_timer = start(auth_timeout_ms(), auth_timeout)};
 arm_auth(St) ->
@@ -585,9 +607,8 @@ reset_idle(#st{idle_timer = Old} = St) ->
     _ = cancel(Old),
     St#st{idle_timer = start(idle_timeout_ms(), idle_timeout)}.
 
-%% `send_after/3' (not `start_timer/3'): `start_timer' delivers
-%% `{timeout, Ref, Msg}', which the `handle_info' clauses above do not match,
-%% so a wrong choice here makes both windows silently no-ops.
+%% Auth and idle use bare atoms with `send_after/3'; the request-head deadline
+%% alone uses `start_timer/3' above so it can validate the timer reference.
 %%
 %% `infinity' is a legal value for `idle_timeout_ms' (the design says so) and
 %% means "no idle timer at all", not "a timer that never fires".
@@ -697,7 +718,8 @@ stop_now(#st{transport = T, socket = S} = St) ->
             undefined -> ok;
             _ -> T:close(S)
         end,
-    St#st{phase = stopping, socket = undefined, buffer = <<>>, frag = undefined}.
+    St#st{phase = stopping, socket = undefined, buffer = <<>>, frag = undefined,
+          handshake_timer = disarm(St#st.handshake_timer)}.
 
 %%%===================================================================
 %%% Config
@@ -714,6 +736,10 @@ subprotocols() ->
 auth_timeout_ms() ->
     application:get_env(broker_proto_webrtc, auth_timeout_ms,
                         ?DEFAULT_AUTH_TIMEOUT_MS).
+
+handshake_read_timeout_ms() ->
+    application:get_env(broker_proto_webrtc, handshake_read_timeout_ms,
+                        ?DEFAULT_HANDSHAKE_READ_TIMEOUT_MS).
 
 idle_timeout_ms() ->
     application:get_env(broker_proto_webrtc, idle_timeout_ms,

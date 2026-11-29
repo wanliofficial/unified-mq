@@ -24,6 +24,11 @@ all() ->
      a_wide_listener_without_auth_is_refused,
      a_non_boolean_require_auth_is_refused,
      a_negative_auth_timeout_is_refused,
+     a_zero_handshake_read_timeout_is_refused,
+     a_negative_handshake_read_timeout_is_refused,
+     an_infinite_handshake_read_timeout_is_refused,
+     an_atomic_handshake_read_timeout_is_refused,
+     a_float_handshake_read_timeout_is_refused,
      a_zero_idle_timeout_is_refused,
      an_infinite_idle_timeout_is_allowed,
      a_zero_frame_cap_is_refused,
@@ -47,6 +52,7 @@ reset_env() ->
     application:unset_env(broker_proto_webrtc, listeners),
     application:unset_env(broker_proto_webrtc, subprotocols),
     application:unset_env(broker_proto_webrtc, auth_timeout_ms),
+    application:unset_env(broker_proto_webrtc, handshake_read_timeout_ms),
     application:unset_env(broker_proto_webrtc, idle_timeout_ms),
     application:unset_env(broker_proto_webrtc, max_frame_bytes),
     application:unset_env(broker_proto_webrtc, binary_frames),
@@ -55,6 +61,8 @@ reset_env() ->
 %% The shipped defaults must pass validation: a release with no webrtc config
 %% boots, it just does not listen.
 defaults_are_sane(_Config) ->
+    %% With the explicit env unset, this also exercises the default timeout
+    %% getters (including the 5000 ms pre-Upgrade request-head window).
     ?assertEqual(ok, broker_proto_webrtc_app:validate()).
 
 %% `broker_security.require_auth' is the list of credential-capable protocols
@@ -90,6 +98,33 @@ a_non_boolean_require_auth_is_refused(_Config) ->
 a_negative_auth_timeout_is_refused(_Config) ->
     ok = application:set_env(broker_proto_webrtc, auth_timeout_ms, -1),
     ?assertEqual({error, {invalid_auth_timeout_ms, -1}},
+                 broker_proto_webrtc_app:validate()).
+
+a_zero_handshake_read_timeout_is_refused(_Config) ->
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 0),
+    ?assertEqual({error, {invalid_handshake_read_timeout_ms, 0}},
+                 broker_proto_webrtc_app:validate()).
+
+a_negative_handshake_read_timeout_is_refused(_Config) ->
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, -1),
+    ?assertEqual({error, {invalid_handshake_read_timeout_ms, -1}},
+                 broker_proto_webrtc_app:validate()).
+
+an_infinite_handshake_read_timeout_is_refused(_Config) ->
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms,
+                             infinity),
+    ?assertEqual({error, {invalid_handshake_read_timeout_ms, infinity}},
+                 broker_proto_webrtc_app:validate()).
+
+an_atomic_handshake_read_timeout_is_refused(_Config) ->
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms,
+                             forever),
+    ?assertEqual({error, {invalid_handshake_read_timeout_ms, forever}},
+                 broker_proto_webrtc_app:validate()).
+
+a_float_handshake_read_timeout_is_refused(_Config) ->
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 1.5),
+    ?assertEqual({error, {invalid_handshake_read_timeout_ms, 1.5}},
                  broker_proto_webrtc_app:validate()).
 
 a_zero_idle_timeout_is_refused(_Config) ->

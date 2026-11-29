@@ -21,6 +21,7 @@
 -define(REF, {webrtc, 0}).
 -define(POLL_MS, 25).
 -define(POLL_BUDGET_MS, 5000).
+-define(HANDSHAKE_CLOSE_BUDGET_MS, 2000).
 -define(SUBPROTOCOL, <<"webrtc.v1">>).
 
 all() ->
@@ -28,6 +29,7 @@ all() ->
      {group, auth},
      {group, frames},
      {group, timeouts},
+     {group, handshake_timeout},
      {group, tls},
      connections_current_tracks_the_connection_lifecycle,
      %% S12-B (ADR-032 D7): the node-level admission gate.
@@ -72,6 +74,14 @@ groups() ->
        an_idle_connection_is_closed_with_1001,
        a_text_ping_keeps_an_authenticated_connection_alive,
        an_infinite_idle_timeout_never_closes_the_connection]},
+     {handshake_timeout, [sequence],
+      [a_silent_tcp_connection_is_closed_at_the_handshake_deadline,
+       a_partial_upgrade_head_is_closed_at_the_handshake_deadline,
+       a_byte_trickle_does_not_renew_the_handshake_deadline,
+       a_completed_upgrade_survives_the_handshake_deadline,
+       a_stale_handshake_timeout_is_ignored,
+       a_wss_connection_with_no_http_bytes_is_closed_at_the_deadline,
+       a_timed_out_handshake_releases_the_ranch_slot]},
      {tls, [sequence],
       [a_wss_connection_authenticates_the_same_way]}].
 
@@ -109,6 +119,7 @@ init_per_testcase(Case, Config0) ->
                                 max_connections => 64}]),
     ok = application:set_env(broker_proto_webrtc, subprotocols, [?SUBPROTOCOL]),
     ok = application:set_env(broker_proto_webrtc, auth_timeout_ms, 5000),
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 5000),
     ok = application:set_env(broker_proto_webrtc, idle_timeout_ms, 60000),
     ok = application:set_env(broker_proto_webrtc, max_frame_bytes, 4096),
     ok = application:set_env(broker_proto_webrtc, binary_frames, reject),
@@ -129,6 +140,7 @@ end_per_testcase(_Case, Config) ->
     %% shared CT node inherits "capacity 1" and its second connection is refused.
     ok = application:set_env(broker_security, limits,
                              #{max_connections => infinity}),
+    ok = application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 5000),
     restore_tls(?config(saved_tls, Config)),
     ok.
 
@@ -150,6 +162,21 @@ case_env(a_text_ping_keeps_an_authenticated_connection_alive, _Config) ->
     application:set_env(broker_proto_webrtc, idle_timeout_ms, 400);
 case_env(an_infinite_idle_timeout_never_closes_the_connection, _Config) ->
     application:set_env(broker_proto_webrtc, idle_timeout_ms, infinity);
+case_env(a_silent_tcp_connection_is_closed_at_the_handshake_deadline, _Config) ->
+    application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 300);
+case_env(a_partial_upgrade_head_is_closed_at_the_handshake_deadline, _Config) ->
+    application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 300);
+case_env(a_byte_trickle_does_not_renew_the_handshake_deadline, _Config) ->
+    application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 500);
+case_env(a_completed_upgrade_survives_the_handshake_deadline, _Config) ->
+    application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 200);
+case_env(a_wss_connection_with_no_http_bytes_is_closed_at_the_deadline, Config) ->
+    application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 300),
+    enable_tls(Config);
+case_env(a_timed_out_handshake_releases_the_ranch_slot, _Config) ->
+    application:set_env(broker_proto_webrtc, handshake_read_timeout_ms, 300),
+    application:set_env(broker_proto_webrtc, listeners,
+                        [#{port => 0, num_acceptors => 1, max_connections => 1}]);
 case_env(a_wss_connection_authenticates_the_same_way, Config) ->
     enable_tls(Config);
 case_env(_Case, _Config) ->
@@ -515,6 +542,92 @@ a_text_ping_keeps_an_authenticated_connection_alive(Config) ->
     ?assertEqual({1, <<"pong">>}, frame_of(recv_frame(S))),
     close(S).
 
+%%%_* Cases: pre-Upgrade request-head deadline -------------------------------
+
+a_silent_tcp_connection_is_closed_at_the_handshake_deadline(Config) ->
+    Started = erlang:monotonic_time(millisecond),
+    {ok, S} = open(Config, tcp),
+    %% No HTTP bytes at all: expiry is a bare transport close, not a WebSocket
+    %% close frame (there has been no Upgrade to frame). Prove that an immediate
+    %% close cannot satisfy this test, then allow scheduler slack on expiry.
+    assert_socket_survives(tcp, S, 300 div 3),
+    assert_bare_close_after_deadline(tcp, S, Started, 300),
+    close(S).
+
+a_partial_upgrade_head_is_closed_at_the_handshake_deadline(Config) ->
+    Started = erlang:monotonic_time(millisecond),
+    {ok, S} = open(Config, tcp),
+    Request = iolist_to_binary(upgrade_request([?SUBPROTOCOL])),
+    ok = gen_tcp:send(S, binary:part(Request, 0, 40)),
+    assert_socket_survives(tcp, S, 300 div 3),
+    assert_bare_close_after_deadline(tcp, S, Started, 300),
+    close(S).
+
+a_byte_trickle_does_not_renew_the_handshake_deadline(Config) ->
+    Started = erlang:monotonic_time(millisecond),
+    {ok, S} = open(Config, tcp),
+    %% Every byte arrives well inside the 500 ms window, but together they take
+    %% longer than it. A per-read inactivity timer would accept the whole head;
+    %% the one total deadline must close the socket mid-request. Probe after the
+    %% first byte so an implementation that closes every handshake immediately
+    %% cannot pass merely by producing a bare close later in the trickle.
+    Request = iolist_to_binary(upgrade_request([?SUBPROTOCOL])),
+    <<First, Rest/binary>> = Request,
+    ok = gen_tcp:send(S, <<First>>),
+    assert_socket_survives(tcp, S, 500 div 3),
+    trickle(S, Rest),
+    assert_bare_close_after_deadline(tcp, S, Started, 500),
+    close(S).
+
+a_completed_upgrade_survives_the_handshake_deadline(Config) ->
+    {ok, S, ?SUBPROTOCOL} = handshake(Config, [?SUBPROTOCOL]),
+    %% The request-head deadline was 200 ms. Once the terminator arrived it is
+    %% disarmed; the independent auth window still owns this connection.
+    timer:sleep(600),
+    ok = send_text(S, <<"ping">>),
+    ?assertEqual({1, <<"pong">>}, frame_of(recv_frame(S))),
+    close(S).
+
+a_stale_handshake_timeout_is_ignored(Config) ->
+    {ok, S} = open(Config, tcp),
+    Pid = connection_pid(),
+    %% A cancelled/old timer may already be in the mailbox. Only the reference
+    %% currently stored by this connection may expire its handshake.
+    Pid ! {timeout, make_ref(), handshake_timeout},
+    {ok, ?SUBPROTOCOL} = raw_handshake_on(S, tcp, [?SUBPROTOCOL]),
+    ok = send_text(S, <<"ping">>),
+    ?assertEqual({1, <<"pong">>}, frame_of(recv_frame(S))),
+    close(S).
+
+a_wss_connection_with_no_http_bytes_is_closed_at_the_deadline(Config) ->
+    Started = erlang:monotonic_time(millisecond),
+    {ok, S} = open(Config, tls),
+    %% TLS completed, so the HTTP deadline is now armed. Sending no request
+    %% head must release the WSS connection without a WebSocket close frame.
+    assert_socket_survives(tls, S, 300 div 3),
+    assert_bare_close_after_deadline(tls, S, Started, 300),
+    close(S, tls).
+
+a_timed_out_handshake_releases_the_ranch_slot(Config) ->
+    %% One acceptor and one slot keep the second TCP connect in the kernel
+    %% backlog until the silent first connection times out and ranch reaps it.
+    Started = erlang:monotonic_time(millisecond),
+    {ok, Stalled} = open(Config, tcp),
+    assert_socket_survives(tcp, Stalled, 300 div 3),
+    FirstPid = connection_pid(),
+    {ok, Waiting} = open(Config, tcp),
+    assert_bare_close_after_deadline(tcp, Stalled, Started, 300),
+    %% Do not race the replacement process's own request-head deadline: wait
+    %% until ranch has installed it, then prove that this socket can upgrade.
+    wait_until(fun() ->
+                       Procs = ranch:procs(?REF, connections),
+                       Procs =/= [] andalso lists:all(fun(Pid) -> Pid =/= FirstPid end,
+                                                      Procs)
+               end),
+    {ok, ?SUBPROTOCOL} = raw_handshake_on(Waiting, tcp, [?SUBPROTOCOL]),
+    close(Waiting),
+    close(Stalled).
+
 %%%_* Cases: TLS ------------------------------------------------------------
 
 a_wss_connection_authenticates_the_same_way(Config) ->
@@ -611,40 +724,27 @@ handshake(Config, Subprotocols) ->
     handshake(Config, Subprotocols, tcp).
 
 handshake(Config, Subprotocols, Mode) ->
-    Open = case Mode of
-               tcp -> fun() -> gen_tcp:connect({127, 0, 0, 1},
-                                               ?config(port, Config),
-                                               [binary, {active, false},
-                                                {nodelay, true}], 5000) end;
-               tls -> fun() -> ssl:connect("localhost", ?config(port, Config),
-                                           [binary, {active, false},
-                                            {verify, verify_none}], 5000) end
-           end,
-    {ok, S} = Open(),
+    {ok, S} = open(Config, Mode),
     case raw_handshake_on(S, Mode, Subprotocols) of
         {ok, Selected} -> {ok, S, Selected};
         {error, Response} -> {error, Response}
     end.
 
+open(Config, tcp) ->
+    gen_tcp:connect({127, 0, 0, 1}, ?config(port, Config),
+                    [binary, {active, false}, {nodelay, true}], 5000);
+open(Config, tls) ->
+    ssl:connect("localhost", ?config(port, Config),
+                [binary, {active, false}, {verify, verify_none}], 5000).
+
 raw_handshake(Config, Subprotocols) ->
-    {ok, S} = gen_tcp:connect({127, 0, 0, 1}, ?config(port, Config),
-                              [binary, {active, false}], 5000),
+    {ok, S} = open(Config, tcp),
     Result = raw_handshake_on(S, tcp, Subprotocols),
     _ = gen_tcp:close(S),
     Result.
 
 raw_handshake_on(S, Mode, Subprotocols) ->
-    Key = base64:encode(crypto:strong_rand_bytes(16)),
-    ProtoHeader = case Subprotocols of
-                      [] -> <<>>;
-                      _ -> [<<"Sec-WebSocket-Protocol: ">>,
-                            lists:join(<<", ">>, Subprotocols), <<"\r\n">>]
-                  end,
-    Request = [<<"GET /websocket/room1 HTTP/1.1\r\nHost: localhost\r\n"
-                 "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                 "Sec-WebSocket-Key: ">>, Key, <<"\r\n">>,
-               ProtoHeader, <<"Sec-WebSocket-Version: 13\r\n\r\n">>],
-    ok = send_raw(Mode, S, Request),
+    ok = send_raw(Mode, S, upgrade_request(Subprotocols)),
     {ok, Response} = recv_header(Mode, S, <<>>),
     case Response of
         <<"HTTP/1.1 101", _/binary>> ->
@@ -652,6 +752,18 @@ raw_handshake_on(S, Mode, Subprotocols) ->
         _ ->
             {error, Response}
     end.
+
+upgrade_request(Subprotocols) ->
+    Key = base64:encode(crypto:strong_rand_bytes(16)),
+    ProtoHeader = case Subprotocols of
+                      [] -> <<>>;
+                      _ -> [<<"Sec-WebSocket-Protocol: ">>,
+                            lists:join(<<", ">>, Subprotocols), <<"\r\n">>]
+                  end,
+    [<<"GET /websocket/room1 HTTP/1.1\r\nHost: localhost\r\n"
+       "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+       "Sec-WebSocket-Key: ">>, Key, <<"\r\n">>,
+     ProtoHeader, <<"Sec-WebSocket-Version: 13\r\n\r\n">>].
 
 response_subprotocol(Response) ->
     Lower = string:lowercase(Response),
@@ -687,10 +799,64 @@ deep_array(0, Acc) -> <<Acc/binary, "]">>;
 deep_array(N, Acc) -> deep_array(N - 1, <<Acc/binary, "[">>).
 
 close(S) ->
+    close(S, tcp).
+
+close(S, tcp) ->
     try gen_tcp:send(S, ws_frame:encode(8, ws_frame:close_payload(1000, <<>>), true))
     catch _:_ -> ok end,
     try gen_tcp:close(S) catch _:_ -> ok end,
+    ok;
+close(S, tls) ->
+    try ssl:send(S, ws_frame:encode(8, ws_frame:close_payload(1000, <<>>), true))
+    catch _:_ -> ok end,
+    try ssl:close(S) catch _:_ -> ok end,
     ok.
+
+connection_pid() ->
+    wait_until(fun() -> length(ranch:procs(?REF, connections)) =:= 1 end),
+    [Pid] = ranch:procs(?REF, connections),
+    Pid.
+
+trickle(_S, <<>>) ->
+    %% If every byte was accepted, the server either renewed the deadline or
+    %% completed the Upgrade; the caller's eventual-close assertion must fail.
+    ok;
+trickle(S, <<Byte, Rest/binary>>) ->
+    case gen_tcp:send(S, <<Byte>>) of
+        ok ->
+            timer:sleep(25),
+            trickle(S, Rest);
+        {error, _} ->
+            %% The caller still verifies a bare close, its timing, and that no
+            %% HTTP response or WebSocket close frame preceded it.
+            ok
+    end.
+
+assert_socket_survives(Mode, S, SurvivalMs) ->
+    case recv_raw(Mode, S, SurvivalMs) of
+        {error, timeout} ->
+            %% The passive socket is still owned by this process and usable: the
+            %% caller immediately performs the eventual-close read on it.
+            ok;
+        Other ->
+            exit({expected_handshake_survival, SurvivalMs, Other})
+    end.
+
+assert_bare_close_after_deadline(Mode, S, Started, DeadlineMs) ->
+    assert_bare_close(Mode, S, ?HANDSHAKE_CLOSE_BUDGET_MS),
+    ElapsedMs = erlang:monotonic_time(millisecond) - Started,
+    ?assert(ElapsedMs >= DeadlineMs).
+
+assert_bare_close(Mode, S, Timeout) ->
+    case recv_raw(Mode, S, Timeout) of
+        {error, closed} -> ok;
+        {error, econnreset} -> ok;
+        {ok, Bytes} -> exit({expected_bare_close, Bytes});
+        Other -> exit({expected_bare_close, Other})
+    end.
+
+recv_raw(tcp, S, Timeout) -> gen_tcp:recv(S, 0, Timeout);
+recv_raw(tls, S, Timeout) -> ssl:recv(S, 0, Timeout).
 
 drain_until_closed(S) ->
     case gen_tcp:recv(S, 0, ?POLL_BUDGET_MS) of

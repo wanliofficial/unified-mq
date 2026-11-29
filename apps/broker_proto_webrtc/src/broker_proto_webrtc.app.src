@@ -24,6 +24,8 @@
         %% ADR-028: the signaling face is process-direct, so this is the ONLY
         %% thing this app negotiates with the kernel.
         {subprotocols, [<<"webrtc.v1">>]},
+        %% Total pre-Upgrade read window; partial bytes do not renew it.
+        {handshake_read_timeout_ms, 5000},
         %% R-C1 / R-T4. The upstream default (300 ms) is a bug-for-compatibility
         %% value that no real client can meet; this app ships 5000 ms instead.
         %% validate/0 only requires a positive value -- it does not enforce a

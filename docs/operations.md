@@ -396,6 +396,7 @@ ok = logger:add_handler(default, logger_std_h,
   {listeners,       []},              %% 空 = 不监听；要开就填一条 spec（示例端口 8084）
   {require_auth,    true},            %% 本 app 自己的开关，不是 broker_security.require_auth
   {subprotocols,    [<<"webrtc.v1">>]},
+  {handshake_read_timeout_ms, 5000},  %% Upgrade 前 HTTP 请求头总读窗口；超时直接关 socket，无 WS close 帧
   {auth_timeout_ms, 5000},            %% 握手完成后必须在此窗口内认证，超时 close 1008
   {idle_timeout_ms, 60000},           %% 已认证后空闲窗口，超时 close 1001；infinity = 不起计时器
   {binary_frames,   reject},          %% reject -> close 1003；ignore -> 丢帧并保持连接
@@ -427,6 +428,7 @@ listener spec 形状：`#{port => 8084, ip => {127,0,0,1}, num_acceptors => 10, 
 
 - 连不上：先确认 `listeners` 非空且端口未被占用（`eaddrinuse` 会让整个 app 起不来，与其它 ranch listener 一致）。
 - 升级被拒（400）：客户端没带 `Sec-WebSocket-Protocol: webrtc.v1`，或带了白名单外的值；或路径不是 `/websocket/<room>` 两段。
+- Upgrade 请求头被无 close 帧地断开：`handshake_read_timeout_ms`（默认 `5000` ms）总窗口已从 TCP/TLS 握手完成后开始计时；部分字节或逐字节慢发不会续期，完整 `\r\n\r\n` 到达才撤销。超时只关底层 socket，Ranch 连接槽随连接进程正常退出释放。
 - 握手成功后立刻断开（close 1008）：`auth_timeout_ms` 内没有发 `authenticate`，或发了别的帧；也可能是 join 被 ACL 拒（回的是 `unauthorized` 而不是 `invalid_message`）。
 - 认证一直 `{"event":"unauthorized"}`：`broker_security.users` 里没有该用户名/密码对，**连接会保持**可以重试；看看是不是把 `broker_security.require_auth` 当成了本 app 的开关。
 - 回 `{"event":"invalid_message"}`：`to` 指向的 `peer_id` 不在本房间、`to` 为空、缺 `event`、relay 被 ACL 拒，或房间已满（close 1008）——都是连接层拒绝，不是崩溃；连接保持可用（房间满与 join 被拒除外）。

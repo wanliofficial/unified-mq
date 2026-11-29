@@ -83,8 +83,15 @@ positive(_) -> {error, not_positive}.
 
 check_timeouts() ->
     case auth_timeout_ms() > 0 of
-        true -> check_idle();
+        true -> check_handshake_read();
         false -> {error, {invalid_auth_timeout_ms, auth_timeout_ms()}}
+    end.
+
+check_handshake_read() ->
+    case handshake_read_timeout_ms() of
+        Ms when is_integer(Ms), Ms > 0 -> check_idle();
+        _ -> {error, {invalid_handshake_read_timeout_ms,
+                      handshake_read_timeout_ms()}}
     end.
 
 check_idle() ->
@@ -139,6 +146,9 @@ listeners() ->
 
 auth_timeout_ms() ->
     application:get_env(broker_proto_webrtc, auth_timeout_ms, 5000).
+
+handshake_read_timeout_ms() ->
+    application:get_env(broker_proto_webrtc, handshake_read_timeout_ms, 5000).
 
 idle_timeout_ms() ->
     application:get_env(broker_proto_webrtc, idle_timeout_ms, 60000).
