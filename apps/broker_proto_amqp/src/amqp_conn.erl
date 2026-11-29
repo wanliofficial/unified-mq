@@ -159,7 +159,7 @@ handle_info({amqp_queue_deleted, Channel, Tag, Registration}, St) ->
                     St0 = clear_no_local(Channel, Tag, St),
                     St1 = St0#st{channels = (St0#st.channels)#{Channel => Ch1},
                                 deleted_refs = (St#st.deleted_refs)#{Queue => Generation}},
-                    {noreply, send_method(Channel, 60, 31, Args, St1)};
+                    {noreply, send_method(Channel, 60, 30, Args, St1)};
                 error ->
                     {noreply, St}
             end;
@@ -1616,7 +1616,7 @@ cancel_queue_consumers(Queue, St) ->
                                                              (ChAcc#st.deleted_refs)#{Q => Generation}}),
                         put_ch(Channel, Ch1#ch{consumers = maps:remove(Tag,
                                                                         Consumers)},
-                               send_method(Channel, 60, 31, Args, ChAcc1));
+                               send_method(Channel, 60, 30, Args, ChAcc1));
                    (_Tag, _Consumer, ChAcc) -> ChAcc
                 end, Acc, Consumers)
       end, St, St#st.channels).

@@ -889,15 +889,23 @@ func topologyFlags() (string, error) {
 	if err := chC.ExchangeDeclare(internal, "direct", false, false, true, false, nil); err != nil {
 		return "", fmt.Errorf("declare internal exchange: %w", err)
 	}
-	if err := publish(chC, internal, "key", "blocked"); err == nil {
-		return "", errors.New("direct publish to internal exchange succeeded")
+	closed := chC.NotifyClose(make(chan *amqp.Error, 1))
+	_ = publish(chC, internal, "key", "blocked")
+	select {
+	case closeErr := <-closed:
+		var ae *amqp.Error
+		if closeErr == nil || !errors.As(closeErr, &ae) || ae.Code != 403 {
+			return "", fmt.Errorf("internal publish close: %v", closeErr)
+		}
+	case <-time.After(5 * time.Second):
+		return "", errors.New("timeout waiting for internal exchange rejection")
 	}
 
 	if err := chA.Cancel("owner", false); err != nil {
 		return "", fmt.Errorf("cancel: %w", err)
 	}
 	_ = msgs
-	if err := waitQueueAbsent(b, queue); err != nil {
+	if err := waitQueueAbsent(b, queue, false); err != nil {
 		return "", err
 	}
 	return `{"global_consumers":true,"if_unused":true,"equivalence":true,"auto_delete":true}`, nil
@@ -946,7 +954,7 @@ func exclusiveTopology() (string, error) {
 	if err := owner.Close(); err != nil {
 		return "", fmt.Errorf("close owner: %w", err)
 	}
-	if err := waitQueueAbsent(other, queue); err != nil {
+	if err := waitQueueAbsent(other, queue, true); err != nil {
 		return "", err
 	}
 	return `{"queue_owner":true,"consume_exclusive":true,"connection_cleanup":true}`, nil
@@ -1000,7 +1008,7 @@ func queueDeleteCancelsConsumer() (string, error) {
 			return "", errors.New("queue deletion closed the consumer channel")
 		}
 	}
-	if err := waitQueueAbsent(consumer, queue); err != nil {
+	if err := waitQueueAbsent(consumer, queue, false); err != nil {
 		return "", err
 	}
 	return `{"basic_cancel":true,"consumer_channel":"open"}`, nil
@@ -1095,7 +1103,7 @@ func noLocal() (string, error) {
 	return `{"same_connection":"suppressed","other_connection":"delivered","redelivered":false}`, nil
 }
 
-func waitQueueAbsent(conn *amqp.Connection, name string) error {
+func waitQueueAbsent(conn *amqp.Connection, name string, allowInaccessible bool) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		ch, err := conn.Channel()
@@ -1106,10 +1114,15 @@ func waitQueueAbsent(conn *amqp.Connection, name string) error {
 		_ = ch.Close()
 		if err != nil {
 			var ae *amqp.Error
-			if !errors.As(err, &ae) || ae.Code != 404 {
+			if !errors.As(err, &ae) {
+				return fmt.Errorf("passive declare: %w", err)
+			}
+			if ae.Code == 404 {
+				return nil
+			}
+			if !allowInaccessible || ae.Code != 403 {
 				return fmt.Errorf("queue %q still exists or is inaccessible: %w", name, err)
 			}
-			return nil
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

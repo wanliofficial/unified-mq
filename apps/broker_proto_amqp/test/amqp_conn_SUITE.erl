@@ -1597,7 +1597,7 @@ stale_consumer_cannot_rejoin_recreated_queue(Config) ->
         {ok, _} = append_amqp_record(P, Queue, <<"t0">>, <<"old">>),
         C2 = queue_delete(C1, 1, Queue),
         {_, C3} = declare_queue(C2, 1, Queue),
-        {1, 60, 31, _, R2} = recv_method(R1),
+        {1, 60, 30, _, R2} = recv_method(R1),
         %% A get on the surviving connection must not re-join the recreated
         %% queue or drain either its inherited old record or a later new one.
         {1, 60, 72, <<0>>, R2} = basic_get(R2, 1, Queue),
@@ -1632,8 +1632,8 @@ queue_delete_cancels_consumers_before_recreation(Config) ->
     {_, R2} = consume(R1, 1, Queue, <<"remote-consumer">>, true),
     C5b = open_channel(C5, 2),
     C6 = queue_delete(C5b, 2, Queue),
-    {1, 60, 31, _, C7} = recv_method(C6),
-    {1, 60, 31, _, R3} = recv_method(R2),
+    {1, 60, 30, _, C7} = recv_method(C6),
+    {1, 60, 30, _, R3} = recv_method(R2),
     C8 = open_channel(C7, 3),
     {_, C9} = declare_queue(C8, 3, Queue),
     %% queue.delete deliberately does not remove shared-WAL records (RQ-12).
@@ -1801,7 +1801,7 @@ queue_delete_notifies_another_connection(Config) ->
     {_, R1} = consume(R0, 1, Queue, <<"remote-tag">>, true),
     C1b = open_channel(C1, 2),
     C2 = queue_delete(C1b, 2, Queue),
-    {1, 60, 31, RemoteArgs, R2} = recv_method(R1),
+    {1, 60, 30, RemoteArgs, R2} = recv_method(R1),
     {RemoteTag, _} = amqp_codec:get_shortstr(RemoteArgs),
     ?assertEqual(<<"remote-tag">>, RemoteTag),
     close(C2),
