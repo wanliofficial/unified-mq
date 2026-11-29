@@ -17,7 +17,7 @@
 | MQTT | 1 | Eclipse Paho / mosquitto_pub-sub | Python / CLI | paho-mqtt 2.x / mosquitto 2.1.2 | ✅（**T15 + S2-C**：10/10 用例） | QoS0/1/2、Retain、Will 已实现并实测；MQTT 5.0 语义在 S2.5 补；逐条限制见本文 §4 |
 | WebSocket | 2 | Python `websocket-client`（应用层帧为 Broker 自有 JSON/二进制） | Python | websocket-client 1.7.0 | ✅（**S5-WS：10/10 用例**） | 传输层用 `websocket-client`，应用层帧由 S5 设计，见 §4.5 |
 | NATS | 3 | `nats.go` / `nats.js` | Go / JS | nats.go v1.48.0 | ✅（**S5-NATS：11/11 用例**） | core NATS：Pub/Sub、Queue Group、Request/Reply、wildcard、auth、HPUB/HMSG headers；JetStream MVP（Stream/托管发布/Pull Consumer/ACK），见 §4.6 |
-| AMQP | 4 | Qpid Proton / amqp091 | Python / Java / Go | amqp091-go v1.10.0 | ✅（**S5-AMQP：13/13 用例**；2026-11-17 整改后复跑 PASS） | AMQP 0-9-1 子集：direct/fanout/topic、queue 生命周期、publish/consume/ack/nack、publisher confirm、mandatory→basic.return、属性往返；见 §4.7 |
+| AMQP | 4 | Qpid Proton / amqp091 | Python / Java / Go | amqp091-go v1.10.0 | ✅（**S5-AMQP 基线 13/13；当前 15/15 用例 PASS**） | AMQP 0-9-1 子集：direct/fanout/topic、queue 生命周期、publish/consume/ack/nack、publisher confirm、mandatory→basic.return、属性往返；见 §4.7 |
 | Kafka | 5 | `kafka-clients` / `librdkafka` | Java / C | kafka-clients 3.7.1 | ✅（**S5-Kafka：12/12 用例**） | Produce/Fetch/Metadata/ListOffsets、经典消费组、OffsetCommit/Fetch、RecordBatch v2；单节点协调器、offset 内存态、无压缩/事务/Admin API，见 §4.8 |
 | Pulsar | 6 | **官方 Pulsar Java Client** | Java | pulsar-client 3.3.1 | ✅（**S5-Pulsar：8/8 用例**） | 官方 Java Client 实测：produce/consume、properties、key、batch、ack/redelivery、seek、unsubscribe、producer name；无 BookKeeper/事务/压缩/Key_Shared，见 §4.9 |
 | MQTT over WebSocket | S8-B | `paho-mqtt`（`transport="websockets"`） | Python | paho-mqtt 2.1.0 | ✅（**S8-B：8/8 用例** +1 raw framing 探针单列） | 同一 `mqtt_conn_fsm`，RFC 6455 binary 帧；子协议 `mqtt`/`mqttv3.1`/`mqttv3.1.1` 硬门槛，见 §4.13 |
@@ -51,9 +51,9 @@ S5 为每个协议交付「一份独立测试套件 + 能力矩阵的一行」�
 | MQTT-SN | 已支持（S8-C） | MQTT-SN 1.2 over UDP（默认 1884）：全部 27 种报文、QoS −1/0/1/2、Retain、Will（CONNECT 标记 → WILLTOPICREQ/WILLTOPIC/WILLMSGREQ/WILLMSG，含 `WILLTOPICUPD`/`WILLMSGUPD`；**Will Delay Interval** v1.2 §5.4.4：异常断连后延迟 N 秒再发、窗口内重连取消）、三种 TopicIdType（预定义 / 每客户端 normal 双向 REGISTER / 两字符 short）、休眠与 `PINGREQ(client_id)` 唤醒、SEARCHGW/ADVERTISE 网关发现、keepalive 1.5×/2× | 明文 UDP（`transport => udp`，默认）+ **DTLS-PSK（`transport => dtls`，SN-01 已落地：身份即认证，users 为空拒绝启动）**；QoS 0 在休眠期间丢弃；无串口桥 / 转发器（Forwarder Encapsulation）不实现；CONNECT 无凭据字段，`require_auth` 配 `mqtt_sn` 时拒绝启动；**ACL（`authorize/2`）**（2026-11-27）：会话内发布/订阅判定 + 无会话 QoS −1 发布同样过 ACL（`deny` 姿态丢弃）；明文 UDP 仅 `deny` 姿态拒匿名 datagram、DTLS（SN-01）身份即 principal 真正生效（见 §4.11）；CONNECT 无凭据字段，`require_auth` 配 `mqtt_sn` 时拒绝启动；延迟 Will 不跨 broker 重启、扫描秒级精度（见 §4.11、`docs/security.md` §2.2） | `apps/broker_proto_mqtt_sn/test/`、`test/protocol-compatibility/mqtt_sn/` |
 | MQTT over QUIC | 已支持（S8-D） | MQTT over QUIC（OASIS TC《Single Stream Mode》CN Draft 3）over UDP（默认 14567）：同一份 `mqtt_conn_fsm`，因此 QoS0/1/2、Retain、Will、持久会话、MQTT 5.0 properties 与 1883 完全一致；ALPN 固定 `mqtt`；一条客户端发起的双向流承载整条 MQTT 连接；流关闭 ≠ 连接关闭（同连接新流 = 新会话）；强制 TLS 1.3 | 无 0-RTT early data；无多流（EMQX 私有扩展）；无运行期流信用补充（`max_streams_per_conn` 建连时给足）；默认不监听（无证书即拒绝启动）；只有 `rebar3 as quic` 构建才带 NIF；见 §4.12 | `apps/broker_proto_mqtt_quic/test/`、`test/protocol-compatibility/mqtt_quic/` |
 | NATS | 已支持 | core NATS：PUB/SUB/UNSUB、subject wildcard（`*`/`>`）、Queue Group、Request/Reply、INFO/CONNECT/PING/PONG、auth、HPUB/HMSG headers（`ce-*`）；JetStream MVP：Stream CRUD/托管发布 PubAck/Durable Pull Consumer/`MSG.NEXT` 拉取/`+ACK`/`-NAK` 重投/元数据持久化（见 §4.6） | push 消费者、Dedup、`STREAM.MSG.GET/DIRECT`、KV/Object Store、镜像/源等不在 MVP（见 §4.6 边界）；无集群路由 | `apps/broker_proto_nats/test/`、`test/protocol-compatibility/nats/` |
-| AMQP | 支持子集 | AMQP 0-9-1：direct/fanout/topic exchange、queue declare/bind/consume、publish、ack/nack、basic properties 全量往返、publisher confirm、mandatory→basic.return、协议错误可见（540/503/406/404） | 事务显式 540 拒绝、无流控 tuning（heartbeat 0）、无 headers exchange 路由、无 AMQP 1.0；见 §4.7 | `apps/broker_proto_amqp/test/`、`test/protocol-compatibility/amqp/` |
-| Kafka | 支持子集 | Produce 8 / Fetch 11 / ListOffsets 5 / Metadata 8 / OffsetCommit 7 / OffsetFetch 5 / FindCoordinator 2 / JoinGroup 5 / Heartbeat 3 / LeaveGroup 3 / SyncGroup 3 / InitProducerId 0；RecordBatch v2（无压缩）；经典消费组 | 单节点协调器、offset 内存态、无压缩/事务/幂等/Admin API；见 §4.8 | `apps/broker_proto_kafka/test/`、`test/protocol-compatibility/kafka/` |
-| Pulsar | 支持子集 | 官方 Java Client 路径：Connect、Lookup、PartitionedMetadata、Producer、Send（单条+batch）、Subscribe、Flow、Ack、Seek、Unsubscribe、Ping、GetLastMessageId；properties/key/event_time/sequence_id；CONNECT 凭据（`token` / SASL PLAIN，走统一身份表） | 无 BookKeeper/ledger（ADR-006）、无事务/压缩/Key_Shared/schema；TLS 由 S6 统一覆盖；订阅游标内存态；未配 `require_auth` 时匿名连接按部署默认租户运行、全部写入分区 0；见 §4.9 | `apps/broker_proto_pulsar/test/`、`test/protocol-compatibility/pulsar/` |
+| AMQP | 支持子集 | AMQP 0-9-1：direct/fanout/topic exchange、queue declare/bind/purge/delete、consume/basic.get、publish、ack/nack、basic properties 全量往返、publisher confirm、mandatory→basic.return、ACL 与队列租户隔离、协议错误可见（540/503/406/404） | 事务显式 540 拒绝、无流控 tuning（heartbeat 0）、无 headers exchange 路由、无 AMQP 1.0；拓扑瞬态；`queue.delete` 不删除底层 WAL 记录（RQ-12）；见 §4.7 | `apps/broker_proto_amqp/test/`、`test/protocol-compatibility/amqp/` |
+| Kafka | 支持子集 | Produce 8 / Fetch 11 / ListOffsets 5 / Metadata 8 / OffsetCommit 7 / OffsetFetch 5 / FindCoordinator 2 / JoinGroup 5 / Heartbeat 3 / LeaveGroup 3 / SyncGroup 3 / InitProducerId 0；RecordBatch v2（无压缩）；经典消费组；destination 相对共享逻辑 offset + 读侧租户过滤与消费 ACL；group/offset 状态按租户隔离 | 单节点协调器、offset 内存态、无压缩/事务/幂等/Admin API；共享水位/活动信息不隔离；见 §4.8 | `apps/broker_proto_kafka/test/`、`test/protocol-compatibility/kafka/` |
+| Pulsar | 支持子集 | 官方 Java Client 路径：Connect、Lookup、PartitionedMetadata、Producer、Send（单条+batch）、Subscribe、Flow、Ack、Seek、Unsubscribe、Ping、GetLastMessageId；properties/key/event_time/sequence_id；CONNECT 凭据（`token` / SASL PLAIN，走统一身份表）；租户私有订阅注册表 + 读侧租户过滤与消费 ACL | 无 BookKeeper/ledger（ADR-006）、无事务/压缩/Key_Shared/schema；TLS 由 S6 统一覆盖；订阅游标内存态；未配 `require_auth` 时匿名连接按部署默认租户运行、全部写入分区 0；见 §4.9 | `apps/broker_proto_pulsar/test/`、`test/protocol-compatibility/pulsar/` |
 | A2A（1.0.0 JSON-RPC + SSE） | 支持子集（S9-A~S9-C，**Broker 作网关**） | JSON-RPC 2.0 传输绑定：`SendMessage`（含 `task_auto_complete` 内建 echo 执行器）、`GetTask`、`ListTasks`、`message/send` 别名；Task 状态机（SUBMITTED→WORKING→COMPLETED / FAILED / CANCELED / REJECTED / INPUT_REQUIRED）+ 事件溯源 + boot 全量重放（无 checkpoint）；Agent Card 发现（`/.well-known/agent-card.json`、`/agents/<id>`，按 tenant 隔离）；SSE 任务事件流（ack-first + 增量 + 优雅关流）；出站 Push Notification（HMAC-SHA256 签名 + SSRF 防护 + 防重放 + DLQ） | 单节点（跨节点 Task 访问无重定向/代理）；全量重放是可扩展性上界；无 JWT/JWKS/OAuth AS（`securitySchemes` 只声明外部 scheme，card 无签名，push 密钥在 env 非 KMS）；失败路径计数器未加（S9-F 定稿不加，见 `docs/security.md` §12.1 第 17 条）；`/agents` 是项目私有接口；默认 `listeners => []`；见 §4.14/§4.15/§4.16/§4.19 | `apps/broker_proto_a2a/test/`、`test/protocol-compatibility/a2a/`（S9-F 官方 SDK 证据在 `test/protocol-compatibility/s9f/a2a/`） |
 | MCP（Streamable HTTP + stdio） | 支持子集（S9-D，**Broker 作网关**） | MCP `2026-07-28`：无状态逐请求（无 `initialize`/会话/`Mcp-Session-Id`）；`server/discover` 本地回答；`subscriptions/listen` 长活流（ack-first + 通知 + 心跳 + 优雅关流）；`tools`/`resources`/`prompts`/`completions` 原语**透传**到 `$mcp/<method>` 并取回结果（含 `notifications/progress`）；POST 单端点 `application/json`/`text/event-stream`；stdio 前端（newline 成帧、子进程订阅、`notifications/cancelled`）；HTTP 头门禁 `Origin`/`Accept`/`MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` | 不解释/不执行工具语义（R-B1）、无 `sampling`/`elicitation`（-32601）、无 GET 流/`Last-Event-ID`/会话续传、无 `Mcp-Param-*` 强制校验、SSE 无 pending-bytes 上限、stdio 不做认证（进程即凭据）且 stdout 纯净性由部署 logger 配置保证、跨节点 reply 不支持；见 §4.17 | `apps/broker_proto_mcp/test/`、`test/protocol-compatibility/mcp/`（S9-F 官方 SDK 证据在 `test/protocol-compatibility/s9f/mcp/`） |
 | ACP（v1，stdio） | 支持子集（S9-E，**Broker 作 Client**） | ACP v1：Broker 作 **Client**、agent 是本地子进程；`initialize`/`session/new`/`session/prompt` 由 Broker 主动发起；`session/request_permission` 是唯一实现的 Client 回调（默认拒绝 + allowlist + 超时 + 每次审计）；`session/cancel` 转发；`session/update` 折叠为 turn 投影写 `$acp/session/<id>`（含 `stopReason`）；prompt 经 `$acp/in/<agent>` 异步回读；`protocolVersion` 只接受 1 | **仅 stdio**（无 HTTP/WS listener、无 `listeners`）、无远程建连、无 `session/load`/`resume`/`list`/`authenticate`、`fs/*`/`terminal/*`/`elicitation/*` 全回 `-32601`（保持会话）、`clientCapabilities={}`、stdio 不做认证（进程即凭据）、跨节点 reply 不支持；见 §4.18 | `apps/broker_proto_acp/test/`、`test/protocol-compatibility/acp/`（S9-F 官方 SDK 证据在 `test/protocol-compatibility/s9f/acp/`） |
@@ -402,43 +402,43 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 - 握手：协议头 `AMQP 0 0 9 1` → `connection.start`（0/9 + server-properties + `PLAIN` + `en_US`）→ `start-ok` → `tune`（channel-max 2047、frame-max 131072、heartbeat 0）→ `tune-ok` → `open` → `open-ok`；`connection.close` → `close-ok`。
 - 通道：`channel.open`/`open-ok`、`channel.close`/`close-ok`（服务端错误以 `channel.close` 回复并关闭该通道，不影响连接）。
 - 交换机：`exchange.declare`/`delete`，类型 `direct` / `fanout` / `topic`；`headers` 声明接受但不参与路由。
-- 队列：`queue.declare`（含服务端生成名 `amq.gen-*`；`passive` 声明不存在队列返回 404）、`bind`/`unbind`、`purge`、`delete`。
+- 队列：`queue.declare`（含服务端生成名 `amq.gen-*`；`passive` 声明不存在队列返回 404）、`bind`/`unbind`、`purge`、`delete`。队列拓扑记录声明者租户；跨租户 redeclare/access/delete 分别返回 tenant conflict / 403，发布 fanout 在落盘前预判全部目标队列，任一越权即整条拒绝。`queue.purge` 通过队列自有 cursor 持久化删除 ready 消息，保留未 ack 投递与 delivery-tag，不重排逻辑 offset；成功回复前 cursor 状态已落盘。
 - 发布/消费：`basic.publish`（方法 + content header + body 分帧；`mandatory` 不可路由时回 **`basic.return` 312 NO_ROUTE** + 原内容，`immediate` 回通道 540）、`basic.qos`（prefetch 限流）、`basic.consume`/`cancel`、`basic.deliver`、`basic.ack`/`nack`/`reject`（`requeue` 走 `release`，重新投递且 **redelivered=1**）、`basic.recover`（重投本通道全部未 ack 投递，redelivered=1）。
 - publisher confirm（2026-11-17 整改）：`confirm.select` 回 `select-ok`；此后每条发布在 fsync 成功后回 `basic.ack`（tag 从 1 递增）、入库失败回 `basic.nack`；unroutable 的 mandatory 消息先 return 再 ack。
 - 事务：`tx.select/commit/rollback` **明确拒绝**（通道 540 NOT_IMPLEMENTED），不再静默丢弃（静默忽略 = 假装成功，违反 §4.2 对未实现方法的处理）。
 - basic properties（2026-11-17 整改）：发布侧全量属性（`content-type`、`content-encoding`、`delivery-mode`、`priority`、`correlation-id`、`reply-to`、`expiration`、`message-id`、`timestamp`、`type`、`user-id`、`app-id`、`headers`）经 `proto_meta` 的 `amqp_props` 保留，投递时原样写回 content header（RPC 的最低条件）。字段表支持全部 0-9-1 类型 `t b B s u I i l f d D S x A T F V`；未知类型字节按帧错误关闭连接（503），不再错位解析。
 - 错误可见性（2026-11-17 整改）：未知 method = 通道 540（channel 0 = 连接 503），带 class-id/method-id；未知 delivery-tag 的 ack/nack/reject = 通道 406；未知 consumer tag 的 cancel = 通道 404；认证失败的 `connection.close` 用 **short 403** + shortstr + class/method id（此前把 code 编成 shortstr 字符串，真实客户端直接解码失败）；未解析帧 = 连接 503。`connection.start` 宣告 `server-properties.capabilities`（只列已实现：`publisher_confirms`、`basic.nack`、`authentication_failure_close`）。
-- 路由：queue 映射 destination `amqp/<queue>`，消费者用 `shared` 订阅（`join(shared, Queue, ...)` + claim/read/ack），同一队列的多个消费者获得竞争消费语义（每条消息恰好一个成员）。消费组以 `anchor => earliest` 诞生（RQ-01，2026-11-17）：先发布、后加入的消费者按入队顺序读完全部积压；`broker_subscription:join/7` 的新选项只影响实体诞生时的锚，MQTT `$share`/NATS queue group/exclusive 订阅保持 tail 锚不变。
-- `basic.get`（RQ-09，2026-11-17 随 RQ-01 解锁）：claim 一条就绪消息回 `get-ok`（delivery-tag 进入通道 unacked，可 ack），队列空回 `get-empty`；缺失队列 404。message-count 暂报 0。
-- 手动 ack：`delivery-tag` → `{Ref, PartitionId, Offset}` 映射；未 ack 的投递在连接断开时 `release` 回池；`nack(requeue=true)`/`reject(requeue=true)` 立即释放并重新投递。
+- 路由：queue 映射 destination `amqp/<queue>`，消费者用 `shared` 订阅（`join(shared, Queue, ...)` + claim/read/ack），同一队列的多个消费者获得竞争消费语义（每条消息恰好一个成员）。消费组以 `anchor => earliest` 诞生（RQ-01，2026-11-17）：先发布、后加入的消费者按入队顺序读完全部积压；`broker_subscription:join/7` 的新选项只影响实体诞生时的锚，MQTT `$share`/NATS queue group/exclusive 订阅保持 tail 锚不变。扫描按 destination 与 tenant 复合过滤，异租户记录只推进当前队列 cursor，绝不投递。
+- `basic.get`（RQ-09，2026-11-17 随 RQ-01 解锁）：claim 一条就绪消息回 `get-ok`（delivery-tag 进入通道 unacked，可 ack），队列空回 `get-empty`；缺失队列 404。`get-ok` 使用标准字段顺序 delivery-tag/redelivered/exchange/routing-key/message-count，不包含 queue 字段；message-count 暂报 0。
+- 手动 ack：`delivery-tag` → `{Ref, PartitionId, Offset, Generation}` 映射；队列删除/重建后旧代 consumer 与 delivery-tag 失效，不能读写新队列。未 ack 的投递在连接断开时 `release` 回池；`nack(requeue=true)`/`reject(requeue=true)` 立即释放并重新投递。
 
 **能力矩阵行**（追加进 §2 末尾）：
 
 ```
-| AMQP | 部分支持 | AMQP 0-9-1 子集：connection/channel 握手、`start-ok` 的 SASL/PLAIN 凭据（走统一身份表）+ capabilities 宣告、direct/fanout/topic exchange、queue declare/bind/unbind/purge/delete、basic.qos/consume/cancel/publish/deliver/ack/nack/reject/recover、**publisher confirm**、**mandatory→basic.return**、**basic properties 全量往返**、字段表全类型、prefetch 限流、多通道隔离、协议错误可见（540/503/406/404）、**ACL（`broker_security:authorize/2`）**（2026-11-27）：认证后发布在 `publish/8` 对全部绑定队列的 `amqp/<queue>` 目的地先预判再落盘（任一被拒即整条拒绝、不半写、回通道级 403 `ACCESS_REFUSED`），订阅在 `basic.consume` 的 join 前判定（拒绝 403、不注册 consumer） | `basic.get` 回 get-empty（积压读取受"消费者加入前消息不回放"限制约束）；事务显式 540 拒绝（不假装支持）；无 headers exchange 路由；拓扑瞬态（重启不保留 exchange/queue/binding）；redelivered 位连接内跟踪（跨连接不携带）；heartbeat 固定 0（接受对端心跳帧但不检测）；未配 `require_auth` 时匿名连接按部署默认租户运行 | apps/broker_proto_amqp/test/、test/protocol-compatibility/amqp/ |
+| AMQP | 部分支持 | AMQP 0-9-1 子集：connection/channel 握手、`start-ok` 的 SASL/PLAIN 凭据（走统一身份表）+ capabilities 宣告、direct/fanout/topic exchange、queue declare/bind/unbind/purge/delete、basic.qos/consume/cancel/publish/deliver/ack/nack/reject/recover/basic.get、**publisher confirm**、**mandatory→basic.return**、**basic properties 全量往返**、字段表全类型、prefetch 限流、多通道隔离、协议错误可见（540/503/406/404）、**ACL 与队列租户隔离**：发布在落盘前预判全部绑定队列，订阅/get/purge/delete 按声明者租户与 ACL 判定；purge 持久化队列 cursor 并保留在途投递 | 事务显式 540 拒绝（不假装支持）；无 headers exchange 路由；拓扑瞬态（重启不保留 exchange/queue/binding）；`queue.delete` 不删除底层 WAL 记录（RQ-12）；redelivered 位连接内跟踪（跨连接不携带）；heartbeat 固定 0（接受对端心跳帧但不检测）；未配 `require_auth` 时匿名连接按部署默认租户运行 | apps/broker_proto_amqp/test/、test/protocol-compatibility/amqp/ |
 ```
 
 **已知限制（协议对端可观察，不是内部 TODO）**：
 
 1. **拓扑瞬态**：exchange/queue/binding 存在 `amqp_topo` 的 ETS 中，broker 重启即丢失；消息体本身仍 fsync 到 `broker_queue`。v1 不承诺 durable queue 的元数据恢复（重启后 exchange/queue 需重新声明）。
-
+2. **`queue.delete` 不删除底层 WAL 记录**（RQ-12）：删除会清理队列 cursor 与拓扑；同名队列重建后从 `earliest` 开始，旧记录仍可能被读取，需对新 cursor 执行 purge。
 3. **事务显式拒绝**：`tx.select/commit/rollback` 回通道 540 NOT_IMPLEMENTED——不静默忽略（那等于假装成功）。
 4. **headers exchange 不路由**：可声明，但不会按 headers 匹配投递。
-6. **redelivered 位连接内跟踪**：nack(requeue)/recover/消费者掉线释放后的重投，本连接内 redelivered=1；换连接消费时无法携带（需要队列级投递计数，随 RQ-01/RQ-02 里程碑落地）。
+5. **redelivered 位连接内跟踪**：nack(requeue)/recover/消费者掉线释放后的重投，本连接内 redelivered=1；换连接消费时无法携带（需要队列级投递计数，随 RQ-01/RQ-02 里程碑落地）。
 6. **heartbeat 固定 0**：tune 提案 heartbeat=0，接受对端心跳帧但不做死链检测（§2.3.7 允许 0 = 双方关闭检测）；客户端 tune-ok 提案非 0 值当前被忽略。
 
 **真实第三方客户端证据**（Gate S5「真实第三方客户端集成测试，无自编客户端互测」）：
 
-- 套件在 `test/protocol-compatibility/amqp/`，用 **`github.com/rabbitmq/amqp091-go` v1.10.0**（S0.4 客户端矩阵指定的 AMQP 0-9-1 客户端）驱动真实的 `erl -noshell -s amqp_broker_boot run` broker 节点（ranch 临时端口、`port=>0`、WAL 后端、ext4 数据目录，启动路径与 `amqp_conn_SUITE init_per_testcase` 一致）。Go 程序只调用 `amqp.Dial` / `Channel` / `ExchangeDeclare` / `QueueDeclare` / `QueueBind` / `Consume` / `Publish` / `Ack` / `Nack` / `Qos`，不手写线协议。
-- **13/13 用例 PASS**（`run/report.json`）：`amqp-connect`、`amqp-pubsub`、`amqp-direct`（routing key 命中/不命中）、`amqp-fanout`（3 队列全收）、`amqp-topic`（`*` 单字、`#` 余下）、`amqp-competing-consumers`（两消费者 10 条各恰好一次）、`amqp-manual-ack`、`amqp-nack-requeue`、`amqp-unbind`、`amqp-queue-delete`（删除后 passive 失败）、`amqp-passive-missing`（不存在 exchange/queue 触发通道错误）、`amqp-prefetch-qos`（prefetch=1 一次一条）、`amqp-multi-channel`（两通道隔离）。
+- 套件在 `test/protocol-compatibility/amqp/`，用 **`github.com/rabbitmq/amqp091-go` v1.10.0**（S0.4 客户端矩阵指定的 AMQP 0-9-1 客户端）驱动真实的 `erl -noshell -s amqp_broker_boot run` broker 节点（ranch 临时端口、`port=>0`、WAL 后端、ext4 数据目录，启动路径与 `amqp_conn_SUITE init_per_testcase` 一致）。Go 程序只调用 `amqp.Dial` / `Channel` / `ExchangeDeclare` / `QueueDeclare` / `QueueBind` / `QueuePurge` / `Consume` / `Publish` / `Ack` / `Nack` / `Qos` 等公开 API，不手写线协议。
+- **15/15 用例 PASS**（`_build/t15/amqp/run/report.json`）：`amqp-connect`、`amqp-pubsub`、`amqp-direct`（routing key 命中/不命中）、`amqp-fanout`（3 队列全收）、`amqp-topic`（`*` 单字、`#` 余下）、`amqp-competing-consumers`（两消费者 10 条各恰好一次）、`amqp-manual-ack`、`amqp-nack-requeue`、`amqp-unbind`、`amqp-queue-delete`（删除后 passive 失败）、`amqp-passive-missing`（不存在 exchange/queue 触发通道错误）、`amqp-prefetch-qos`（prefetch=1 一次一条）、`amqp-multi-channel`（两通道隔离）、`amqp-backlog-before-consume`（100 条先发后收且顺序一致）、`amqp-purge-counts`（ready 计数、在途 delivery-tag 保留、no-wait/空 purge 与 purge 后新消息）。
 
 **证据**
 
 | 层 | 用例 |
 |---|---|
 | AMQP 帧/字段表（`amqp_codec_SUITE`） | 15 例（S5 时点 14 例；S6 追加 `properties_roundtrip_with_ce_headers`；2026-11-17 全类型字段表改造后全绿）：帧往返、半帧、错误帧尾、方法、shortstr/longstr、bits LSB-first、重复 bit、字段表、嵌套表、空表、content header |
-| AMQP 连接/通道（`amqp_conn_SUITE`） | **46 例（当前）**：S5 时点 14 例 + S7 凭据三例；2026-11-17 整改追加 14 例：close 帧编码（short 403）、mandatory/basic.return、immediate 540、confirm ack 序列、tx 540、recover + redelivered、nack requeue redelivered、properties 往返、未知 method 540、未知 delivery-tag 406、未知 consumer tag 404、字段表类型往返、未知类型字节 503、capabilities 宣告（31）；S12-B 追加连接计数与准入闸门三例（34）；其余兼容补测（backlog 预消费投递、basic.get 积压读取、cancel 保留在途、跨通道 claim、通道关闭重投等）（41）；2026-11-27 追加 **ACL 发布/订阅拒绝（403）+ 规则内放行（发布/订阅各一）+ fanout 整条拒绝不半写** 五例（46） |
-| 真实第三方客户端（`amqp_compat.py` + `amqp091-go`） | 13/13 PASS（见上） |
+| AMQP 连接/通道（`amqp_conn_SUITE`） | **64 例（当前）**：S5 时点 14 例 + S7 凭据三例；2026-11-17 整改追加 14 例；S12-B 追加连接计数与准入闸门三例；随后补齐 backlog/basic.get/cancel/跨通道 claim/通道关闭重投与 ACL 发布订阅；2026-11-29 追加持久化 purge、队列租户隔离、删除/重建代际 fencing、`basic.get-ok` 严格线格式与故障回滚等回归，合计 64 |
+| 真实第三方客户端（`amqp_compat.py` + `amqp091-go`） | 15/15 PASS（见上） |
 
 **实现期修复**（测试暴露的真实缺陷，已修）：
 
@@ -449,6 +449,9 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 5. **`connection.close` 解析**：`binary_part` 结果被当成二元组匹配，删除无用解析，直接回 `close-ok`。
 6. **共享订阅跨队列串扰**：同一分区里不同 destination 的消息会被另一个 shared group 的游标扫到，导致 `ct.rr.miss` 收到本该只投给 `ct.rr.hit` 的消息、多通道互相串消息。修法：AMQP/NATS 适配器在 claim 后按 `Msg#broker_message.destination` 过滤，非本队列/本 subject 的 offset 直接 ack（跳过），不投递。MQTT 的 shared 路径本就用 `mqtt_filter:matches/2` 过滤，无需改动。
 7. **`basic.qos` prefetch 未逐条生效**：一次 claim 最多 32 条，fold 内不检查 prefetch，prefetch=1 仍会一次投多条；改为按 `prefetch - 未 ack 投递数` 作为 claim 上限。
+8. **`basic.get-ok` 多写 queue 字段**：真实 `amqp091-go` 在读取 get-ok 时等待 content header/body 并最终超时；CT 解析器也复制了同一错误。现按 AMQP 0-9-1 标准只编码 delivery-tag、redelivered、exchange、routing-key、message-count，并增加严格字节解析回归。
+9. **`queue.purge` 不持久化**：旧实现仅 settle 内存 cursor，重启后 ready 消息复活。现按队列自有 cursor 记录逻辑 ACK 空洞，落盘后才回复；扫描/预检失败不改状态，非 RA 本地写失败回滚整个 cursor 快照，RA 模式保留已提交分区的进度。
+10. **队列跨租户与删除后旧代投递**：拓扑改为记录声明者租户并在发布前预判全部目标；consumer/delivery-tag 绑定队列 generation，删除/重建后旧代不能重新加入或确认新队列记录。
 
 ---
 
@@ -460,15 +463,15 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 
 - 每个 API 只广告**一个精确的非 flexible 版本**（`ApiVersions` 除外）：Produce 8、Fetch 11、ListOffsets 5、Metadata 8、OffsetCommit 7、**OffsetFetch 5**、FindCoordinator 2、JoinGroup 5、Heartbeat 3、LeaveGroup 3、SyncGroup 3、InitProducerId 0、ApiVersions 0–3。
 - **topic 模型**：Kafka topic `t` 映射 destination `kafka/t`；Kafka 分区数 = `broker_queue` 分区数（`partitions` 配置）。Produce(p) 追加到 broker 分区 p，Fetch(p) 读 broker 分区 p 并按 destination 过滤。Metadata 对任意 topic 自动回全量分区（`auto.create.topics` 无需真实建 topic）。
-- **offset 语义**：broker 分区被多个 topic 共享，因此 Kafka offset 是「该 topic 在该分区内的记录序号」（从 0 起）。Produce 返回 `base_offset`，Fetch/ListOffsets 用同一换算；消费组提交的 offset 也是这个值。
+- **offset 语义**：broker 分区被多个 topic 共享，因此 Kafka offset 是「该 topic 在该分区内的记录序号」（从 0 起）。Produce 返回 `base_offset`，Fetch/ListOffsets 用同一换算；消费组提交的 offset 也是这个值。该 destination 相对逻辑 offset 由租户共享：异租户记录推进共享 offset 但不投递；payload 不跨租户，group/offset 状态按 `{Tenant, Group}` 与 `{{Tenant, Group}, Topic, Partition}` 隔离（ADR-036）。
 - **记录**：RecordBatch v2（magic=2、CRC32C 覆盖 attributes 起至 batch 末尾）、单条/多条 record、key、value、headers、timestamp；未压缩（attributes 压缩位非 0 时回 `unsupported_compression`）。
-- **消费组**（`kafka_group`）：FindCoordinator 指向本节点；JoinGroup 用 barrier 完成 rebalance（rebalance_timeout 兜底），SyncGroup 下发 leader 的分配，Heartbeat 维持成员，LeaveGroup 移除成员；offset 由客户端提交（`OffsetCommit`/`OffsetFetch`），不做服务端自动提交。
+- **消费组**（`kafka_group`）：FindCoordinator 指向本节点；JoinGroup 用 barrier 完成 rebalance（rebalance_timeout 兜底），SyncGroup 下发 leader 的分配，Heartbeat 维持成员，LeaveGroup 移除成员；offset 由客户端提交（`OffsetCommit`/`OffsetFetch`），不做服务端自动提交。协调器、pending SyncGroup 关联与 offset 状态均按认证租户隔离；Metadata/Fetch/ListOffsets/OffsetCommit/OffsetFetch 在解析 topic 前要求 consume ACL，null-topic OffsetFetch 只返回当前租户且 ACL 允许的 offset。
 - **幂等生产**：InitProducerId 返回固定 producer id/epoch，`acks=all` 的 Produce 正常应答；不做真正的幂等去重（见限制）。
 
 **能力矩阵行**（追加进 §2 末尾）：
 
 ```
-| Kafka | 部分支持 | Produce/Fetch/Metadata/ListOffsets、经典消费组（FindCoordinator/JoinGroup/SyncGroup/Heartbeat/LeaveGroup）、OffsetCommit/OffsetFetch、RecordBatch v2（key/value/headers/timestamp）、多分区、`SaslHandshake`/`SaslAuthenticate`（SASL/PLAIN，走统一身份表）；**ACL（`broker_security:authorize/2`）**（2026-11-27）：SASL 认证后的 produce 经 `acl_produce_allowed/2` 前置判定，拒绝用 Kafka 自身的错误码 29（`TOPIC_AUTHORIZATION_FAILED`）per-partition、不 append | 单节点协调器、offset 内存态（重启丢）、无 `__consumer_offsets`、无事务/幂等去重、无压缩、无 Admin API（CreateTopics/DeleteTopics 等）；TLS 由 S6 的 `broker_security_tls` 统一覆盖；未配 `require_auth` 时不带凭据的连接按部署默认租户匿名运行；**消费侧不按租户过滤（offset 语义待定，见 `docs/security.md` §12 第 10 条）** | apps/broker_proto_kafka/test/、test/protocol-compatibility/kafka/ |
+| Kafka | 部分支持 | Produce/Fetch/Metadata/ListOffsets、经典消费组（FindCoordinator/JoinGroup/SyncGroup/Heartbeat/LeaveGroup）、OffsetCommit/OffsetFetch、RecordBatch v2（key/value/headers/timestamp）、多分区、`SaslHandshake`/`SaslAuthenticate`（SASL/PLAIN，走统一身份表）；**ACL（`broker_security:authorize/2`）**：produce 与 consume 均前置判定，拒绝使用 Kafka 自身的错误码 29（`TOPIC_AUTHORIZATION_FAILED`）；**读侧租户隔离（ADR-036）**：destination 相对逻辑 offset 共享，异租户记录只推进 offset 不投递，group/offset/pending SyncGroup 状态租户私有 | 单节点协调器、offset 内存态（重启丢）、无 `__consumer_offsets`、无事务/幂等去重、无压缩、无 Admin API（CreateTopics/DeleteTopics 等）；TLS 由 S6 的 `broker_security_tls` 统一覆盖；未配 `require_auth` 时不带凭据的连接按部署默认租户匿名运行；共享高水位与活动信息不隔离，payload 隔离 | apps/broker_proto_kafka/test/、test/protocol-compatibility/kafka/ |
 ```
 
 **已知限制（协议对端可观察，不是内部 TODO）**：
@@ -490,7 +493,8 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 | 层 | 用例 |
 |---|---|
 | Kafka 原语/RecordBatch（`kafka_codec_SUITE`） | 11 例：uvarint/varint/varlong、string/bytes/array、compact 值、CRC32C 已知向量、批次往返、多记录偏移、headers/timestamp、CRC 篡改检测、截断批次、空批次 |
-| Kafka 连接/协议（`kafka_conn_SUITE`） | **22 例（当前）**：S5 时点 14 例（ApiVersions v0/v3、Metadata、Produce→Fetch、topic 相对 offset、批次连续 offset、ListOffsets earliest/latest、空 topic、非法分区、FindCoordinator、Join/Sync/Heartbeat、OffsetCommit/Fetch、LeaveGroup、correlation id 回显）；S7 追加 SASL/PLAIN 握手、错误密码拒绝、未知机制拒绝三例（17）；S12-B 追加连接计数与准入闸门三例（20）；2026-11-27 追加 **ACL 发布拒绝（错误码 29）+ 规则列表内发布放行** 两例（22） |
+| Kafka 连接/协议（`kafka_conn_SUITE`） | **39 例（当前）**：S5 时点 14 例；S7 追加 SASL/PLAIN 三例；S12-B 追加连接计数与准入闸门三例；随后追加 ACL 发布/消费、重复 SASL 认证、匿名身份 fencing、null-topic OffsetFetch 过滤与读侧租户隔离回归 |
+| Kafka 消费组协调器（`kafka_group_SUITE`） | **14 例（当前）**：覆盖租户私有 group/offset、member/generation 范围下的 pending SyncGroup 关联、同组成员新 SyncGroup 清理旧关联与通知回显 |
 | 真实第三方客户端（`kafka_compat.py` + `kafka-clients` 3.7.1） | 12/12 PASS（见上） |
 
 **实现期修复**（测试暴露的真实缺陷，已修）：
@@ -505,6 +509,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 8. **Metadata 三元组**：topic 项为 `{Name, Partitions, Error}`，FT 里按二元组匹配导致 `badmatch`。
 9. **Fetch 分区项**：v11 在 `high_watermark` 后还有 `last_stable_offset`、`log_start_offset`、aborted transactions、preferred read replica，再才是 records；补读这些字段。
 10. **ListOffsets 分区项**：v5 的响应在 `offset` 后还有 `leader_epoch`，漏读会把后续字段错位。
+11. **读侧跨租户泄漏与协调器串扰**：Fetch/OffsetFetch 等读路径现按 destination + tenant 复合过滤，异租户记录只推进共享逻辑 offset；group/offset/pending SyncGroup 关联按 tenant 隔离，pending key 同时绑定 member 与 generation，新的 SyncGroup 会清理同组成员旧关联。
 
 ---
 
@@ -518,13 +523,13 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 - 命令：CONNECT/CONNECTED、PARTITIONED_METADATA(+RESPONSE)、LOOKUP(+RESPONSE)、PRODUCER/PRODUCER_SUCCESS、SEND/SEND_RECEIPT、SUBSCRIBE、FLOW、ACK/ACK_RESPONSE、CLOSE_PRODUCER、CLOSE_CONSUMER、UNSUBSCRIBE、PING/PONG、GET_LAST_MESSAGE_ID(+RESPONSE)、SEEK、SUCCESS、ERROR。
 - **协议版本**：CONNECTED 广告 15；`PARTITIONED_METADATA` 回 `partitions=0`（非分区 topic），`LOOKUP` 回 `pulsar://<advertised_host>:<port>`、Connect、authoritative、`proxy_through_service_url=false`（直连 broker，避免代理式反复 lookup）。
 - **SEND**：单条与 batch（`num_messages>1` 时 payload 为重复的 `[meta_size][SingleMessageMetadata][payload]`）；`MessageMetadata` 的 properties、partition_key、event_time、sequence_id、publish_time 入 `headers`/`proto_meta`，投递时原样回填。
-- **订阅**（`pulsar_subscriptions`）：`{Topic, Subscription}` 拥有 cursor（`scan`/`index`/`next`）、消费者集合、每消费者 flow permits、`unacked` 与 `redeliver`；20 ms sweep 前向读取分区、按 destination 过滤后投递；ack 从 `unacked` 移除；消费者断开时其未 ack 消息进入 `redeliver`，重连后重投（durable 订阅）。
+- **订阅**（`pulsar_subscriptions`）：注册表以 `{Tenant, Topic, Subscription}` 为键，拥有 cursor（`scan`/`index`/`next`）、消费者集合、每消费者 flow permits、`unacked` 与 `redeliver`；`scan` 跟踪物理 WAL offset，`index` 跟踪租户共享的 topic 相对逻辑 offset。20 ms sweep 前向读取分区、按 destination 与 tenant 复合过滤后投递；异租户记录推进共享 offset 但不投递。ack 从 `unacked` 移除；消费者断开时其未 ack 消息进入 `redeliver`，重连后重投（durable 订阅）。注册、投递与 ack 在 registry 内完成 consume ACL 判定；被拒消费者跳过，全部拒绝时回滚 cursor/permit/unacked 状态。
 - **InitialPosition**：`earliest` 从 0 开始，`latest` 从当前高水位开始。
 
 **能力矩阵行**（追加进 §2 末尾）：
 
 ```
-| Pulsar | 部分支持 | 官方 Java Client 的 Connect/Lookup/PartitionedMetadata/Producer/Send（含 batch）/Subscribe/Flow/Ack/Seek/Unsubscribe/Ping/GetLastMessageId；properties、key、event_time、sequence_id；CONNECT `auth_method_name`/`auth_data`（`token` 与 SASL/PLAIN，走统一身份表）；**ACL（`broker_security:authorize/2`）**（2026-11-27）：认证后的 send 经 `acl_publish_allowed/2` 在解析 producer 后前置判定，拒绝用 Pulsar 自身的错误码 4（`AuthorizationError`）、不 append | 无 BookKeeper/ledger（ADR-006）；无事务、无压缩、无 Key_Shared hash range、无 read-compacted、无 schema；TLS 由 S6 的 `broker_security_tls` 统一覆盖；订阅游标内存态（重启重置）；未配 `require_auth` 时匿名连接按部署默认租户运行、全部写入分区 0；**消费侧不按租户过滤（offset 语义待定，见 `docs/security.md` §12 第 10 条）** | apps/broker_proto_pulsar/test/、test/protocol-compatibility/pulsar/ |
+| Pulsar | 部分支持 | 官方 Java Client 的 Connect/Lookup/PartitionedMetadata/Producer/Send（含 batch）/Subscribe/Flow/Ack/Seek/Unsubscribe/Ping/GetLastMessageId；properties、key、event_time、sequence_id；CONNECT `auth_method_name`/`auth_data`（`token` 与 SASL/PLAIN，走统一身份表）；**ACL（`broker_security:authorize/2`）**：send 在解析 producer 后前置判定；subscribe/seek/flow/ack/投递在 registry 边界复核 consume ACL，拒绝用错误码 4（`AuthorizationError`）；**读侧租户隔离（ADR-036）**：`{Tenant, Topic, Subscription}` 私有注册表，topic 相对逻辑 offset 共享，异租户记录只推进不投递；registration-reference fencing 防止旧 consumer incarnation 接收新投递 | 无 BookKeeper/ledger（ADR-006）；无事务、无压缩、无 Key_Shared hash range、无 read-compacted、无 schema；TLS 由 S6 的 `broker_security_tls` 统一覆盖；订阅游标内存态（重启重置）；未配 `require_auth` 时匿名连接按部署默认租户运行、全部写入分区 0；共享高水位与活动信息不隔离，payload 隔离 | apps/broker_proto_pulsar/test/、test/protocol-compatibility/pulsar/ |
 ```
 
 **已知限制（协议对端可观察，不是内部 TODO）**：
@@ -545,7 +550,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 | 层 | 用例 |
 |---|---|
 | Pulsar 编解码（`pulsar_codec_SUITE`） | 15 例：CRC32C 已知向量、command_size 前缀、CONNECT/PRODUCER/SUBSCRIBE/SEND/ACK/SEEK 解码、payload 往返、CRC 篡改检测、无 magic 旧格式、batch 负载、MessageMetadata/SingleMessageMetadata 往返、CONNECTED 帧 |
-| Pulsar 连接/订阅（`pulsar_conn_SUITE`） | **24 例（当前）**：S5 时点 16 例（connect、partitioned-metadata=0、lookup broker URL、producer success、单发/批量 SEND→receipt、subscribe/flow 顺序投递、ack 后 unacked 清零、ack response 回显 request id、未 ack 关闭后重投、seek 回放、ping/pong、last-message-id、close producer、unsubscribe、未知 producer 报错）；S7 追加 token/SASL-PLAIN 认证、错误 token 拒绝三例（19）；S12-B 追加连接计数与准入闸门三例（22）；2026-11-27 追加 **ACL send 拒绝（错误码 4）+ 规则列表内 send 放行** 两例（24） |
+| Pulsar 连接/订阅（`pulsar_conn_SUITE`） | **48 例（当前）**：S5 时点 16 例；S7 追加 token/SASL-PLAIN 三例；S12-B 追加连接计数与准入闸门三例；随后追加 ACL send/consume、租户私有订阅、共享 offset 过滤、注册/投递/ack 授权边界、consumer incarnation fencing 与全部拒绝时状态回滚回归 |
 | 真实第三方客户端（`pulsar_compat.py` + `pulsar-client` 3.3.1） | 8/8 PASS（见上） |
 
 **实现期修复**（测试暴露的真实缺陷，已修）：
@@ -560,6 +565,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 8. **投递查找 consumer**：连接侧 consumers 以 `{ConsumerId, RequestId}` 为键，投递处理却用裸 `ConsumerId` 查，永远 miss；改用 `find_consumer/2`。
 9. **负 int64 varint**：`MessageId.earliest/latest` 的 `-1` 是 10 字节补码 varint，解码成无符号大数；`message_id_fields/1` 现按 int64 符号扩展。
 10. **partition_key 丢失**：投递 metadata 未回填 key；append 时把 `partition_key` 存入 `proto_meta`，投递时写回 `MessageMetadata`。
+11. **读侧跨租户与旧 consumer incarnation 投递**：订阅注册表改为 `{Tenant, Topic, Subscription}` 私有，扫描按 destination + tenant 过滤并共享 topic 相对逻辑 offset；registry 在注册、投递与 ack 边界复核 consume ACL，并用 registration reference fencing，防止断连重连后的旧 consumer 收到新 incarnation 的投递。
 
 ---
 
@@ -2214,8 +2220,8 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 | WS + S1 集成 | 33 | 33 |
 | MQTT-SN 三套件 | 84 | **90**（+6：Will Delay ×6，2026-11-20 追加；本表其余为 2026-11-17 整改当时事实） |
 | `amqp_codec_SUITE` | 15 | 15 |
-| `amqp_conn_SUITE` | 17 | **46**（+29：S7/整改/S12-B 兼容补测 + 2026-11-27 ACL 发布/订阅五例，见上） |
-| amqp091-go 真实客户端 | 13/13（拒绝帧当时无法被客户端解码的场景未覆盖） | **13/13**（`amqp-nack-requeue` 断言 `redelivered:true`） |
+| `amqp_conn_SUITE` | 17 | **64**（+47：S7/整改/S12-B 兼容补测、ACL、持久化 purge、租户隔离、删除/重建 fencing 与 basic.get 线格式回归，见上） |
+| amqp091-go 真实客户端 | 13/13（拒绝帧当时无法被客户端解码的场景未覆盖） | **15/15**（新增 backlog 与 purge-counts；`basic.get-ok` 按标准字段顺序编码） |
 
 配套文件：`apps/broker_proto_mqtt/src/mqtt_will_server.erl`（新增）、`apps/broker_proto_mqtt/src/{mqtt_frame,mqtt_conn_fsm,broker_proto_mqtt_sup}.erl`、`apps/broker_proto_amqp/src/{amqp_codec,amqp_conn}.erl`、`test/protocol-compatibility/amqp/amqp_broker_boot.erl`（身份表与 CT 套件对齐，空表会拒绝一切凭据）。
 
