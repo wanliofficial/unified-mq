@@ -39,9 +39,12 @@
          leave_removes_member_and_triggers_rebalance/1,
          last_member_leave_drops_group/1,
          commit_and_fetch_offsets/1,
-         session_timeout_sweeps_dead_member/1]).
+         session_timeout_sweeps_dead_member/1,
+         same_group_name_scopes_members_generation_and_assignments_by_tenant/1,
+         same_group_name_scopes_committed_offsets_by_tenant/1]).
 
 -define(GROUP, <<"g1">>).
+-define(TENANT, <<"t1">>).
 
 all() ->
     [empty_member_id_handshake,
@@ -56,7 +59,9 @@ all() ->
      leave_removes_member_and_triggers_rebalance,
      last_member_leave_drops_group,
      commit_and_fetch_offsets,
-     session_timeout_sweeps_dead_member].
+     session_timeout_sweeps_dead_member,
+     same_group_name_scopes_members_generation_and_assignments_by_tenant,
+     same_group_name_scopes_committed_offsets_by_tenant].
 
 init_per_testcase(_Case, Config) ->
     {ok, Pid} = kafka_group:start_link(),
@@ -75,7 +80,7 @@ end_per_testcase(_Case, _Config) ->
 %% the client retries with the returned id.
 empty_member_id_handshake(_Config) ->
     {error, 79, Id} =
-        kafka_group:join(?GROUP, <<>>, undefined, <<"consumer">>,
+        kafka_group:join(?TENANT, ?GROUP, <<>>, undefined, <<"consumer">>,
                          [{<<"roundrobin">>, <<>>}], 10000, 5000),
     ?assert(is_binary(Id)),
     ?assert(byte_size(Id) > 0).
@@ -85,7 +90,7 @@ empty_member_id_handshake(_Config) ->
 first_join_starts_generation_and_parks(_Config) ->
     Self = self(),
     Helper = spawn(fun() ->
-        R = kafka_group:join(?GROUP, <<"m1">>, undefined, <<"consumer">>,
+        R = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined, <<"consumer">>,
                              [{<<"roundrobin">>, <<>>}], 10000, 5000),
         Self ! {joined, R}
     end),
@@ -105,19 +110,19 @@ first_join_starts_generation_and_parks(_Config) ->
 second_join_completes_barrier(_Config) ->
     Self = self(),
     M1 = spawn(fun() ->
-        R1 = kafka_group:join(?GROUP, <<"m1">>, undefined, <<"consumer">>,
+        R1 = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined, <<"consumer">>,
                               [{<<"roundrobin">>, <<>>}], 10000, 5000),
         Self ! {m1, R1},
         %% Wait for m2 to join (and park), then re-join to complete the barrier.
         timer:sleep(200),
-        R2 = kafka_group:join(?GROUP, <<"m1">>, undefined, <<"consumer">>,
+        R2 = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined, <<"consumer">>,
                               [{<<"roundrobin">>, <<>>}], 10000, 5000),
         Self ! {m1again, R2}
     end),
     M2 = spawn(fun() ->
         %% Small delay so m1's first join completes first.
         timer:sleep(100),
-        R = kafka_group:join(?GROUP, <<"m2">>, undefined, <<"consumer">>,
+        R = kafka_group:join(?TENANT, ?GROUP, <<"m2">>, undefined, <<"consumer">>,
                              [{<<"roundrobin">>, <<>>}], 10000, 5000),
         Self ! {m2, R}
     end),
@@ -180,17 +185,17 @@ heartbeat_reports_rebalance_then_settles(_Config) ->
     {ok, _} = join_blocking(?GROUP, <<"m1">>),
     %% m1 leaving drops the group entirely (it was the only member), so a
     %% later heartbeat is UNKNOWN_MEMBER_ID.
-    ok = kafka_group:leave(?GROUP, <<"m1">>),
+    ok = kafka_group:leave(?TENANT, ?GROUP, <<"m1">>),
     ?assertEqual({error, 25},
-                 kafka_group:heartbeat(?GROUP, 2, <<"m1">>)).
+                 kafka_group:heartbeat(?TENANT, ?GROUP, 2, <<"m1">>)).
 
 %% A heartbeat carrying a stale generation is rejected as ILLEGAL_GENERATION.
 heartbeat_wrong_generation_rejected(_Config) ->
     {ok, _} = join_blocking(?GROUP, <<"m1">>),
     ?assertEqual({error, 22},
-                 kafka_group:heartbeat(?GROUP, 999, <<"m1">>)),
+                 kafka_group:heartbeat(?TENANT, ?GROUP, 999, <<"m1">>)),
     ?assertEqual({error, 25},
-                 kafka_group:heartbeat(?GROUP, 1, <<"ghost">>)).
+                 kafka_group:heartbeat(?TENANT, ?GROUP, 1, <<"ghost">>)).
 
 %% The leader's SyncGroup carries the full assignment map; every member is
 %% given an entry (members the map omits get the empty assignment).
@@ -215,13 +220,13 @@ sync_distributes_assignment(_Config) ->
     Assignment = [{<<"m1">>, <<1:16/big, 0:32/big, 5:32/big>>},
                   {<<"m2">>, <<1:16/big, 0:32/big, 9:32/big>>}],
     ?assertMatch({ok, _},
-                 kafka_group:sync(?GROUP, Gen1, <<"m1">>, Assignment)),
+                 kafka_group:sync(?TENANT, ?GROUP, Gen1, <<"m1">>, Assignment)),
     %% m2 syncs and receives its share.
     ?assertEqual({ok, <<1:16/big, 0:32/big, 9:32/big>>},
-                 kafka_group:sync(?GROUP, Gen2, <<"m2">>, [])),
+                 kafka_group:sync(?TENANT, ?GROUP, Gen2, <<"m2">>, [])),
     %% m1 can also re-sync to get its own assignment.
     ?assertEqual({ok, <<1:16/big, 0:32/big, 5:32/big>>},
-                 kafka_group:sync(?GROUP, Gen1, <<"m1">>, [])),
+                 kafka_group:sync(?TENANT, ?GROUP, Gen1, <<"m1">>, [])),
     M1 ! stop,
     M2 ! stop.
 
@@ -246,11 +251,11 @@ sync_waits_for_leader_then_receives_assignment(_Config) ->
     ?assertEqual(Gen1, Gen2),
     %% m1 (the leader) publishes the assignment.
     ?assertMatch({ok, _},
-                 kafka_group:sync(?GROUP, Gen1, <<"m1">>,
+                 kafka_group:sync(?TENANT, ?GROUP, Gen1, <<"m1">>,
                                   [{<<"m2">>, <<1:16/big, 0:32/big, 7:32/big>>}])),
     %% m2 syncs and receives its share.
     ?assertEqual({ok, <<1:16/big, 0:32/big, 7:32/big>>},
-                 kafka_group:sync(?GROUP, Gen2, <<"m2">>, [])),
+                 kafka_group:sync(?TENANT, ?GROUP, Gen2, <<"m2">>, [])),
     M1 ! stop,
     M2 ! stop.
 
@@ -259,7 +264,7 @@ sync_waits_for_leader_then_receives_assignment(_Config) ->
 sync_wrong_generation_rejected(_Config) ->
     {ok, _} = join_blocking(?GROUP, <<"m1">>),
     ?assertEqual({error, 22},
-                 kafka_group:sync(?GROUP, 999, <<"m1">>,
+                 kafka_group:sync(?TENANT, ?GROUP, 999, <<"m1">>,
                                   [{<<"m1">>, <<0:16/big, 0:32/big, 0:32/big>>}])).
 
 %% LeaveGroup removes the member and opens a rebalance for the survivors.
@@ -283,9 +288,9 @@ leave_removes_member_and_triggers_rebalance(_Config) ->
     %% m2 leaves; the group rebalances (new generation). m1's heartbeat still
     %% carries the old generation, so it is rejected (either ILLEGAL_GENERATION
     %% or REBALANCE_IN_PROGRESS), telling m1 to re-join.
-    ok = kafka_group:leave(?GROUP, <<"m2">>),
+    ok = kafka_group:leave(?TENANT, ?GROUP, <<"m2">>),
     ?assertMatch({error, _},
-                 kafka_group:heartbeat(?GROUP, Gen1, <<"m1">>)),
+                 kafka_group:heartbeat(?TENANT, ?GROUP, Gen1, <<"m1">>)),
     M1 ! stop,
     M2 ! stop.
 
@@ -293,9 +298,9 @@ leave_removes_member_and_triggers_rebalance(_Config) ->
 %% heartbeat for it is UNKNOWN_MEMBER_ID rather than a fresh generation.
 last_member_leave_drops_group(_Config) ->
     {ok, _} = join_blocking(?GROUP, <<"m1">>),
-    ok = kafka_group:leave(?GROUP, <<"m1">>),
+    ok = kafka_group:leave(?TENANT, ?GROUP, <<"m1">>),
     ?assertEqual({error, 25},
-                 kafka_group:heartbeat(?GROUP, 1, <<"m1">>)).
+                 kafka_group:heartbeat(?TENANT, ?GROUP, 1, <<"m1">>)).
 
 %% OffsetCommit stores per-partition offsets; OffsetFetch reads them back,
 %% either for all topics or a specific topic list.
@@ -303,12 +308,12 @@ commit_and_fetch_offsets(_Config) ->
     Offsets = [{<<"t1">>, 0, 100, <<>>},
                {<<"t1">>, 1, 200, <<>>},
                {<<"t2">>, 0, 300, <<>>}],
-    ?assertEqual(ok, kafka_group:commit(?GROUP, <<"m1">>, Offsets)),
-    All = kafka_group:fetch_offsets(?GROUP, all),
+    ?assertEqual(ok, kafka_group:commit(?TENANT, ?GROUP, <<"m1">>, Offsets)),
+    All = kafka_group:fetch_offsets(?TENANT, ?GROUP, all),
     ?assertMatch([{<<"t1">>, 0, 100, _},
                   {<<"t1">>, 1, 200, _},
                   {<<"t2">>, 0, 300, _}], lists:sort(All)),
-    T1 = kafka_group:fetch_offsets(?GROUP, [{<<"t1">>, [0, 1]}]),
+    T1 = kafka_group:fetch_offsets(?TENANT, ?GROUP, [{<<"t1">>, [0, 1]}]),
     ?assertMatch([{<<"t1">>, 0, 100, _}, {<<"t1">>, 1, 200, _}],
                  lists:sort(T1)).
 
@@ -335,7 +340,7 @@ session_timeout_sweeps_dead_member(_Config) ->
     %% opens a rebalance (m1/m2 must re-join); we let m3's session lapse so
     %% the next sweep drops it.
     _M3 = spawn(fun() ->
-        try kafka_group:join(?GROUP, <<"m3">>, undefined,
+        try kafka_group:join(?TENANT, ?GROUP, <<"m3">>, undefined,
                              <<"consumer">>,
                              [{<<"roundrobin">>, <<>>}], 1000, 30000)
         catch _:_ -> ok
@@ -347,21 +352,69 @@ session_timeout_sweeps_dead_member(_Config) ->
     %% polling m3 would keep its 1s session alive and the sweep could never drop
     %% it (the previous version spun for the whole wait_for budget and failed).
     wait_for(fun() ->
-        kafka_group:heartbeat(?GROUP, Gen1 + 1, <<"m1">>) =:= {error, 27}
+        kafka_group:heartbeat(?TENANT, ?GROUP, Gen1 + 1, <<"m1">>) =:= {error, 27}
         end, 3000),
     %% m3 never re-joins and nothing heartbeats it, so after its 1s session
     %% lapses the next 1s sweep drops it and opens a further rebalance, moving
     %% the generation from Gen1+1 to Gen1+2. Watch m1 for that bump (still only
     %% touching m1), which is the observable consequence of m3 being swept.
     wait_for(fun() ->
-        kafka_group:heartbeat(?GROUP, Gen1 + 1, <<"m1">>) =:= {error, 22}
+        kafka_group:heartbeat(?TENANT, ?GROUP, Gen1 + 1, <<"m1">>) =:= {error, 22}
         end, 5000),
     %% Now confirm m3 itself is gone: a heartbeat finds no such member and
     %% answers UNKNOWN_MEMBER_ID (25), regardless of the generation passed.
     ?assertEqual({error, 25},
-                 kafka_group:heartbeat(?GROUP, Gen1 + 1, <<"m3">>)),
+                 kafka_group:heartbeat(?TENANT, ?GROUP, Gen1 + 1, <<"m3">>)),
     M1 ! stop,
     M2 ! stop.
+
+%% The wire group name is not an isolation boundary. Identical member ids in
+%% two tenants must still have independent membership, generations, pending
+%% syncs and assignments; a forged member id cannot reach the other tenant.
+same_group_name_scopes_members_generation_and_assignments_by_tenant(_Config) ->
+    OtherTenant = <<"t2">>,
+    Protocols = [{<<"range">>, <<>>}],
+    {ok, J1} = kafka_group:join(?TENANT, ?GROUP, <<"same-member">>, undefined,
+                                <<"consumer">>, Protocols, 10000, 5000),
+    {ok, J2} = kafka_group:join(OtherTenant, ?GROUP, <<"same-member">>, undefined,
+                                <<"consumer">>, Protocols, 10000, 5000),
+    ?assertEqual(1, maps:get(generation, J1)),
+    ?assertEqual(1, maps:get(generation, J2)),
+    ?assertEqual([<<"same-member">>], member_ids(J1)),
+    ?assertEqual([<<"same-member">>], member_ids(J2)),
+    A1 = <<"tenant-one">>,
+    A2 = <<"tenant-two">>,
+    ?assertEqual({ok, A1}, kafka_group:sync(?TENANT, ?GROUP, 1,
+                                            <<"same-member">>,
+                                            [{<<"same-member">>, A1}])),
+    ?assertEqual({ok, A2}, kafka_group:sync(OtherTenant, ?GROUP, 1,
+                                            <<"same-member">>,
+                                            [{<<"same-member">>, A2}])),
+    ?assertEqual({ok, A1}, kafka_group:sync(?TENANT, ?GROUP, 1,
+                                            <<"same-member">>, [])),
+    ?assertEqual({error, 25}, kafka_group:heartbeat(?TENANT, ?GROUP, 1,
+                                                    <<"only-in-t2">>)),
+    ok = kafka_group:leave(?TENANT, ?GROUP, <<"same-member">>),
+    ?assertEqual({error, 25}, kafka_group:heartbeat(?TENANT, ?GROUP, 1,
+                                                    <<"same-member">>)),
+    ?assertMatch({ok, _}, kafka_group:heartbeat(OtherTenant, ?GROUP, 1,
+                                                 <<"same-member">>)).
+
+same_group_name_scopes_committed_offsets_by_tenant(_Config) ->
+    OtherTenant = <<"t2">>,
+    Topic = <<"shared-topic">>,
+    ok = kafka_group:commit(?TENANT, ?GROUP, <<"same-member">>,
+                            [{Topic, 0, 7, <<"one">>}]),
+    ok = kafka_group:commit(OtherTenant, ?GROUP, <<"same-member">>,
+                            [{Topic, 0, 19, <<"two">>}]),
+    ?assertEqual([{Topic, 0, 7, <<"one">>}],
+                 kafka_group:fetch_offsets(?TENANT, ?GROUP, [{Topic, [0]}])),
+    ?assertEqual([{Topic, 0, 19, <<"two">>}],
+                 kafka_group:fetch_offsets(OtherTenant, ?GROUP, [{Topic, [0]}])),
+    ?assertEqual([{Topic, 0, 7, <<"one">>}],
+                 kafka_group:fetch_offsets(?TENANT, ?GROUP, all)),
+    ?assertEqual([{Topic, 0, 19, <<"two">>}],
+                 kafka_group:fetch_offsets(OtherTenant, ?GROUP, all)).
 
 %%%_* Helpers ---------------------------------------------------------------
 
@@ -369,10 +422,13 @@ session_timeout_sweeps_dead_member(_Config) ->
 %% join completes immediately. For a multi-member group the caller must
 %% re-join to complete the barrier; this helper handles that by re-joining
 %% once with the same member id after the first reply.
+member_ids(Reply) ->
+    [Id || {Id, _, _} <- maps:get(members, Reply)].
+
 join_blocking(Group, MemberId) ->
     Self = self(),
     _Pid = spawn(fun() ->
-        R = kafka_group:join(Group, MemberId, undefined, <<"consumer">>,
+        R = kafka_group:join(?TENANT,Group, MemberId, undefined, <<"consumer">>,
                              [{<<"roundrobin">>, <<>>}], 10000, 5000),
         Self ! {join_reply, R}
     end),

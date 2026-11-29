@@ -27,8 +27,8 @@
 -behaviour(gen_server).
 
 -export([start_link/0,
-         join/7, sync/4, heartbeat/3, leave/2, close_member/2,
-         commit/3, fetch_offsets/2]).
+         join/8, sync/5, heartbeat/4, leave/3, close_member/3,
+         commit/4, fetch_offsets/3]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
@@ -53,31 +53,34 @@ start_link() ->
 %% client sent them; `Metadata' is opaque to this module. Returns
 %% `{ok, Reply}' with the fields the JoinGroup response needs, or
 %% `{error, Code, NewMemberId}' for the KIP-394 empty-id handshake.
-join(Group, MemberId, InstanceId, ProtocolType, Protocols, SessionMs, RebalanceMs) ->
-    gen_server:call(?MODULE, {join, Group, MemberId, InstanceId, ProtocolType,
-                              Protocols, SessionMs, RebalanceMs, self()},
-                    timer:seconds(40)).
+%% The coordinator's internal group key is `{Tenant, Group}'. The same Kafka
+%% group name in two tenants therefore has independent members, generations,
+%% assignments, waiters, rebalance timers and committed offsets (ADR-036).
+join(Tenant, Group, MemberId, InstanceId, ProtocolType, Protocols, SessionMs,
+     RebalanceMs) ->
+    gen_server:call(?MODULE, {join, {Tenant, Group}, MemberId, InstanceId,
+                              ProtocolType, Protocols, SessionMs, RebalanceMs,
+                              self()}, timer:seconds(40)).
 
 %% @doc Register the leader's assignments (non-empty) or wait for one.
-sync(Group, Generation, MemberId, Assignments) ->
-    gen_server:call(?MODULE, {sync, Group, Generation, MemberId, Assignments,
-                              self()},
-                    timer:seconds(40)).
+sync(Tenant, Group, Generation, MemberId, Assignments) ->
+    gen_server:call(?MODULE, {sync, {Tenant, Group}, Generation, MemberId,
+                              Assignments, self()}, timer:seconds(40)).
 
-heartbeat(Group, Generation, MemberId) ->
-    gen_server:call(?MODULE, {heartbeat, Group, Generation, MemberId}).
+heartbeat(Tenant, Group, Generation, MemberId) ->
+    gen_server:call(?MODULE, {heartbeat, {Tenant, Group}, Generation, MemberId}).
 
-leave(Group, MemberId) ->
-    gen_server:call(?MODULE, {leave, Group, MemberId}).
+leave(Tenant, Group, MemberId) ->
+    gen_server:call(?MODULE, {leave, {Tenant, Group}, MemberId}).
 
-close_member(Group, MemberId) ->
-    gen_server:call(?MODULE, {close_member, Group, MemberId}).
+close_member(Tenant, Group, MemberId) ->
+    gen_server:call(?MODULE, {close_member, {Tenant, Group}, MemberId}).
 
-commit(Group, MemberId, Offsets) ->
-    gen_server:call(?MODULE, {commit, Group, MemberId, Offsets}).
+commit(Tenant, Group, MemberId, Offsets) ->
+    gen_server:call(?MODULE, {commit, {Tenant, Group}, MemberId, Offsets}).
 
-fetch_offsets(Group, Topics) ->
-    gen_server:call(?MODULE, {fetch_offsets, Group, Topics}).
+fetch_offsets(Tenant, Group, Topics) ->
+    gen_server:call(?MODULE, {fetch_offsets, {Tenant, Group}, Topics}).
 
 %%%_* gen_server ---------------------------------------------------------
 
@@ -336,7 +339,7 @@ do_sync(Group, Generation, MemberId, Assignments, _Pid, State) ->
                                                  || Id <- AllMembers]), Map),
                     lists:foreach(
                       fun({Id, {P, _}}) ->
-                              P ! {kafka_sync_result, Group, Id,
+                              P ! {kafka_sync_result, Group, Generation, Id,
                                    maps:get(Id, Complete, ?EMPTY_ASSIGNMENT)}
                       end, maps:to_list(maps:get(sync_waiters, Grp))),
                     Grp1 = Grp#{assignments := Complete, sync_waiters := #{}},

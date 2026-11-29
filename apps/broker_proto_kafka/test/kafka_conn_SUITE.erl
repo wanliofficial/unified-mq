@@ -10,6 +10,10 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("broker_core/include/broker_message.hrl").
+-include_lib("broker_router/include/broker_router.hrl").
+-include_lib("broker_proto_mqtt/include/mqtt_frame.hrl").
+-include("../../broker_proto_mqtt/test/mqtt_client.hrl").
 
 -define(N, 2).
 -define(REF, {kafka, 0}).
@@ -28,19 +32,37 @@ all() ->
      unknown_partition_is_an_error,
      find_coordinator_points_here,
      consumer_group_join_sync_heartbeat,
+     concurrent_member_syncs_keep_response_correlations,
+     stale_sync_generation_does_not_consume_pending_correlation,
+     immediate_sync_success_discards_previous_generation,
+     immediate_sync_error_discards_previous_generation,
      offset_commit_and_fetch,
+     offset_commit_response_uses_the_authorization_that_allowed_the_mutation,
      leave_group_removes_member,
      correlation_id_is_echoed,
      sasl_plain_authenticates_against_the_shared_table,
      sasl_plain_with_a_wrong_password_is_refused,
      sasl_plain_with_an_unknown_mechanism_is_refused,
+     repeated_sasl_same_tenant_preserves_groups_and_pending_sync,
+     repeated_sasl_cross_tenant_preserves_groups_and_pending_sync,
+     anonymous_sasl_cannot_replace_identity_with_pending_state,
+     required_sasl_blocks_reads_before_authentication,
      %% docs/security.md §4: the ACL gate on the produce path.
      acl_denies_a_produce_outside_the_rule,
      acl_allows_a_produce_inside_the_rule,
      connections_current_tracks_the_connection_lifecycle,
      %% S12-B (ADR-032 D7): the node-level admission gate.
      over_capacity_is_refused_in_the_api_versions_response,
-     a_released_slot_is_usable_again].
+     a_released_slot_is_usable_again,
+     %% ADR-036: destination-wide logical B, tenant-filtered reads/state.
+     interleaved_tenants_destinations_and_partitions_keep_shared_offsets,
+     offset_holes_and_an_empty_visible_tail,
+     mqtt_produced_records_are_visible_only_to_their_tenant,
+     forged_tenant_headers_cannot_change_record_ownership,
+     same_group_name_scopes_members_and_offsets_by_tenant,
+     consume_acl_denial_has_no_data_count_or_metadata_side_channel,
+     compound_filtering_crosses_scan_pages,
+     restart_preserves_compound_filtering_and_offset_holes].
 
 suite() -> [{timetrap, {seconds, 90}}].
 
@@ -75,7 +97,9 @@ init_per_testcase(Case, Config) ->
     %% broker_security identity table, so the suite needs a user to
     %% authenticate as.
     ok = application:set_env(broker_security, users,
-                             [{<<"alice">>, #{password => <<"pw">>, tenant_id => <<"t1">>}}]),
+                             [{<<"alice">>, #{password => <<"pw">>, tenant_id => <<"t1">>}},
+                              {<<"carol">>, #{password => <<"pw">>, tenant_id => <<"t1">>}},
+                              {<<"bob">>, #{password => <<"pw">>, tenant_id => <<"t2">>}}]),
     ok = application:set_env(broker_security, acl, allow),
     %% S12-B: the admission gate's budget. Written in every case so a case that
     %% pushes it down to one cannot starve the next one.
@@ -116,6 +140,7 @@ listener_port() ->
     end.
 
 stop_all() ->
+    _ = application:stop(broker_proto_mqtt),
     _ = application:stop(broker_proto_kafka),
     _ = application:stop(broker_retain),
     _ = application:stop(broker_event),
@@ -335,6 +360,147 @@ consumer_group_join_sync_heartbeat(Config) ->
     ?assertEqual(0, heartbeat(C, Group, Gen1, MemberId)),
     ok.
 
+concurrent_member_syncs_keep_response_correlations(Config) ->
+    Followers = connect(Config),
+    MemberAConn = connect(Config),
+    MemberBConn = connect(Config),
+    Leader = connect(Config),
+    Group = <<"ct-concurrent-sync">>,
+    LeaderMember = <<"a-leader">>,
+    MemberA = <<"m-a">>,
+    MemberB = <<"m-b">>,
+    #{error := 0, generation := 1} =
+        join_group(Leader, Group, LeaderMember, []),
+    %% Queue the two followers and the leader's rejoin while the coordinator is
+    %% suspended. Resuming in that order completes one deterministic rebalance.
+    GroupPid = whereis(kafka_group),
+    ok = sys:suspend(GroupPid),
+    {JoinA, JoinB, JoinLeader} =
+        try
+            CorrA = send_request(MemberAConn, 11, 5,
+                                 join_group_body(Group, MemberA, [])),
+            CorrB = send_request(MemberBConn, 11, 5,
+                                 join_group_body(Group, MemberB, [])),
+            ok = wait_for_group_join(GroupPid, <<"t0">>, Group, MemberA),
+            ok = wait_for_group_join(GroupPid, <<"t0">>, Group, MemberB),
+            CorrLeader = send_request(Leader, 11, 5,
+                                      join_group_body(Group, LeaderMember, [])),
+            {CorrA, CorrB, CorrLeader}
+        after
+            ok = sys:resume(GroupPid)
+        end,
+    {JoinA, JoinAResponse} = recv_response(MemberAConn#c.s, JoinA),
+    {JoinB, JoinBResponse} = recv_response(MemberBConn#c.s, JoinB),
+    {JoinLeader, JoinLeaderResponse} = recv_response(Leader#c.s, JoinLeader),
+    {ok, #{error := 0, generation := Generation}} = parse_join_group(JoinAResponse),
+    {ok, #{error := 0, generation := Generation}} = parse_join_group(JoinBResponse),
+    {ok, #{error := 0, generation := Generation}} =
+        parse_join_group(JoinLeaderResponse),
+    %% Both members park SyncGroup on the same connection. ApiVersions is a
+    %% protocol barrier: its response proves both pending entries were recorded
+    %% before the leader publishes assignments.
+    SyncA = send_request(Followers, 14, 3,
+                         sync_group_body(Group, Generation, MemberA, [])),
+    SyncB = send_request(Followers, 14, 3,
+                         sync_group_body(Group, Generation, MemberB, [])),
+    {ok, _Versions} = parse_api_versions(request(Followers, 18, 0, <<>>), 0),
+    AssignmentA = <<"assignment-for-a">>,
+    AssignmentB = <<"assignment-for-b">>,
+    {0, <<"assignment-for-leader">>} =
+        sync_group(Leader, Group, Generation, LeaderMember,
+                   [{LeaderMember, <<"assignment-for-leader">>},
+                    {MemberA, AssignmentA}, {MemberB, AssignmentB}]),
+    %% The coordinator sent both results before answering the leader. A second
+    %% protocol barrier therefore drains every preceding response without a
+    %% timeout-based guess about arrival order.
+    Barrier = send_request(Followers, 18, 0, <<>>),
+    {Responses, BarrierResponse} = recv_through(Followers#c.s, Barrier, []),
+    {ok, _} = parse_api_versions(BarrierResponse, 0),
+    ?assertEqual(#{SyncA => AssignmentA, SyncB => AssignmentB},
+                 maps:from_list(
+                   [{Corr, parse_sync_assignment(Response)}
+                    || {Corr, Response} <- Responses])),
+    ok.
+
+stale_sync_generation_does_not_consume_pending_correlation(Config) ->
+    C = connect(Config),
+    Group = <<"ct-sync-generation">>,
+    MemberId = <<"member-generation">>,
+    #{error := 0, generation := 1} = join_group(C, Group, MemberId, []),
+    _Sync1 = send_request(C, 14, 3,
+                         sync_group_body(Group, 1, MemberId, [])),
+    ok = wait_group_state(<<"t0">>, Group, sync_waiters, MemberId),
+    #{error := 0, generation := 2} = join_group(C, Group, MemberId, []),
+    Sync2 = send_request(C, 14, 3,
+                         sync_group_body(Group, 2, MemberId, [])),
+    {ok, _Versions} = parse_api_versions(request(C, 18, 0, <<>>), 0),
+    ConnPid = connection_pid(kafka_conn),
+    Assignment = <<"generation-two-assignment">>,
+    ok = sys:suspend(ConnPid),
+    try
+        ConnPid ! {kafka_sync_result, {<<"t0">>, Group}, 1, MemberId, <<"stale">>}
+    after
+        ok = sys:resume(ConnPid)
+    end,
+    ?assertEqual({error, timeout}, gen_tcp:recv(C#c.s, 0, 100)),
+    ok = sys:suspend(ConnPid),
+    try
+        ConnPid ! {kafka_sync_result, {<<"t0">>, Group}, 2, MemberId, Assignment}
+    after
+        ok = sys:resume(ConnPid)
+    end,
+    {Sync2, Response} = recv_response(C#c.s, Sync2),
+    {ok, #{error := 0, assignment := Assignment}} = parse_sync_group(Response),
+    ok.
+
+immediate_sync_success_discards_previous_generation(Config) ->
+    immediate_sync_successor_discards_previous_generation(Config, success).
+
+immediate_sync_error_discards_previous_generation(Config) ->
+    immediate_sync_successor_discards_previous_generation(Config, error).
+
+immediate_sync_successor_discards_previous_generation(Config, Result) ->
+    C = connect(Config),
+    Group = <<"ct-immediate-sync-", (atom_to_binary(Result, utf8))/binary>>,
+    MemberId = <<"member-immediate-sync">>,
+    #{error := 0, generation := 1} = join_group(C, Group, MemberId, []),
+    _Sync1 = send_request(C, 14, 3,
+                         sync_group_body(Group, 1, MemberId, [])),
+    ok = wait_group_state(<<"t0">>, Group, sync_waiters, MemberId),
+    %% Drain the pending SyncGroup so its correlation is known to be recorded.
+    {ok, _} = parse_api_versions(request(C, 18, 0, <<>>), 0),
+    #{error := 0, generation := 2} = join_group(C, Group, MemberId, []),
+    Assignment = <<"current-generation-assignment">>,
+    case Result of
+        success ->
+            Sync2 = send_request(C, 14, 3,
+                                 sync_group_body(Group, 2, MemberId,
+                                                 [{MemberId, Assignment}])),
+            {Sync2, Response} = recv_response(C#c.s, Sync2),
+            {ok, #{error := 0, assignment := Assignment}} =
+                parse_sync_group(Response);
+        error ->
+            Sync2 = send_request(C, 14, 3,
+                                 sync_group_body(Group, 1, MemberId,
+                                                 [{MemberId, Assignment}])),
+            {Sync2, Response} = recv_response(C#c.s, Sync2),
+            {ok, #{error := 22, assignment := <<>>}} = parse_sync_group(Response)
+    end,
+    %% This notification used to answer the already superseded generation.
+    ConnPid = connection_pid(kafka_conn),
+    ConnPid ! {kafka_sync_result, {<<"t0">>, Group}, 1, MemberId, <<"stale">>},
+    %% A call from the same sender is ordered after the injected notification;
+    %% its reply proves the connection processed it before the protocol barrier.
+    {error, unsupported} = gen_server:call(ConnPid, sync_notification_barrier),
+    Barrier = send_request(C, 18, 0, <<>>),
+    {Responses, BarrierResponse} = recv_through(C#c.s, Barrier, []),
+    ?assertEqual([], Responses),
+    {ok, _Versions} = parse_api_versions(BarrierResponse, 0),
+    %% The immediate successor did not disturb the current generation's result.
+    ?assertEqual({0, Assignment},
+                 sync_group(C, Group, 2, MemberId, [{MemberId, Assignment}])),
+    ok.
+
 offset_commit_and_fetch(Config) ->
     C = connect(Config),
     Group = <<"ct-commit">>,
@@ -342,8 +508,39 @@ offset_commit_and_fetch(Config) ->
     #{error := 0} = join_group(C, Group, MemberId, []),
     {0, _} = commit_offsets(C, Group, 1, MemberId,
                             [{<<"ct.commit">>, [{0, 2, <<"meta">>}]}]),
-    {2, [{<<"ct.commit">>, 0, 2, <<"meta">>}]} =
+    {2, [{<<"ct.commit">>, 0, 2, <<"meta">>, 0}]} =
         fetch_offsets(C, Group, [{<<"ct.commit">>, [0]}]),
+    ok.
+
+offset_commit_response_uses_the_authorization_that_allowed_the_mutation(Config) ->
+    C = authed_connect(Config, <<"alice">>, <<"pw">>),
+    Group = <<"commit-boundary">>,
+    Topic = <<"commit.boundary">>,
+    Parts = [{0, 11, <<"committed">>}],
+    ok = application:set_env(broker_security, acl,
+                             [#{effect => allow, principal => <<"alice">>,
+                                action => subscribe, pattern => <<"kafka/", Topic/binary>>}]),
+    %% Stop the coordinator after the connection's first ACL decision but before
+    %% its mutation. Revoking at that exact boundary used to make the response
+    %% recheck return TOPIC_AUTHORIZATION_FAILED for an already committed offset.
+    GroupPid = whereis(kafka_group),
+    ok = sys:suspend(GroupPid),
+    Commit = async(fun() -> commit_offsets(C, Group, 0, <<"member">>,
+                                           [{Topic, Parts}]) end),
+    try
+        ok = wait_for_group_commit(GroupPid, <<"t1">>, Group, [{Topic, Parts}]),
+        ok = application:set_env(broker_security, acl,
+                                 [#{effect => allow, principal => <<"alice">>,
+                                    action => publish,
+                                    pattern => <<"kafka/commit.boundary">>}]),
+        ok = sys:resume(GroupPid),
+        Result = async_result(Commit),
+        ?assertEqual([{Topic, 0, 11, <<"committed">>}],
+                     kafka_group:fetch_offsets(<<"t1">>, Group, [{Topic, [0]}])),
+        ?assertEqual({0, [{Topic, [{0, 0}]}]}, Result)
+    after
+        _ = try sys:resume(GroupPid) catch _:_ -> ok end
+    end,
     ok.
 
 leave_group_removes_member(Config) ->
@@ -394,6 +591,90 @@ sasl_plain_with_an_unknown_mechanism_is_refused(Config) ->
     <<ErrorCode:16/signed, _/binary>> = Handshake,
     %% 33 = UNSUPPORTED_SASL_MECHANISM.
     ?assertEqual(33, ErrorCode),
+    ok.
+
+repeated_sasl_same_tenant_preserves_groups_and_pending_sync(Config) ->
+    repeated_sasl_preserves_groups_and_pending_sync(Config, <<"carol">>, <<"t1">>).
+
+repeated_sasl_cross_tenant_preserves_groups_and_pending_sync(Config) ->
+    repeated_sasl_preserves_groups_and_pending_sync(Config, <<"bob">>, <<"t2">>).
+
+repeated_sasl_preserves_groups_and_pending_sync(Config, SecondUser, OtherTenant) ->
+    Topic = <<"reauth.identity">>,
+    ok = application:set_env(broker_security, acl,
+                             [#{effect => allow, principal => <<"alice">>,
+                                action => publish, pattern => <<"kafka/", Topic/binary>>}]),
+    Leader = authed_connect(Config, <<"carol">>, <<"pw">>),
+    Follower = authed_connect(Config, <<"alice">>, <<"pw">>),
+    Group = <<"reauth-group">>,
+    LeaderMember = <<"member-a">>,
+    FollowerMember = <<"member-z">>,
+    #{error := 0, generation := 1} =
+        join_group(Leader, Group, LeaderMember, []),
+    Joining = async(fun() -> join_group(Follower, Group, FollowerMember, []) end),
+    ok = wait_group_state(<<"t1">>, Group, join_waiters, FollowerMember),
+    #{error := 0, generation := Generation} =
+        join_group(Leader, Group, LeaderMember, []),
+    #{error := 0, generation := Generation} = async_result(Joining),
+    %% Park a SyncGroup response in this connection before attempting re-auth.
+    SyncCorr = send_request(Follower, 14, 3,
+                           sync_group_body(Group, Generation, FollowerMember, [])),
+    ok = wait_group_state(<<"t1">>, Group, sync_waiters, FollowerMember),
+    Auth = request(Follower, 36, 1,
+                   kafka_codec:bytes(<<0, SecondUser/binary, 0, "pw">>)),
+    <<58:16/signed, _/binary>> = Auth,
+    %% The original principal still owns its publish ACL.
+    ?assertEqual({0, 0}, produce_one(Follower, Topic, 0, undefined, <<"still-alice">>)),
+    Assignment = <<"original-tenant-assignment">>,
+    {0, Assignment} = sync_group(Leader, Group, Generation, LeaderMember,
+                                 [{LeaderMember, Assignment},
+                                  {FollowerMember, Assignment}]),
+    %% The old tenant/group pending_sync entry still receives this response.
+    {SyncCorr, SyncResponse} = recv_response(Follower#c.s, SyncCorr),
+    {ok, #{error := 0, assignment := Assignment}} =
+        parse_sync_group(SyncResponse),
+    ?assertEqual(0, heartbeat(Follower, Group, Generation, FollowerMember)),
+    case OtherTenant of
+        <<"t1">> -> ok;
+        _ -> ?assertEqual({error, 25},
+                          kafka_group:heartbeat(OtherTenant, Group, Generation,
+                                                FollowerMember))
+    end,
+    ok.
+
+anonymous_sasl_cannot_replace_identity_with_pending_state(Config) ->
+    C = connect(Config),
+    Group = <<"anonymous-reauth">>,
+    MemberId = <<"anonymous-member">>,
+    #{error := 0, generation := 1} = join_group(C, Group, MemberId, []),
+    _Sync = send_request(C, 14, 3,
+                         sync_group_body(Group, 1, MemberId, [])),
+    ok = wait_group_state(<<"t0">>, Group, sync_waiters, MemberId),
+    Auth = kafka_codec:bytes(<<0, "alice", 0, "pw">>),
+    <<58:16/signed, _/binary>> = request(C, 36, 1, Auth),
+    <<58:16/signed, _/binary>> = request(C, 36, 1, Auth),
+    ?assertEqual({error, 27}, kafka_group:heartbeat(<<"t0">>, Group, 1, MemberId)),
+    ?assertEqual({error, 25},
+                 kafka_group:heartbeat(<<"t1">>, Group, 1, MemberId)),
+    ok.
+
+required_sasl_blocks_reads_before_authentication(Config) ->
+    ok = application:set_env(broker_security, require_auth, [<<"kafka">>]),
+    C = connect(Config),
+    Body = iolist_to_binary(
+             [kafka_codec:nullable_array(fun kafka_codec:string/1,
+                                        [<<"secret">>]),
+              kafka_codec:bool(false)]),
+    ?assertError(_, request(C, 3, 8, Body)),
+    %% Failed authentication does not authenticate the connection, but it also
+    %% must not open the pre-SASL gate. A valid retry is still allowed.
+    Retry = connect(Config),
+    <<58:16/signed, _/binary>> =
+        request(Retry, 36, 1, kafka_codec:bytes(<<0, "alice", 0, "wrong">>)),
+    <<0:16/signed, _/binary>> =
+        request(Retry, 36, 1, kafka_codec:bytes(<<0, "alice", 0, "pw">>)),
+    {ok, [#{name := <<"secret">>, error := 0}]} =
+        parse_metadata_response(request(Retry, 3, 8, Body)),
     ok.
 
 %%%_* docs/security.md §4: the ACL gate on the produce path --------------------
@@ -447,6 +728,298 @@ acl_allows_a_produce_inside_the_rule(Config) ->
     ?assert(Base >= 0),
     ok.
 
+%%%_* ADR-036: read-side tenant isolation ------------------------------------
+
+interleaved_tenants_destinations_and_partitions_keep_shared_offsets(Config) ->
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    B = authed_connect(Config, <<"bob">>, <<"pw">>),
+    Topic = <<"shared.offsets">>,
+    Other = <<"other.offsets">>,
+    ?assertEqual({0, 0}, produce_one(A, Topic, 0, undefined, <<"a0">>)),
+    ?assertEqual({0, 1}, produce_one(B, Topic, 0, undefined, <<"b1">>)),
+    ?assertEqual({0, 0}, produce_one(B, Other, 0, undefined, <<"other0">>)),
+    ?assertEqual({0, 2}, produce_one(A, Topic, 0, undefined, <<"a2">>)),
+    ?assertEqual({0, 3}, produce_one(B, Topic, 0, undefined, <<"b3">>)),
+    ?assertEqual({0, 0}, produce_one(A, Topic, 1, undefined, <<"a-part1">>)),
+    {4, Records} = fetch(A, Topic, 0, 0),
+    ?assertEqual([0, 2], [maps:get(offset, R) || R <- Records]),
+    ?assertEqual([<<"a0">>, <<"a2">>], [maps:get(value, R) || R <- Records]),
+    {4, BRecords} = fetch(B, Topic, 0, 0),
+    ?assertEqual([1, 3], [maps:get(offset, R) || R <- BRecords]),
+    ?assertEqual([<<"b1">>, <<"b3">>], [maps:get(value, R) || R <- BRecords]),
+    ?assertMatch({1, [_]}, fetch(B, Other, 0, 0)),
+    ?assertEqual({1, []}, fetch(A, Other, 0, 0)),
+    ?assertMatch({1, [_]}, fetch(A, Topic, 1, 0)),
+    ?assertEqual({1, []}, fetch(B, Topic, 1, 0)),
+    %% The returned Kafka B and physical WAL offsets are different coordinate
+    %% systems: foreign destinations in the same partition consume Abs, not B.
+    {ok, Page, _} = broker_queue:read_from(0, 0, 16),
+    {Abs, #broker_message{tenant_id = <<"t2">>, destination = OtherDest}} =
+        hd([{O, M} || {O, #broker_message{destination = D} = M} <- Page,
+                       D =:= <<"kafka/", Other/binary>>]),
+    ?assertEqual(<<"kafka/", Other/binary>>, OtherDest),
+    ?assert(Abs >= 1),
+    ok.
+
+offset_holes_and_an_empty_visible_tail(Config) ->
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    B = authed_connect(Config, <<"bob">>, <<"pw">>),
+    Topic = <<"holes.tail">>,
+    ?assertEqual({0, 0}, produce_one(A, Topic, 0, undefined, <<"a">>)),
+    ?assertEqual({0, 1}, produce_one(B, Topic, 0, undefined, <<"b">>)),
+    ?assertEqual({0, 2}, produce_one(B, Topic, 0, undefined, <<"b2">>)),
+    {3, Tail} = fetch(A, Topic, 0, 2),
+    ?assertEqual([], Tail),
+    {0, 3} = list_offsets(A, Topic, 0),
+    ?assertEqual({3, []}, fetch(A, Topic, 0, 3)),
+    ?assertEqual({0, 3}, produce_one(A, Topic, 0, undefined, <<"a3">>)),
+    {4, Records} = fetch(A, Topic, 0, 2),
+    ?assertMatch([#{offset := 3, value := <<"a3">>}], Records),
+    ok.
+
+mqtt_produced_records_are_visible_only_to_their_tenant(Config) ->
+    {ok, _} = application:ensure_all_started(broker_proto_mqtt),
+    {MA, #connack{return_code = 0}} = mqtt_open(#{client_id => <<"mqtt-a">>,
+                                                 username => <<"alice">>, password => <<"pw">>}),
+    {MB, #connack{return_code = 0}} = mqtt_open(#{client_id => <<"mqtt-b">>,
+                                                 username => <<"bob">>, password => <<"pw">>}),
+    Topic = <<"kafka/mqtt.bridge">>,
+    mqtt_publish(MA, 1, Topic, <<"from-mqtt-a">>, 1),
+    mqtt_publish(MB, 2, Topic, <<"from-mqtt-b">>, 1),
+    #puback{packet_id = 1} = mqtt_recv(maps:get(sock, MA)),
+    #puback{packet_id = 2} = mqtt_recv(maps:get(sock, MB)),
+    {ok, Env} = broker_router:env(),
+    {ok, [{Partition, _}]} = broker_router_hash:route(
+                              Topic, #route_ctx{tenant_id = <<"t1">>,
+                                               publisher = <<"alice">>,
+                                               reliability = fsync}, Env),
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    B = authed_connect(Config, <<"bob">>, <<"pw">>),
+    {2, AR} = fetch(A, <<"mqtt.bridge">>, Partition, 0),
+    {2, BR} = fetch(B, <<"mqtt.bridge">>, Partition, 0),
+    ?assertEqual([0, 1], lists:sort([maps:get(offset, R) || R <- AR ++ BR])),
+    ?assertEqual([<<"from-mqtt-a">>], [maps:get(value, R) || R <- AR]),
+    ?assertEqual([<<"from-mqtt-b">>], [maps:get(value, R) || R <- BR]),
+    ?assertEqual({ok, normal}, mqtt_close(MA)),
+    ?assertEqual({ok, normal}, mqtt_close(MB)),
+    ok.
+
+forged_tenant_headers_cannot_change_record_ownership(Config) ->
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    B = authed_connect(Config, <<"bob">>, <<"pw">>),
+    Records = [#{offset => 0, timestamp => 1, key => undefined, value => <<"owned-by-a">>,
+                 headers => [{<<"tenant_id">>, <<"t2">>},
+                             {<<"principal">>, <<"bob">>}]}],
+    Batch = iolist_to_binary(kafka_codec:encode_record_batch(0, Records)),
+    ?assertEqual({0, 0}, produce_batch(A, <<"forged.headers">>, 0, Batch)),
+    ?assertMatch({1, [_]}, fetch(A, <<"forged.headers">>, 0, 0)),
+    ?assertEqual({1, []}, fetch(B, <<"forged.headers">>, 0, 0)),
+    ok.
+
+same_group_name_scopes_members_and_offsets_by_tenant(Config) ->
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    B = authed_connect(Config, <<"bob">>, <<"pw">>),
+    Group = <<"same-group">>,
+    Member = <<"same-member">>,
+    Topic = <<"group.topic">>,
+    #{error := 79, member_id := AliceGenerated} =
+        join_group(A, Group, <<>>, []),
+    #{error := 79, member_id := BobGenerated} =
+        join_group(B, Group, <<>>, []),
+    ?assert(AliceGenerated =/= BobGenerated),
+    %% Choose the same wire member id in both tenants; the coordinator must not
+    %% share membership merely because the ids and group name are identical.
+    #{error := 0, generation := 1, members := [Member]} =
+        join_group(A, Group, Member, []),
+    #{error := 0, generation := 1, members := [Member]} =
+        join_group(B, Group, Member, []),
+    {0, _} = commit_offsets(A, Group, 1, Member, [{Topic, [{0, 7, <<"a">>}]}]),
+    {0, _} = commit_offsets(B, Group, 1, Member, [{Topic, [{0, 13, <<"b">>}]}]),
+    ?assertEqual({7, [{Topic, 0, 7, <<"a">>, 0}]}, fetch_offsets(A, Group, [{Topic, [0]}])),
+    ?assertEqual({13, [{Topic, 0, 13, <<"b">>, 0}]}, fetch_offsets(B, Group, [{Topic, [0]}])),
+    ?assertEqual({7, [{Topic, 0, 7, <<"a">>, 0}]}, fetch_offsets(A, Group, undefined)),
+    ?assertEqual({13, [{Topic, 0, 13, <<"b">>, 0}]}, fetch_offsets(B, Group, undefined)),
+    ?assertEqual(25, heartbeat(A, Group, 1, <<"foreign-member">>)),
+    {0, <<"bob-assignment">>} = sync_group(B, Group, 1, Member,
+                                            [{Member, <<"bob-assignment">>}]),
+    {0, [Member]} = leave_group(A, Group, [Member]),
+    ?assertMatch({ok, _}, parse_simple_error(request(B, 12, 3,
+        iolist_to_binary([kafka_codec:string(Group), kafka_codec:int32(1),
+                          kafka_codec:string(Member)])))),
+    ok.
+
+consume_acl_denial_has_no_data_count_or_metadata_side_channel(Config) ->
+    Writer = authed_connect(Config, <<"alice">>, <<"pw">>),
+    Topic = <<"acl.secret">>,
+    Other = <<"acl.hidden">>,
+    Group = <<"acl-offsets">>,
+    ?assertEqual({0, 0}, produce_one(Writer, Topic, 0, undefined, <<"secret">>)),
+    {0, _} = commit_offsets(Writer, Group, 0, <<"writer">>,
+                            [{Topic, [{0, 5, <<"visible">>}]},
+                             {Other, [{0, 9, <<"hidden">>}]}]),
+    ok = application:set_env(broker_security, acl,
+                             [#{effect => allow, principal => <<"alice">>,
+                                action => publish, pattern => <<"kafka/acl.secret">>},
+                              #{effect => allow, principal => <<"carol">>,
+                                action => subscribe, pattern => <<"kafka/acl.secret">>}]),
+    Denied = authed_connect(Config, <<"bob">>, <<"pw">>),
+    MetadataBody = iolist_to_binary(
+                     [kafka_codec:nullable_array(fun kafka_codec:string/1,
+                                                 [<<"acl.secret">>]), <<0>>]),
+    {ok, [#{name := <<"acl.secret">>, error := 29, partitions := []}]} =
+        parse_metadata_response(request(Denied, 3, 8, MetadataBody)),
+    {ok, [#{partitions := ListPartitions}]} =
+        parse_list_offsets(request(Denied, 2, 5, list_offsets_body(<<"acl.secret">>, 0))),
+    ?assert(ListPartitions =/= []),
+    ?assert(lists:all(fun(#{error := Code}) -> Code =:= 29 end, ListPartitions)),
+    {ok, [#{partitions := FetchPartitions}]} =
+        parse_fetch(request(Denied, 1, 11, fetch_body(<<"acl.secret">>, 0, 0))),
+    ?assert(FetchPartitions =/= []),
+    ?assert(lists:all(fun(#{error := Code, high := -1, records := []}) ->
+                              Code =:= 29
+                      end, FetchPartitions)),
+    ?assertEqual({-1, [{<<"acl.secret">>, 0, -1, <<>>, 29}]},
+                 fetch_offsets(Denied, <<"no-leak">>, [{<<"acl.secret">>, [0]}])),
+    %% Positive control: another principal in the owner tenant can consume it.
+    Owner = authed_connect(Config, <<"carol">>, <<"pw">>),
+    ?assertMatch({1, [_]}, fetch(Owner, <<"acl.secret">>, 0, 0)),
+    %% Null topics means "all committed offsets", not "return nothing". Stored
+    %% topics outside this principal's ACL are omitted rather than disclosed.
+    ?assertEqual({-1, []}, fetch_offsets(Denied, Group, undefined)),
+    ?assertEqual({5, [{Topic, 0, 5, <<"visible">>, 0}]},
+                 fetch_offsets(Owner, Group, undefined)),
+    ok.
+
+compound_filtering_crosses_scan_pages(Config) ->
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    Topic = <<"paged.tenants">>,
+    Destination = <<"kafka/", Topic/binary>>,
+    lists:foreach(fun(_N) ->
+                          seed_message(Destination, <<"t2">>, <<"bob">>)
+                  end, lists:seq(1, 270)),
+    ?assertEqual({0, 270}, produce_one(A, Topic, 0, undefined, <<"alice">>)),
+    ?assertMatch({271, [#{offset := 270, value := <<"alice">>}]},
+                 fetch(A, Topic, 0, 0)),
+    ok.
+
+restart_preserves_compound_filtering_and_offset_holes(Config) ->
+    A = authed_connect(Config, <<"alice">>, <<"pw">>),
+    B = authed_connect(Config, <<"bob">>, <<"pw">>),
+    Topic = <<"restart.holes">>,
+    ?assertEqual({0, 0}, produce_one(A, Topic, 0, undefined, <<"a0">>)),
+    ?assertEqual({0, 1}, produce_one(B, Topic, 0, undefined, <<"b1">>)),
+    ?assertEqual({0, 2}, produce_one(B, Topic, 0, undefined, <<"b2">>)),
+    Config1 = restart_storage(Config),
+    A2 = authed_connect(Config1, <<"alice">>, <<"pw">>),
+    B2 = authed_connect(Config1, <<"bob">>, <<"pw">>),
+    {3, AR} = fetch(A2, Topic, 0, 0),
+    ?assertEqual([0], [maps:get(offset, R) || R <- AR]),
+    ?assertEqual([<<"a0">>], [maps:get(value, R) || R <- AR]),
+    {3, BR} = fetch(B2, Topic, 0, 0),
+    ?assertEqual([1, 2], [maps:get(offset, R) || R <- BR]),
+    ?assertEqual([<<"b1">>, <<"b2">>], [maps:get(value, R) || R <- BR]),
+    ok.
+
+restart_storage(Config) ->
+    stop_all(),
+    {ok, _} = application:ensure_all_started(broker_storage),
+    ok = create_partitions(),
+    {ok, _} = application:ensure_all_started(broker_proto_kafka),
+    [{port, listener_port()} | Config].
+
+%% The shared MQTT helper's v5 reader expects this accessor in its including
+%% module (the v3 bridge below only needs mqtt_open/publish/recv/close).
+csock(#{sock := S}) -> S.
+
+seed_message(Destination, Tenant, Payload) ->
+    Msg = #broker_message{message_id = message_id(), tenant_id = Tenant,
+                          destination = Destination, partition_id = 0,
+                          payload = Payload, payload_encoding = raw,
+                          headers = #{}, proto_meta = #{}, persistence = durable,
+                          reliability = fsync, created_at = 1,
+                          expires_at = undefined, event = undefined},
+    {ok, _} = broker_queue:append(0, Msg, fsync),
+    ok.
+
+message_id() ->
+    integer_to_binary(erlang:unique_integer([positive, monotonic])).
+
+async(Fun) ->
+    Parent = self(),
+    Ref = make_ref(),
+    _Pid = spawn_monitor(fun() -> Parent ! {async_result, Ref, Fun()} end),
+    Ref.
+
+async_result(Ref) ->
+    receive
+        {async_result, Ref, Result} ->
+            erlang:demonitor(Ref, [flush]),
+            Result;
+        {'DOWN', Ref, process, _Pid, Reason} ->
+            exit({async_failed, Reason})
+    after 5000 ->
+        exit({async_timeout, Ref})
+    end.
+
+wait_for_group_join(Pid, Tenant, Group, Member) ->
+    wait_for_group_join(Pid, Tenant, Group, Member,
+                        erlang:monotonic_time(millisecond) + 5000).
+
+wait_for_group_join(Pid, Tenant, Group, Member, Deadline) ->
+    {messages, Messages} = process_info(Pid, messages),
+    Now = erlang:monotonic_time(millisecond),
+    case lists:any(
+           fun({'$gen_call', _, {join, {T, G}, M, _, _, _, _, _, _}}) ->
+                   T =:= Tenant andalso G =:= Group andalso M =:= Member;
+              (_) -> false
+           end, Messages) of
+        true -> ok;
+        false when Now >= Deadline ->
+            exit({group_join_not_queued, Member});
+        false ->
+            erlang:yield(),
+            wait_for_group_join(Pid, Tenant, Group, Member, Deadline)
+    end.
+
+wait_group_state(Tenant, Group, Field, Member) ->
+    wait_group_state(Tenant, Group, Field, Member, 1000).
+
+wait_group_state(_Tenant, _Group, Field, Member, 0) ->
+    exit({group_state_timeout, Field, Member});
+wait_group_state(Tenant, Group, Field, Member, Left) ->
+    Groups = maps:get(groups, sys:get_state(kafka_group)),
+    case maps:find({Tenant, Group}, Groups) of
+        {ok, Grp} ->
+            case maps:is_key(Member, maps:get(Field, Grp)) of
+                true -> ok;
+                false -> timer:sleep(10), wait_group_state(Tenant, Group, Field,
+                                                           Member, Left - 10)
+            end;
+        error ->
+            timer:sleep(10),
+            wait_group_state(Tenant, Group, Field, Member, Left - 10)
+    end.
+
+wait_for_group_commit(Pid, Tenant, Group, Topics) ->
+    wait_for_group_commit(Pid, Tenant, Group, Topics, 1000).
+
+wait_for_group_commit(_Pid, _Tenant, _Group, _Topics, 0) ->
+    exit(commit_not_queued);
+wait_for_group_commit(Pid, Tenant, Group, Topics, Left) ->
+    Offsets = [{T, P, O, M} || {T, Parts} <- Topics, {P, O, M} <- Parts],
+    {messages, Messages} = process_info(Pid, messages),
+    case lists:any(fun({'$gen_call', _, {commit, {T, G}, _, Offs}}) ->
+                           T =:= Tenant andalso G =:= Group andalso Offs =:= Offsets;
+                      (_) -> false
+                   end, Messages) of
+        true -> ok;
+        false when Left =< 10 ->
+            exit({commit_not_queued, Messages});
+        false ->
+            timer:sleep(10),
+            wait_for_group_commit(Pid, Tenant, Group, Topics, Left - 10)
+    end.
+
 %%%_* Byte-level client ----------------------------------------------------
 
 connect(Config) ->
@@ -466,14 +1039,48 @@ request_frame(S, ApiKey, Version, Body, Corr) ->
     Resp.
 
 request_frame_with_id(S, ApiKey, Version, Body, Corr) ->
+    ok = send_request_frame(S, ApiKey, Version, Body, Corr),
+    recv_response(S, Corr).
+
+send_request(#c{s = S}, ApiKey, Version, Body) ->
+    Corr = erlang:unique_integer([positive]),
+    ok = send_request_frame(S, ApiKey, Version, Body, Corr),
+    Corr.
+
+send_request_frame(S, ApiKey, Version, Body, Corr) ->
     ClientId = <<"ct">>,
     Payload = <<ApiKey:16/signed, Version:16/signed, Corr:32/signed,
                 (byte_size(ClientId)):16/signed, ClientId/binary, Body/binary>>,
-    ok = gen_tcp:send(S, <<(byte_size(Payload)):32/signed, Payload/binary>>),
+    gen_tcp:send(S, <<(byte_size(Payload)):32/signed, Payload/binary>>).
+
+connection_pid(Module) ->
+    case [P || P <- erlang:processes(),
+               case process_info(P, dictionary) of
+                   {dictionary, Dict} ->
+                       proplists:get_value('$initial_call', Dict) =:=
+                           {Module, init, 1};
+                   _ -> false
+               end] of
+        [Pid] -> Pid;
+        Pids -> exit({connection_pid, Module, Pids})
+    end.
+
+recv_response(S, Corr) ->
+    {Corr, Resp} = recv_response_any(S),
+    {Corr, Resp}.
+
+recv_response_any(S) ->
     {ok, <<Size:32/signed>>} = gen_tcp:recv(S, 4, 10000),
     {ok, Frame} = gen_tcp:recv(S, Size, 10000),
     <<Corr:32/signed, Resp/binary>> = Frame,
     {Corr, Resp}.
+
+recv_through(S, Corr, Acc) ->
+    {NextCorr, Response} = recv_response_any(S),
+    case NextCorr of
+        Corr -> {lists:reverse(Acc), Response};
+        _ -> recv_through(S, Corr, [{NextCorr, Response} | Acc])
+    end.
 
 %%%_* Requests -------------------------------------------------------------
 
@@ -538,60 +1145,83 @@ fetch_body(Topic, Partition, Offset) ->
        kafka_codec:array(fun(X) -> X end, []),     % forgotten
        kafka_codec:string(<<>>)]).                 % rack id
 
+list_offsets_body(Topic, Partition) ->
+    iolist_to_binary(
+      [kafka_codec:int32(-1),
+       kafka_codec:int8(0),
+       kafka_codec:array(
+         fun({T, Part}) ->
+                 iolist_to_binary(
+                   [kafka_codec:string(T),
+                    kafka_codec:array(
+                      fun(Ts) ->
+                              iolist_to_binary(
+                                [kafka_codec:int32(Part),
+                                 kafka_codec:int32(-1),
+                                 kafka_codec:int64(Ts)])
+                      end, [-2, -1])])
+         end, [{Topic, Partition}])]).
+
+parse_metadata_response(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    {_Brokers, R2} = kafka_codec:get_array(fun parse_broker/1, R1),
+    {_ClusterId, R3} = kafka_codec:get_nullable_string(R2),
+    {_Controller, R4} = kafka_codec:get_int32(R3),
+    {Topics, _} = kafka_codec:get_array(fun parse_metadata_topic_response/1, R4),
+    {ok, [#{name => Name, error => Error, partitions => Parts}
+          || {Name, Error, Parts} <- Topics]}.
+
+parse_metadata_topic_response(Bin) ->
+    {Error, R1} = kafka_codec:get_int16(Bin),
+    {Name, R2} = kafka_codec:get_string(R1),
+    {_Internal, R3} = kafka_codec:get_int8(R2),
+    {Partitions, R4} = kafka_codec:get_array(fun parse_metadata_partition/1, R3),
+    {_AuthOps, R5} = kafka_codec:get_int32(R4),
+    {{Name, Error, Partitions}, R5}.
+
 list_offsets(C, Topic, Partition) ->
-    Body = iolist_to_binary(
-             [kafka_codec:int32(-1),
-              kafka_codec:int8(0),
-              kafka_codec:array(
-                fun({T, Part}) ->
-                        iolist_to_binary(
-                          [kafka_codec:string(T),
-                           kafka_codec:array(
-                             fun(Ts) ->
-                                     iolist_to_binary(
-                                       [kafka_codec:int32(Part),
-                                        kafka_codec:int32(-1),
-                                        kafka_codec:int64(Ts)])
-                             end, [-2, -1])])
-                end, [{Topic, Partition}])]),
-    Resp = request(C, 2, 5, Body),
+    Resp = request(C, 2, 5, list_offsets_body(Topic, Partition)),
     {ok, [#{partitions := Parts}]} = parse_list_offsets(Resp),
     [Earliest, Latest] = [O || #{offset := O} <- Parts],
     {Earliest, Latest}.
 
 join_group(C, Group, MemberId, Protocols) ->
-    Body = iolist_to_binary(
-             [kafka_codec:string(Group),
-              kafka_codec:int32(6000),
-              kafka_codec:int32(10000),
-              kafka_codec:string(MemberId),
-              kafka_codec:nullable_string(undefined),
-              kafka_codec:string(<<"consumer">>),
-              kafka_codec:array(
-                fun({Name, Meta}) ->
-                        iolist_to_binary([kafka_codec:string(Name),
-                                          kafka_codec:bytes(Meta)])
-                end, Protocols)]),
-    Resp = request(C, 11, 5, Body),
+    Resp = request(C, 11, 5, join_group_body(Group, MemberId, Protocols)),
     {ok, #{error := Error, generation := Gen, member_id := NewId,
            leader := Leader, members := Members}} = parse_join_group(Resp),
     #{error => Error, generation => Gen, member_id => NewId,
       leader => Leader, members => Members}.
 
+join_group_body(Group, MemberId, Protocols) ->
+    iolist_to_binary(
+      [kafka_codec:string(Group),
+       kafka_codec:int32(6000),
+       kafka_codec:int32(10000),
+       kafka_codec:string(MemberId),
+       kafka_codec:nullable_string(undefined),
+       kafka_codec:string(<<"consumer">>),
+       kafka_codec:array(
+         fun({Name, Meta}) ->
+                 iolist_to_binary([kafka_codec:string(Name),
+                                   kafka_codec:bytes(Meta)])
+         end, Protocols)]).
+
 sync_group(C, Group, Gen, MemberId, Assignments) ->
-    Body = iolist_to_binary(
-             [kafka_codec:string(Group),
-              kafka_codec:int32(Gen),
-              kafka_codec:string(MemberId),
-              kafka_codec:nullable_string(undefined),
-              kafka_codec:array(
-                fun({Id, Data}) ->
-                        iolist_to_binary([kafka_codec:string(Id),
-                                          kafka_codec:bytes(Data)])
-                end, Assignments)]),
-    Resp = request(C, 14, 3, Body),
+    Resp = request(C, 14, 3, sync_group_body(Group, Gen, MemberId, Assignments)),
     {ok, #{error := Error, assignment := Assignment}} = parse_sync_group(Resp),
     {Error, Assignment}.
+
+sync_group_body(Group, Gen, MemberId, Assignments) ->
+    iolist_to_binary(
+      [kafka_codec:string(Group),
+       kafka_codec:int32(Gen),
+       kafka_codec:string(MemberId),
+       kafka_codec:nullable_string(undefined),
+       kafka_codec:array(
+         fun({Id, Data}) ->
+                 iolist_to_binary([kafka_codec:string(Id),
+                                   kafka_codec:bytes(Data)])
+         end, Assignments)]).
 
 heartbeat(C, Group, Gen, MemberId) ->
     Body = iolist_to_binary([kafka_codec:string(Group),
@@ -646,9 +1276,10 @@ fetch_offsets(C, Group, Topics) ->
                            kafka_codec:array(fun kafka_codec:int32/1, Parts)])
                 end, Topics)]),
     Resp = request(C, 9, 5, Body),
-    {ok, Entries} = parse_fetch_offsets(Resp),
+    {ok, Error, Entries} = parse_fetch_offsets(Resp),
+    ?assertEqual(0, Error),
     Offset = case Entries of
-                 [{_, _, O, _} | _] -> O;
+                 [{_, _, O, _, _} | _] -> O;
                  [] -> -1
              end,
     {Offset, Entries}.
@@ -842,6 +1473,10 @@ parse_sync_group(Bin) ->
     {Assignment, _R3} = kafka_codec:get_bytes(R2),
     {ok, #{error => Error, assignment => Assignment}}.
 
+parse_sync_assignment(Bin) ->
+    {ok, #{error := 0, assignment := Assignment}} = parse_sync_group(Bin),
+    Assignment.
+
 parse_simple_error(Bin) ->
     {_Throttle, R1} = kafka_codec:get_int32(Bin),
     {Error, _R2} = kafka_codec:get_int16(R1),
@@ -877,18 +1512,18 @@ parse_commit_partition(Bin) ->
 parse_fetch_offsets(Bin) ->
     {_Throttle, R1} = kafka_codec:get_int32(Bin),
     {Topics, R2} = kafka_codec:get_array(fun parse_fetch_offsets_topic/1, R1),
-    {_Error, _R3} = kafka_codec:get_int16(R2),
-    {ok, lists:append(Topics)}.
+    {Error, _R3} = kafka_codec:get_int16(R2),
+    {ok, Error, lists:append(Topics)}.
 
 parse_fetch_offsets_topic(Bin) ->
     {Name, R1} = kafka_codec:get_string(Bin),
     {Parts, R2} = kafka_codec:get_array(fun parse_fetch_offsets_partition/1, R1),
-    {[{Name, P, O, M} || {P, O, M} <- Parts], R2}.
+    {[{Name, P, O, M, E} || {P, O, M, E} <- Parts], R2}.
 
 parse_fetch_offsets_partition(Bin) ->
     {Partition, R1} = kafka_codec:get_int32(Bin),
     {Offset, R2} = kafka_codec:get_int64(R1),
     {_LeaderEpoch, R3} = kafka_codec:get_int32(R2),
     {Meta, R4} = kafka_codec:get_nullable_string(R3),
-    {_Error, R5} = kafka_codec:get_int16(R4),
-    {{Partition, Offset, case Meta of undefined -> <<>>; _ -> Meta end}, R5}.
+    {Error, R5} = kafka_codec:get_int16(R4),
+    {{Partition, Offset, case Meta of undefined -> <<>>; _ -> Meta end, Error}, R5}.

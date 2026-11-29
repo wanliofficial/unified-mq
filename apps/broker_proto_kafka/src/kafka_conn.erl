@@ -71,7 +71,7 @@
     sasl_done = false :: boolean(),
     port = 0 :: inet:port_number(),
     groups = #{} :: #{binary() => binary()},   % group => member id
-    pending_sync = #{} :: #{{binary(), binary()} => integer()},
+    pending_sync = #{} :: #{{binary(), binary(), binary(), integer()} => integer()},
     producer_id = 1 :: integer(),
     %% S12-B (ADR-032 D7): whether this connection holds a row in
     %% `connections_current'. Metrics may be off, in which case nothing was
@@ -97,7 +97,7 @@ terminate(_Reason, #st{groups = Groups, counted = Counted} = St) ->
     ok = broker_admission:release(St#st.admission),
     maps:foreach(fun(Group, MemberId) ->
                          _ = try
-                             kafka_group:close_member(Group, MemberId)
+                             kafka_group:close_member(St#st.tenant, Group, MemberId)
                          catch
                              _:_ -> ok
                          end
@@ -127,9 +127,10 @@ handle_info({tcp_error, Socket, Reason}, #st{socket = Socket} = St) ->
     {stop, {socket_error, Reason}, St};
 handle_info({ssl_error, Socket, Reason}, #st{socket = Socket} = St) ->
     {stop, {socket_error, Reason}, St};
-handle_info({kafka_sync_result, Group, MemberId, Assignment},
-            #st{pending_sync = Pending} = St) ->
-    case maps:take({Group, MemberId}, Pending) of
+handle_info({kafka_sync_result, {Tenant, Group}, Generation, MemberId, Assignment},
+            #st{tenant = Tenant, pending_sync = Pending} = St) ->
+    Key = {Tenant, Group, MemberId, Generation},
+    case maps:take(Key, Pending) of
         {Corr, Rest} ->
             Body = <<0:32/signed, 0:16/signed,
                      (kafka_codec:bytes(Assignment))/binary>>,
@@ -193,31 +194,40 @@ dispatch(?SASL_HANDSHAKE, 1, Corr, Body, St) ->
     handle_sasl_handshake(Corr, Body, St);
 dispatch(?SASL_AUTHENTICATE, 1, Corr, Body, St) ->
     handle_sasl_authenticate(Corr, Body, St);
-dispatch(?METADATA, 8, Corr, Body, St) ->
+dispatch(_ApiKey, _Version, _Corr, _Body,
+         #st{sasl_done = false} = St) ->
+    case broker_security:auth_required(<<"kafka">>) of
+        true -> {stop, normal, St};
+        false -> dispatch_authenticated(_ApiKey, _Version, _Corr, _Body, St)
+    end;
+dispatch(ApiKey, Version, Corr, Body, St) ->
+    dispatch_authenticated(ApiKey, Version, Corr, Body, St).
+
+dispatch_authenticated(?METADATA, 8, Corr, Body, St) ->
     handle_metadata(Corr, Body, St);
-dispatch(?PRODUCE, 8, Corr, Body, St) ->
+dispatch_authenticated(?PRODUCE, 8, Corr, Body, St) ->
     handle_produce(Corr, Body, St);
-dispatch(?FETCH, 11, Corr, Body, St) ->
+dispatch_authenticated(?FETCH, 11, Corr, Body, St) ->
     handle_fetch(Corr, Body, St);
-dispatch(?LIST_OFFSETS, 5, Corr, Body, St) ->
+dispatch_authenticated(?LIST_OFFSETS, 5, Corr, Body, St) ->
     handle_list_offsets(Corr, Body, St);
-dispatch(?FIND_COORDINATOR, 2, Corr, Body, St) ->
+dispatch_authenticated(?FIND_COORDINATOR, 2, Corr, Body, St) ->
     handle_find_coordinator(Corr, Body, St);
-dispatch(?JOIN_GROUP, 5, Corr, Body, St) ->
+dispatch_authenticated(?JOIN_GROUP, 5, Corr, Body, St) ->
     handle_join_group(Corr, Body, St);
-dispatch(?SYNC_GROUP, 3, Corr, Body, St) ->
+dispatch_authenticated(?SYNC_GROUP, 3, Corr, Body, St) ->
     handle_sync_group(Corr, Body, St);
-dispatch(?HEARTBEAT, 3, Corr, Body, St) ->
+dispatch_authenticated(?HEARTBEAT, 3, Corr, Body, St) ->
     handle_heartbeat(Corr, Body, St);
-dispatch(?LEAVE_GROUP, 3, Corr, Body, St) ->
+dispatch_authenticated(?LEAVE_GROUP, 3, Corr, Body, St) ->
     handle_leave_group(Corr, Body, St);
-dispatch(?OFFSET_COMMIT, 7, Corr, Body, St) ->
+dispatch_authenticated(?OFFSET_COMMIT, 7, Corr, Body, St) ->
     handle_offset_commit(Corr, Body, St);
-dispatch(?OFFSET_FETCH, 5, Corr, Body, St) ->
+dispatch_authenticated(?OFFSET_FETCH, 5, Corr, Body, St) ->
     handle_offset_fetch(Corr, Body, St);
-dispatch(?INIT_PRODUCER_ID, 0, Corr, Body, St) ->
+dispatch_authenticated(?INIT_PRODUCER_ID, 0, Corr, Body, St) ->
     handle_init_producer_id(Corr, Body, St);
-dispatch(ApiKey, _Version, _Corr, _Body, St) ->
+dispatch_authenticated(ApiKey, _Version, _Corr, _Body, St) ->
     {stop, {unsupported_api, ApiKey}, St}.
 
 %%%_* SASL ----------------------------------------------------------------
@@ -251,7 +261,15 @@ handle_sasl_handshake(Corr, Body, St) ->
 %% broker_security identity table (S7) -- the same table MQTT uses -- so a
 %% Kafka client authenticates into the same identity space as every other
 %% protocol and gets the tenant from the same user record.
-handle_sasl_authenticate(Corr, Body, St) ->
+handle_sasl_authenticate(Corr, _Body, #st{sasl_done = true} = St) ->
+    %% Identity is fixed for the connection lifetime. In particular, never
+    %% replace tenant/principal while groups or pending_sync still belong to the
+    %% old identity. Failed pre-authentication attempts remain retryable.
+    send_response(Corr, sasl_authentication_failed(), St);
+handle_sasl_authenticate(Corr, Body,
+                         #st{sasl_done = false, groups = Groups,
+                             pending_sync = Pending} = St)
+  when map_size(Groups) =:= 0, map_size(Pending) =:= 0 ->
     {AuthBytes, _} = kafka_codec:get_bytes(Body),
     case authenticate(AuthBytes) of
         {ok, Identity} ->
@@ -266,13 +284,17 @@ handle_sasl_authenticate(Corr, Body, St) ->
                       (kafka_codec:int64(0))/binary>>,
             send_response(Corr, Reply, St1);
         {error, _} ->
-            %% error_code 58 = SASL_AUTHENTICATION_FAILED.
-            Reply = <<(kafka_codec:int16(58))/binary,
-                      (kafka_codec:nullable_string(<<"Authentication failed: Invalid username or password">>))/binary,
-                      (kafka_codec:bytes(<<>>))/binary,
-                      (kafka_codec:int64(0))/binary>>,
-            send_response(Corr, Reply, St)
-    end.
+            send_response(Corr, sasl_authentication_failed(), St)
+    end;
+handle_sasl_authenticate(Corr, _Body, St) ->
+    send_response(Corr, sasl_authentication_failed(), St).
+
+sasl_authentication_failed() ->
+    %% error_code 58 = SASL_AUTHENTICATION_FAILED.
+    <<(kafka_codec:int16(58))/binary,
+      (kafka_codec:nullable_string(<<"Authentication failed: Invalid username or password">>))/binary,
+      (kafka_codec:bytes(<<>>))/binary,
+      (kafka_codec:int64(0))/binary>>.
 
 %% @doc Resolve a PLAIN payload against the shared identity table.
 %%
@@ -364,16 +386,7 @@ handle_metadata(Corr, Body, St) ->
                 undefined -> [];
                 List -> List
             end,
-    Partitions = partition_count(),
-    TopicEntries =
-        [iolist_to_binary(
-           [<<0:16/signed>>,                         % error: NONE
-            kafka_codec:string(Name),
-            <<0:8>>,                                 % is_internal
-            kafka_codec:array(fun(P) -> partition_entry(P) end,
-                              lists:seq(0, Partitions - 1)),
-            <<-1:32/signed>>])                       % topic_authorized_operations
-         || Name <- Names],
+    TopicEntries = [metadata_topic(Name, St) || Name <- Names],
     Brokers = [iolist_to_binary([<<?NODE_ID:32/signed>>,
                                  kafka_codec:string(?HOST),
                                  <<(St#st.port):32/signed>>,
@@ -386,6 +399,29 @@ handle_metadata(Corr, Body, St) ->
                  kafka_codec:array(fun(B) -> B end, TopicEntries),
                  <<-2147483648:32/signed>>]),        % cluster_authorized_operations
     send_response(Corr, BodyOut, St).
+
+%% Metadata is a read-side channel too. Deny before looking at partitions or
+%% touching storage, and omit all partition metadata for the denied topic.
+metadata_topic(Name, St) ->
+    case acl_consume_allowed(Name, St) of
+        true ->
+            Partitions = partition_count(),
+            iolist_to_binary(
+              [<<0:16/signed>>,
+               kafka_codec:string(Name),
+               <<0:8>>,
+               kafka_codec:array(fun(P) -> partition_entry(P) end,
+                                 lists:seq(0, Partitions - 1)),
+               <<-1:32/signed>>]);
+        false ->
+            deny_consume(Name, St),
+            iolist_to_binary(
+              [<<29:16/signed>>,                     % TOPIC_AUTHORIZATION_FAILED
+               kafka_codec:string(Name),
+               <<0:8>>,
+               kafka_codec:array(fun(_P) -> <<>> end, []),
+               <<-1:32/signed>>])
+    end.
 
 partition_entry(P) ->
     iolist_to_binary(
@@ -470,6 +506,20 @@ acl_produce_allowed(Topic, #st{principal = Principal, tenant = Tenant}) ->
       Principal,
       #{action => publish, tenant_id => Tenant,
         destination => destination(Topic)}) =:= allow.
+
+%% Same authorization and anonymous semantics as produce, but action=subscribe.
+%% Every read-side entry point calls this before storage or group state access.
+acl_consume_allowed(Topic, #st{principal = Principal, tenant = Tenant}) ->
+    broker_security:authorize(
+      Principal,
+      #{action => subscribe, tenant_id => Tenant,
+        destination => destination(Topic)}) =:= allow.
+
+deny_consume(Topic, St) ->
+    broker_metrics:inc(authz_failures),
+    logger:warning("kafka consume not authorized topic=~p principal=~p",
+                   [Topic, St#st.principal]),
+    ok.
 
 %% Kafka offsets are per topic-partition and start at 0. The broker partition
 %% is shared by every topic, so the Kafka offset of a record is its index
@@ -575,7 +625,7 @@ handle_fetch(Corr, Body, St) ->
     Responses =
         [begin
              {Name, Parts} = Topic,
-             Encoded = [fetch_partition(Name, P, MaxBytes) || P <- Parts],
+             Encoded = [fetch_partition(Name, P, MaxBytes, St) || P <- Parts],
              iolist_to_binary([kafka_codec:string(Name),
                                kafka_codec:array(fun(X) -> X end, Encoded)])
          end || Topic <- Topics],
@@ -604,75 +654,85 @@ get_forgotten(Bin) ->
     {Parts, R2} = kafka_codec:get_array(fun kafka_codec:get_int32/1, R1),
     {{Name, Parts}, R2}.
 
-fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax) ->
-    case Partition >= 0 andalso Partition < partition_count() of
+fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
+    case acl_consume_allowed(Topic, St) of
         false ->
-            fetch_error(Partition, 3);
+            deny_consume(Topic, St),
+            fetch_error(Partition, 29);
         true ->
-            Limit = max(1, min(MaxBytes, RequestMax div max(1, 8))),
-            case topic_entries(Partition, destination(Topic)) of
-                {ok, Entries, Total} ->
-                    Candidates = [E || {K, _Abs, _Msg} = E <- Entries,
-                                       K >= FetchOffset],
-                    Selected = take_entries(Candidates, Limit, [], 0),
-                    Records = [record_entry(K, Msg) || {K, _Abs, Msg} <- Selected],
-                    Base = case Selected of
-                               [{K0, _, _} | _] -> K0;
-                               [] -> FetchOffset
-                           end,
-                    Batch = kafka_codec:encode_record_batch(Base, Records),
-                    iolist_to_binary(
-                      [<<Partition:32/signed, 0:16/signed>>,
-                       <<Total:64/signed>>,              % high watermark
-                       <<Total:64/signed>>,              % last stable offset
-                       <<0:64/signed>>,                  % log start offset
-                       kafka_codec:nullable_array(fun(X) -> X end, undefined),
-                       <<-1:32/signed>>,                 % preferred read replica
-                       kafka_codec:nullable_bytes(Batch)]);
-                {error, _} ->
-                    fetch_error(Partition, 1)
+            case Partition >= 0 andalso Partition < partition_count() of
+                false ->
+                    fetch_error(Partition, 3);
+                true ->
+                    Limit = max(1, min(MaxBytes, RequestMax div max(1, 8))),
+                    case topic_entries(Partition, destination(Topic), St#st.tenant) of
+                        {ok, Entries, Total} ->
+                            Candidates = [E || {K, _Abs, _Msg} = E <- Entries,
+                                               K >= FetchOffset],
+                            Selected = take_entries(Candidates, Limit, [], 0),
+                            Records = [record_entry(K, Msg) || {K, _Abs, Msg} <- Selected],
+                            Base = case Selected of
+                                       [{K0, _, _} | _] -> K0;
+                                       [] -> FetchOffset
+                                   end,
+                            Batch = kafka_codec:encode_record_batch(Base, Records),
+                            iolist_to_binary(
+                              [<<Partition:32/signed, 0:16/signed>>,
+                               <<Total:64/signed>>,              % shared high watermark B
+                               <<Total:64/signed>>,              % last stable offset
+                               <<0:64/signed>>,                  % log start offset
+                               kafka_codec:nullable_array(fun(X) -> X end, undefined),
+                               <<-1:32/signed>>,                 % preferred read replica
+                               kafka_codec:nullable_bytes(Batch)]);
+                        {error, _} ->
+                            fetch_error(Partition, 1)
+                    end
             end
     end.
 
-%% The broker partition holds messages for several topics, so the Kafka
-%% offset of a record is its index among this topic's records. Scan the whole
-%% partition and hand back `{KafkaOffset, BrokerOffset, Msg}' triples plus the
-%% current end offset (the topic's record count).
+%% Assign destination-wide logical B while scanning physical Abs. A foreign
+%% tenant's destination match consumes B but never enters the returned entries.
 topic_entries(Partition, Destination) ->
+    topic_entries(Partition, Destination, undefined).
+topic_entries(Partition, Destination, Tenant) ->
     case broker_queue:watermarks(Partition) of
         {ok, _Committed, High} ->
-            collect_entries(Partition, 0, High, Destination, 0, []);
+            collect_entries(Partition, 0, High, Destination, Tenant, 0, []);
         {error, Reason} ->
             {error, Reason}
     end.
 
-collect_entries(_Partition, From, High, _Destination, K, Acc) when From >= High ->
+collect_entries(_Partition, From, High, _Destination, _Tenant, K, Acc) when From >= High ->
     {ok, lists:reverse(Acc), K};
-collect_entries(Partition, From, High, Destination, K, Acc) ->
+collect_entries(Partition, From, High, Destination, Tenant, K, Acc) ->
     try broker_queue:read_from(Partition, From, 256) of
         {ok, [], _Next} ->
             {ok, lists:reverse(Acc), K};
         {ok, Page, Next} ->
-            {K1, Acc1} = collect_page(Page, Destination, K, Acc),
+            {K1, Acc1} = collect_page(Page, Destination, Tenant, K, Acc),
             Next1 = case Next > From of
                         true -> Next;
                         false -> From + length(Page)
                     end,
-            collect_entries(Partition, Next1, High, Destination, K1, Acc1);
+            collect_entries(Partition, Next1, High, Destination, Tenant, K1, Acc1);
         {error, Reason} ->
             {error, Reason}
     catch
         Class:Reason -> {error, {read_crashed, {Class, Reason}}}
     end.
 
-collect_page([], _Destination, K, Acc) ->
+collect_page([], _Destination, _Tenant, K, Acc) ->
     {K, Acc};
-collect_page([{Abs, Msg} | Rest], Destination, K, Acc) ->
+collect_page([{Abs, Msg} | Rest], Destination, Tenant, K, Acc) ->
     case Msg#broker_message.destination =:= Destination of
         true ->
-            collect_page(Rest, Destination, K + 1, [{K, Abs, Msg} | Acc]);
+            K1 = K + 1,
+            case Tenant =:= undefined orelse Msg#broker_message.tenant_id =:= Tenant of
+                true -> collect_page(Rest, Destination, Tenant, K1, [{K, Abs, Msg} | Acc]);
+                false -> collect_page(Rest, Destination, Tenant, K1, Acc)
+            end;
         false ->
-            collect_page(Rest, Destination, K, Acc)
+            collect_page(Rest, Destination, Tenant, K, Acc)
     end.
 
 topic_count(Partition, Destination) ->
@@ -728,7 +788,7 @@ handle_list_offsets(Corr, Body, St) ->
     Responses =
         [begin
              {Name, Parts} = Topic,
-             Encoded = [offsets_partition(Name, P) || P <- Parts],
+             Encoded = [offsets_partition(Name, P, St) || P <- Parts],
              iolist_to_binary([kafka_codec:string(Name),
                                kafka_codec:array(fun(X) -> X end, Encoded)])
          end || Topic <- Topics],
@@ -747,22 +807,30 @@ get_offsets_partition(Bin) ->
     {Timestamp, R3} = kafka_codec:get_int64(R2),
     {{Partition, Timestamp}, R3}.
 
-offsets_partition(Topic, {Partition, Timestamp}) ->
-    case Partition >= 0 andalso Partition < partition_count() of
+offsets_partition(Topic, {Partition, Timestamp}, St) ->
+    case acl_consume_allowed(Topic, St) of
         false ->
-            iolist_to_binary([<<Partition:32/signed, 3:16/signed>>,
+            deny_consume(Topic, St),
+            iolist_to_binary([<<Partition:32/signed, 29:16/signed>>,
                               <<-1:64/signed>>, <<-1:64/signed>>,
                               <<-1:32/signed>>]);
         true ->
-            Count = topic_count(Partition, destination(Topic)),
-            Offset = case Timestamp of
-                         -2 -> 0;                      % earliest
-                         _ -> Count                    % latest / unknown ts
-                     end,
-            iolist_to_binary([<<Partition:32/signed, 0:16/signed>>,
-                              <<-1:64/signed>>,
-                              <<Offset:64/signed>>,
-                              <<-1:32/signed>>])
+            case Partition >= 0 andalso Partition < partition_count() of
+                false ->
+                    iolist_to_binary([<<Partition:32/signed, 3:16/signed>>,
+                                      <<-1:64/signed>>, <<-1:64/signed>>,
+                                      <<-1:32/signed>>]);
+                true ->
+                    Count = topic_count(Partition, destination(Topic)),
+                    Offset = case Timestamp of
+                                 -2 -> 0;                      % earliest
+                                 _ -> Count                    % shared latest B
+                             end,
+                    iolist_to_binary([<<Partition:32/signed, 0:16/signed>>,
+                                      <<-1:64/signed>>,
+                                      <<Offset:64/signed>>,
+                                      <<-1:32/signed>>])
+            end
     end.
 
 %%%_* FindCoordinator -----------------------------------------------------
@@ -788,8 +856,8 @@ handle_join_group(Corr, Body, St) ->
     {InstanceId, R5} = kafka_codec:get_nullable_string(R4),
     {ProtocolType, R6} = kafka_codec:get_string(R5),
     {Protocols, _R7} = kafka_codec:get_array(fun get_protocol/1, R6),
-    case kafka_group:join(Group, MemberId, InstanceId, ProtocolType, Protocols,
-                          SessionMs, RebalanceMs) of
+    case kafka_group:join(St#st.tenant, Group, MemberId, InstanceId, ProtocolType,
+                          Protocols, SessionMs, RebalanceMs) of
         {ok, Reply} ->
             BodyOut = join_response(0, Reply),
             {noreply, send_noreply(Corr, BodyOut, remember_group(Group, Reply, St))};
@@ -836,20 +904,32 @@ handle_sync_group(Corr, Body, St) ->
     {MemberId, R3} = kafka_codec:get_string(R2),
     {_InstanceId, R4} = kafka_codec:get_nullable_string(R3),
     {Assignments, _R5} = kafka_codec:get_array(fun get_assignment/1, R4),
-    case kafka_group:sync(Group, Generation, MemberId, Assignments) of
+    Key = {St#st.tenant, Group, MemberId, Generation},
+    %% Every SyncGroup supersedes this member's previous request, including
+    %% requests that complete or fail without registering a new correlation.
+    St1 = clear_pending_sync(Group, MemberId, St),
+    case kafka_group:sync(St1#st.tenant, Group, Generation, MemberId, Assignments) of
         {ok, Assignment} ->
             BodyOut = iolist_to_binary([<<0:32/signed>>, <<0:16/signed>>,
                                         kafka_codec:bytes(Assignment)]),
-            send_response(Corr, BodyOut, St);
+            send_response(Corr, BodyOut, St1);
         {wait, _} ->
-            Pending = St#st.pending_sync,
-            {noreply, St#st{groups = (St#st.groups)#{Group => MemberId},
-                            pending_sync = Pending#{{Group, MemberId} => Corr}}};
+            {noreply, St1#st{groups = (St1#st.groups)#{Group => MemberId},
+                             pending_sync = (St1#st.pending_sync)#{Key => Corr}}};
         {error, Code} ->
             BodyOut = iolist_to_binary([<<0:32/signed>>, <<Code:16/signed>>,
                                         kafka_codec:bytes(<<>>)]),
-            send_response(Corr, BodyOut, St)
+            send_response(Corr, BodyOut, St1)
     end.
+
+clear_pending_sync(Group, MemberId, #st{tenant = Tenant,
+                                       pending_sync = Pending} = St) ->
+    Remaining = maps:filter(
+                  fun({T, G, M, _}, _Value) ->
+                          not (T =:= Tenant andalso
+                               G =:= Group andalso M =:= MemberId)
+                  end, Pending),
+    St#st{pending_sync = Remaining}.
 
 get_assignment(Bin) ->
     {MemberId, R1} = kafka_codec:get_string(Bin),
@@ -860,7 +940,7 @@ handle_heartbeat(Corr, Body, St) ->
     {Group, R1} = kafka_codec:get_string(Body),
     {Generation, R2} = kafka_codec:get_int32(R1),
     {MemberId, _R3} = kafka_codec:get_string(R2),
-    Code = case kafka_group:heartbeat(Group, Generation, MemberId) of
+    Code = case kafka_group:heartbeat(St#st.tenant, Group, Generation, MemberId) of
                {ok, _} -> 0;
                {error, C} -> C
            end,
@@ -871,7 +951,7 @@ handle_leave_group(Corr, Body, St) ->
     {Members, _R2} = kafka_codec:get_array(fun get_leave_member/1, R1),
     Results =
         [begin
-             kafka_group:leave(Group, MemberId),
+             kafka_group:leave(St#st.tenant, Group, MemberId),
              iolist_to_binary([kafka_codec:string(MemberId),
                                kafka_codec:nullable_string(Instance),
                                <<0:16/signed>>])
@@ -891,19 +971,27 @@ handle_offset_commit(Corr, Body, St) ->
     {MemberId, R3} = kafka_codec:get_string(R2),
     {_InstanceId, R4} = kafka_codec:get_nullable_string(R3),
     {Topics, _R5} = kafka_codec:get_array(fun get_commit_topic/1, R4),
+    %% Decide once per topic: the same decision must govern both the mutation
+    %% and its response, even if the ACL is revoked while commit/4 is running.
+    Decisions = [{Topic, Parts, acl_consume_allowed(Topic, St)}
+                 || {Topic, Parts} <- Topics],
+    lists:foreach(fun({Topic, _Parts, false}) -> deny_consume(Topic, St);
+                     (_) -> ok
+                  end, Decisions),
     Offsets = [{Topic, Partition, Offset, Meta}
-               || {Topic, Parts} <- Topics,
+               || {Topic, Parts, true} <- Decisions,
                   {Partition, Offset, Meta} <- Parts],
-    _ = kafka_group:commit(Group, MemberId, Offsets),
+    _ = kafka_group:commit(St#st.tenant, Group, MemberId, Offsets),
     _ = Generation,
     Responses =
         [iolist_to_binary(
            [kafka_codec:string(Topic),
             kafka_codec:array(
               fun({Partition, _Offset, _Meta}) ->
-                      <<Partition:32/signed, 0:16/signed>>
+                      Code = case Allowed of true -> 0; false -> 29 end,
+                      <<Partition:32/signed, Code:16/signed>>
               end, Parts)])
-         || {Topic, Parts} <- Topics],
+         || {Topic, Parts, Allowed} <- Decisions],
     BodyOut = iolist_to_binary([<<0:32/signed>>,
                                 kafka_codec:array(fun(X) -> X end, Responses)]),
     send_response(Corr, BodyOut, St).
@@ -923,24 +1011,48 @@ get_commit_partition(Bin) ->
 handle_offset_fetch(Corr, Body, St) ->
     {Group, R1} = kafka_codec:get_string(Body),
     {Topics, _R2} = kafka_codec:get_nullable_array(fun get_fetch_offsets_topic/1, R1),
-    Result = case Topics of
-                 undefined -> kafka_group:fetch_offsets(Group, all);
-                 _ -> kafka_group:fetch_offsets(Group, Topics)
-             end,
+    {Result, Denied} =
+        case Topics of
+            undefined ->
+                All = kafka_group:fetch_offsets(St#st.tenant, Group, all),
+                Names = lists:usort([Topic || {Topic, _, _, _} <- All]),
+                {Allowed, Rejected} =
+                    allowed_offset_topics([{Name, []} || Name <- Names], St),
+                AllowedNames = [Name || {Name, _} <- Allowed],
+                lists:foreach(fun(Topic) -> deny_consume(Topic, St) end,
+                              Rejected),
+                {[Entry || {Topic, _, _, _} = Entry <- All,
+                           lists:member(Topic, AllowedNames)], []};
+            _ ->
+                {Allowed, Rejected} = allowed_offset_topics(Topics, St),
+                lists:foreach(fun(Topic) -> deny_consume(Topic, St) end, Rejected),
+                {kafka_group:fetch_offsets(St#st.tenant, Group, Allowed), Rejected}
+        end,
     Grouped = group_offsets(Result),
+    TopicNames = maps:keys(Grouped) ++ Denied,
     Responses =
-        [iolist_to_binary(
-           [kafka_codec:string(Topic),
-            kafka_codec:array(
-              fun({Partition, Offset, Meta}) ->
-                      iolist_to_binary(
-                        [<<Partition:32/signed>>,
-                         <<Offset:64/signed>>,
-                         <<-1:32/signed>>,
-                         kafka_codec:nullable_string(Meta),
-                         <<0:16/signed>>])
-              end, Parts)])
-         || {Topic, Parts} <- maps:to_list(Grouped)],
+        [begin
+             Parts = case maps:find(Topic, Grouped) of
+                         {ok, Entries} -> Entries;
+                         error -> [{P, -1, <<>>} || {T, Ps} <- Topics, T =:= Topic,
+                                                     P <- Ps]
+                     end,
+             iolist_to_binary(
+               [kafka_codec:string(Topic),
+                kafka_codec:array(
+                  fun({Partition, Offset, Meta}) ->
+                          Code = case lists:member(Topic, Denied) of
+                                     true -> 29;
+                                     false -> 0
+                                 end,
+                          iolist_to_binary(
+                            [<<Partition:32/signed>>,
+                             <<Offset:64/signed>>,
+                             <<-1:32/signed>>,
+                             kafka_codec:nullable_string(Meta),
+                             <<Code:16/signed>>])
+                  end, Parts)])
+         end || Topic <- TopicNames],
     BodyOut = iolist_to_binary([<<0:32/signed>>,
                                 kafka_codec:array(fun(X) -> X end, Responses),
                                 <<0:16/signed>>]),
@@ -950,6 +1062,15 @@ get_fetch_offsets_topic(Bin) ->
     {Name, R1} = kafka_codec:get_string(Bin),
     {Parts, R2} = kafka_codec:get_array(fun kafka_codec:get_int32/1, R1),
     {{Name, Parts}, R2}.
+
+allowed_offset_topics(Topics, St) ->
+    lists:foldl(
+      fun({Topic, Parts}, {Allowed, Denied}) ->
+              case acl_consume_allowed(Topic, St) of
+                  true -> {[{Topic, Parts} | Allowed], Denied};
+                  false -> {Allowed, [Topic | Denied]}
+              end
+      end, {[], []}, Topics).
 
 group_offsets(Entries) ->
     lists:foldl(
