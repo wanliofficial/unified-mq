@@ -51,7 +51,13 @@ all() ->
      immediate_publish_is_refused_540,
      confirm_select_acks_after_the_store,
      confirm_select_twice_keeps_the_sequence,
-     tx_select_is_refused_540,
+     tx_select_is_idempotent,
+     tx_commit_makes_buffered_publish_visible,
+     tx_rollback_discards_buffered_publish,
+     tx_ack_is_deferred_until_commit,
+     tx_rollback_preserves_unacked_delivery,
+     tx_and_confirm_are_mutually_exclusive,
+     tx_commit_without_select_is_540,
      recover_requeues_with_the_redelivered_flag,
      recover_without_requeue_keeps_unacked_messages,
      nack_requeue_sets_redelivered,
@@ -933,12 +939,116 @@ confirm_select_twice_keeps_the_sequence(Config) ->
     close(C7),
     ok.
 
-tx_select_is_refused_540(Config) ->
+tx_select_is_idempotent(Config) ->
     C0 = open_channel(connect(Config), 1),
-    C1 = send_method(C0, 1, 90, 10, <<>>),
-    {1, 20, 40, CloseArgs, C2} = recv_method(C1),
-    <<540:16, _/binary>> = CloseArgs,
+    {_, C1} = declare_queue(C0, 1, <<"ct.tx.select">>),
+    C2 = tx_select(C1, 1),
+    C3 = publish(C2, 1, <<>>, <<"ct.tx.select">>, <<"pending">>),
+    C4 = tx_select(C3, 1),
+    {1, 60, 72, <<0>>, C5} = basic_get(C4, 1, <<"ct.tx.select">>),
+    C6 = tx_commit(C5, 1),
+    {1, 60, 71, Args, C7} = basic_get(C6, 1, <<"ct.tx.select">>),
+    Tag = get_ok_tag(<<"ct.tx.select">>, Args),
+    {2, 1, _Header, C8} = recv_frame(C7),
+    {3, 1, <<"pending">>, C9} = recv_frame(C8),
+    close(ack(C9, 1, Tag)),
+    ok.
+
+tx_commit_makes_buffered_publish_visible(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, <<"ct.tx.commit">>),
+    C2 = tx_select(C1, 1),
+    C3 = publish(C2, 1, <<>>, <<"ct.tx.commit">>, <<"committed">>),
+    {1, 60, 72, <<0>>, C4} = basic_get(C3, 1, <<"ct.tx.commit">>),
+    C5 = tx_commit(C4, 1),
+    {1, 60, 71, Args, C6} = basic_get(C5, 1, <<"ct.tx.commit">>),
+    Tag = get_ok_tag(<<"ct.tx.commit">>, Args),
+    {2, 1, _Header, C7} = recv_frame(C6),
+    {3, 1, <<"committed">>, C8} = recv_frame(C7),
+    C9 = ack(C8, 1, Tag),
+    {1, 60, 72, <<0>>, C10} = basic_get(C9, 1, <<"ct.tx.commit">>),
+    close(C10),
+    ok.
+
+tx_rollback_discards_buffered_publish(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, <<"ct.tx.rollback">>),
+    C2 = tx_select(C1, 1),
+    C3 = publish(C2, 1, <<>>, <<"ct.tx.rollback">>, <<"discarded">>),
+    C4 = tx_rollback(C3, 1),
+    {1, 60, 72, <<0>>, C5} = basic_get(C4, 1, <<"ct.tx.rollback">>),
+    %% Transaction mode remains selected after rollback.
+    C6 = publish(C5, 1, <<>>, <<"ct.tx.rollback">>, <<"next">>),
+    {1, 60, 72, <<0>>, C7} = basic_get(C6, 1, <<"ct.tx.rollback">>),
+    C8 = tx_commit(C7, 1),
+    {1, 60, 71, Args, C9} = basic_get(C8, 1, <<"ct.tx.rollback">>),
+    Tag = get_ok_tag(<<"ct.tx.rollback">>, Args),
+    {2, 1, _Header, C10} = recv_frame(C9),
+    {3, 1, <<"next">>, C11} = recv_frame(C10),
+    close(ack(C11, 1, Tag)),
+    ok.
+
+tx_ack_is_deferred_until_commit(Config) ->
+    Queue = <<"ct.tx.ack">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"held">>),
+    {_, C3} = consume(C2, 1, Queue, <<"tx">>, false),
+    {Delivery, C4} = recv_deliver(C3),
+    C5 = tx_select(C4, 1),
+    C6 = ack(C5, 1, maps:get(delivery_tag, Delivery)),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    [{_, #{assigned := AssignedBefore}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    ?assertNotEqual(#{}, AssignedBefore),
+    C7 = tx_commit(C6, 1),
+    ?assertEqual({ok, 2}, broker_subscription:cursor(Ref, P)),
+    [{_, #{assigned := AssignedAfter}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    ?assertEqual(#{}, AssignedAfter),
+    close(C7),
+    ok.
+
+tx_rollback_preserves_unacked_delivery(Config) ->
+    Queue = <<"ct.tx.ack.rollback">>,
+    {Queue, P} = partition_of(Queue),
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"still-held">>),
+    {_, C3} = consume(C2, 1, Queue, <<"tx-rb">>, false),
+    {Delivery, C4} = recv_deliver(C3),
+    C5 = tx_select(C4, 1),
+    C6 = ack(C5, 1, maps:get(delivery_tag, Delivery)),
+    C7 = tx_rollback(C6, 1),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    [{_, #{assigned := Assigned}}] =
+        ets:lookup(broker_subscription_cursors, {Ref, P}),
+    ?assertNotEqual(#{}, Assigned),
+    C8 = recover(C7, 1),
+    {Redelivered, C9} = recv_deliver(C8),
+    ?assertEqual(<<"still-held">>, maps:get(body, Redelivered)),
+    ?assertEqual(true, maps:get(redelivered, Redelivered)),
+    C10 = ack(C9, 1, maps:get(delivery_tag, Redelivered)),
+    close(tx_commit(C10, 1)),
+    ok.
+
+tx_and_confirm_are_mutually_exclusive(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = confirm_select(C0, 1),
+    C2 = method_expect_error(C1, 1, 90, 10, <<>>, 406),
     close(C2),
+    C3 = open_channel(connect(Config), 1),
+    C4 = tx_select(C3, 1),
+    C5 = method_expect_error(C4, 1, 85, 10,
+                             (amqp_codec:encode_bits([false])), 406),
+    close(C5),
+    ok.
+
+tx_commit_without_select_is_540(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = method_expect_error(C0, 1, 90, 20, <<>>, 540),
+    close(C1),
     ok.
 
 recover_requeues_with_the_redelivered_flag(Config) ->
@@ -2219,6 +2329,21 @@ publish_props(C, Ch, Exchange, RK, Body, Props) ->
 confirm_select(C, Ch) ->
     C1 = send_method(C, Ch, 85, 10, (amqp_codec:encode_bits([false]))),
     {Ch, 85, 11, _, C2} = recv_method(C1),
+    C2.
+
+tx_select(C, Ch) ->
+    C1 = send_method(C, Ch, 90, 10, <<>>),
+    {Ch, 90, 11, _, C2} = recv_method(C1),
+    C2.
+
+tx_commit(C, Ch) ->
+    C1 = send_method(C, Ch, 90, 20, <<>>),
+    {Ch, 90, 21, _, C2} = recv_method(C1),
+    C2.
+
+tx_rollback(C, Ch) ->
+    C1 = send_method(C, Ch, 90, 30, <<>>),
+    {Ch, 90, 31, _, C2} = recv_method(C1),
     C2.
 
 recover(C, Ch) ->

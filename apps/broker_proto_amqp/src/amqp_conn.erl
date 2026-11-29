@@ -14,7 +14,8 @@
 %%     basic.recover, confirm.select with confirm ack/nack;
 %%   * `mandatory' publishes get `basic.return' (312 NO_ROUTE);
 %%     `immediate' is refused with 540, never silently ignored;
-%%   * tx.select/commit/rollback refuse with 540, never silently ignored;
+%%   * tx.select/commit/rollback buffer channel publishes and delivery
+%%     acknowledgements until commit; rollback discards both;
 %%   * basic properties round-trip through `proto_meta' (`amqp_props');
 %%   * redelivered=1 on every delivery that was released unacked before;
 %%   * an unknown method is 540 (channel) / 503 (connection), never silence;
@@ -58,7 +59,11 @@
     %% confirm.select: every publish gets a confirm ack/nack with a
     %% monotonically increasing delivery tag (RQ-07).
     confirm = false :: boolean(),
-    confirm_seq = 0 :: non_neg_integer()
+    confirm_seq = 0 :: non_neg_integer(),
+    tx = false :: boolean(),
+    tx_publishes = [] :: [{binary(), binary(), 0 | 1, binary(), map(), map()}],
+    tx_acks = [] :: [{non_neg_integer(), ack | release, term(),
+                      non_neg_integer(), non_neg_integer(), non_neg_integer()}]
 }).
 
 -record(st, {
@@ -665,19 +670,35 @@ handle_channel_method(Channel, 60, 110, Args, St) ->
 handle_channel_method(Channel, 85, 10, Args, St) ->
     {[NoWait], _} = amqp_codec:get_bits(Args, 1),
     Ch = ch(Channel, St),
-    %% confirm.select is idempotent: a second call must NOT reset the
-    %% sequence. Resetting would reissue tags the client was already promised
-    %% (confirm tags start at 1 per channel), so two publishes would share a
-    %% tag and the client's outstanding-confirm bookkeeping would desync.
-    Seq = case Ch#ch.confirm of true -> Ch#ch.confirm_seq; false -> 0 end,
-    St1 = put_ch(Channel, Ch#ch{confirm = true, confirm_seq = Seq}, St),
-    {noreply, reply_ok(Channel, 85, 11, NoWait, St1)};
-handle_channel_method(Channel, 90, Method, _Args, St) ->
-    %% tx.select/commit/rollback (class 90): transactions are not implemented,
-    %% and the spec forbids pretending they are -- refuse with 540 (RQ-08).
-    {noreply, send_channel_error(Channel, 540,
-                                 <<"NOT_IMPLEMENTED - AMQP transactions">>,
-                                 90, Method, St)};
+    case Ch#ch.tx of
+        true ->
+            channel_error(Channel, 406,
+                          <<"PRECONDITION_FAILED - cannot use confirm in tx mode">>,
+                          85, 10, St);
+        false ->
+            %% confirm.select is idempotent: a second call must NOT reset the
+            %% sequence. Resetting would reissue tags the client was already promised
+            %% (confirm tags start at 1 per channel), so two publishes would share a
+            %% tag and the client's outstanding-confirm bookkeeping would desync.
+            Seq = case Ch#ch.confirm of true -> Ch#ch.confirm_seq; false -> 0 end,
+            St1 = put_ch(Channel, Ch#ch{confirm = true, confirm_seq = Seq}, St),
+            {noreply, reply_ok(Channel, 85, 11, NoWait, St1)}
+    end;
+handle_channel_method(Channel, 90, 10, <<>>, St) ->
+    Ch = ch(Channel, St),
+    case Ch#ch.confirm of
+        true ->
+            channel_error(Channel, 406,
+                          <<"PRECONDITION_FAILED - cannot use tx in confirm mode">>,
+                          90, 10, St);
+        false ->
+            {noreply, reply_ok(Channel, 90, 11, false,
+                               put_ch(Channel, Ch#ch{tx = true}, St))}
+    end;
+handle_channel_method(Channel, 90, 20, <<>>, St) ->
+    {noreply, tx_finish(Channel, commit, St)};
+handle_channel_method(Channel, 90, 30, <<>>, St) ->
+    {noreply, tx_finish(Channel, rollback, St)};
 handle_channel_method(Channel, Class, Method, _Args, St) ->
     %% A method inside a known class but not implemented by this adapter.
     {noreply, send_channel_error(Channel, 540,
@@ -694,6 +715,69 @@ reply_ok(_Channel, _Class, _Method, true, _Args, St) ->
     St;
 reply_ok(Channel, Class, Method, false, Args, St) ->
     send_method(Channel, Class, Method, Args, St).
+
+tx_finish(Channel, Action, St) ->
+    Ch = ch(Channel, St),
+    case Ch#ch.tx of
+        false ->
+            Method = case Action of commit -> 20; rollback -> 30 end,
+            send_channel_error(Channel, 540,
+                               <<"PRECONDITION_FAILED - no transaction selected">>,
+                               90, Method, St);
+        true ->
+            {St1, Ok, Remaining} = case Action of
+                                       commit -> commit_tx(Channel, Ch, St);
+                                       rollback -> {St, true, []}
+                                   end,
+            case maps:is_key(Channel, St1#st.channels) of
+                false ->
+                    St1;
+                true ->
+                    Ch1 = ch(Channel, St1),
+                    Ch2 = case Action of
+                              rollback ->
+                                  Restored = maps:from_list(
+                                               [{T, {Ref, P, O, Generation}}
+                                                || {T, _Mode, Ref, P, O, Generation}
+                                                   <- Ch#ch.tx_acks]),
+                                  Ch1#ch{deliveries = maps:merge(Ch1#ch.deliveries,
+                                                                 Restored),
+                                         tx_publishes = [], tx_acks = []};
+                              commit ->
+                                  Ch1#ch{tx_publishes = [], tx_acks = Remaining}
+                          end,
+                    St2 = put_ch(Channel, Ch2, St1),
+                    case Ok of
+                        false ->
+                            Method = case Action of commit -> 20; rollback -> 30 end,
+                            send_channel_error(
+                              Channel, 406,
+                              <<"PRECONDITION_FAILED - transaction operation failed">>,
+                              90, Method, St2);
+                        true ->
+                            Method = case Action of commit -> 21; rollback -> 31 end,
+                            reply_ok(Channel, 90, Method, false, St2)
+                    end
+            end
+    end.
+
+commit_tx(Channel, Ch, St) ->
+    {St1, AcksOk, Remaining} = lists:foldl(
+      fun({T, Mode, Ref, P, O, Generation}, {Acc, AllOk, Failed}) ->
+              case complete_delivery(Mode, Ref, P, O, Acc#st.client_id,
+                                     Generation, Acc) of
+                  {ok, Acc1} -> {Acc1, AllOk, Failed};
+                  {error, Acc1} ->
+                      {Acc1, false, [{T, Mode, Ref, P, O, Generation} | Failed]}
+              end
+      end, {St, true, []}, Ch#ch.tx_acks),
+    {St2, PublishesOk} = lists:foldl(
+      fun({Exchange, RK, Mandatory, Body, Headers, Props}, {Acc, AllOk}) ->
+              {Acc1, StoreOk} = publish(Channel, Exchange, RK, Mandatory, Body,
+                                        Headers, Props, Acc),
+              {Acc1, AllOk andalso StoreOk}
+      end, {St1, true}, lists:reverse(Ch#ch.tx_publishes)),
+    {St2, AcksOk andalso PublishesOk, Remaining}.
 
 handle_header(Channel, Payload, St) ->
     case amqp_codec:decode_content_header(Payload) of
@@ -767,33 +851,43 @@ complete_publish(Channel, St0) ->
         {Exchange, RK, Mandatory, _Size, Body} ->
             Props = Ch0#ch.pending_props,
             Headers = Ch0#ch.headers,
-            {St1, StoreOk} = publish(Channel, Exchange, RK, Mandatory, Body,
-                                     Headers, Props, St0),
-            case maps:is_key(Channel, St1#st.channels) of
-                false ->
-                    St1;
+            case Ch0#ch.tx of
                 true ->
-                    Ch1 = ch(Channel, St1),
-                    Ch2 = Ch1#ch{pending = undefined, headers = #{},
-                                 pending_props = #{}},
-                    St2 = put_ch(Channel, Ch2, St1),
-                    %% Confirm mode (RQ-07): a monotonically increasing tag answers
-                    %% every publish -- ack after the store, nack on failure. A
-                    %% mandatory unroutable message still gets its ack after the
-                    %% return, matching RabbitMQ.
-                    case Ch2#ch.confirm of
-                        true ->
-                            Tag = Ch2#ch.confirm_seq + 1,
-                            ConfirmSt = put_ch(Channel, Ch2#ch{confirm_seq = Tag}, St2),
-                            case StoreOk of
-                                true ->
-                                    send_method(Channel, 60, 80, <<Tag:64, 0:8>>, ConfirmSt);
-                                false ->
-                                    send_method(Channel, 60, 120, <<Tag:64, 0:8, 0:8>>,
-                                                ConfirmSt)
-                            end;
+                    Buffered = [{Exchange, RK, Mandatory, Body, Headers, Props}
+                                | Ch0#ch.tx_publishes],
+                    put_ch(Channel,
+                           Ch0#ch{pending = undefined, headers = #{},
+                                  pending_props = #{}, tx_publishes = Buffered},
+                           St0);
+                false ->
+                    {St1, StoreOk} = publish(Channel, Exchange, RK, Mandatory, Body,
+                                             Headers, Props, St0),
+                    case maps:is_key(Channel, St1#st.channels) of
                         false ->
-                            St2
+                            St1;
+                        true ->
+                            Ch1 = ch(Channel, St1),
+                            Ch2 = Ch1#ch{pending = undefined, headers = #{},
+                                         pending_props = #{}},
+                            St2 = put_ch(Channel, Ch2, St1),
+                            %% Confirm mode (RQ-07): a monotonically increasing tag answers
+                            %% every publish -- ack after the store, nack on failure. A
+                            %% mandatory unroutable message still gets its ack after the
+                            %% return, matching RabbitMQ.
+                            case Ch2#ch.confirm of
+                                true ->
+                                    Tag = Ch2#ch.confirm_seq + 1,
+                                    ConfirmSt = put_ch(Channel, Ch2#ch{confirm_seq = Tag}, St2),
+                                    case StoreOk of
+                                        true ->
+                                            send_method(Channel, 60, 80, <<Tag:64, 0:8>>, ConfirmSt);
+                                        false ->
+                                            send_method(Channel, 60, 120, <<Tag:64, 0:8, 0:8>>,
+                                                        ConfirmSt)
+                                    end;
+                                false ->
+                                    St2
+                            end
                     end
             end;
         undefined ->
@@ -1092,7 +1186,7 @@ room(_Channel, true, _St) ->
     Ch = ch(Channel, St),
     case Ch#ch.prefetch of
         0 -> 32;
-        N -> max(0, N - maps:size(Ch#ch.deliveries))
+        N -> max(0, N - maps:size(Ch#ch.deliveries) - length(Ch#ch.tx_acks))
     end.
 
 pull_partition(Channel, Tag, Ref, Queue, Consumer, Max, P, Generation, St) ->
@@ -1408,47 +1502,54 @@ ack_deliveries(Channel, Tag, Multiple, Mode, MethodId, St0) ->
                                <<"PRECONDITION_FAILED - unknown delivery tag">>,
                                60, MethodId, St0);
         _ ->
-            {Red, St1, Retained} =
-                lists:foldl(
-                  fun({T, {Ref, P, O, Generation}}, {Acc, StAcc, Held}) ->
-                          case Mode of
-                              ack ->
-                                  Result = try
-                                              subscription_ack(Ref, P, O,
-                                                               StAcc#st.client_id,
-                                                               Generation)
-                                          catch
-                                              _:_ -> {error, delivery_completion}
-                                          end,
-                                  case Result of
-                                      ok ->
-                                          {maps:remove({P, O}, Acc), StAcc, Held};
-                                      {error, {stale_generation, _}} ->
-                                          {maps:remove({P, O}, Acc), StAcc, Held};
-                                      _ ->
-                                          {Acc, StAcc, [{T, {Ref, P, O, Generation}} | Held]}
-                                  end;
-                              release ->
-                                  Result = try
-                                              subscription_release(Ref, P, [O],
-                                                                   StAcc#st.client_id,
-                                                                   Generation)
-                                          catch
-                                              _:_ -> {error, delivery_completion}
-                                          end,
-                                  case Result of
-                                      ok ->
-                                          {Acc#{{P, O} => true}, StAcc, Held};
-                                      {error, {stale_generation, _}} ->
-                                          {Acc#{{P, O} => true}, StAcc, Held};
-                                      _ ->
-                                          {Acc, StAcc, [{T, {Ref, P, O, Generation}} | Held]}
+            case Ch#ch.tx of
+                true ->
+                    Actions = [{T, Mode, Ref, P, O, Generation}
+                               || {T, {Ref, P, O, Generation}} <- Do],
+                    put_ch(Channel,
+                           Ch#ch{deliveries = Keep,
+                                 tx_acks = Ch#ch.tx_acks ++ Actions}, St0);
+                false ->
+                    {St1, Retained} =
+                        lists:foldl(
+                          fun({T, {Ref, P, O, Generation}}, {StAcc, Held}) ->
+                                  case complete_delivery(
+                                         Mode, Ref, P, O, StAcc#st.client_id,
+                                         Generation, StAcc) of
+                                      {ok, StAcc1} -> {StAcc1, Held};
+                                      {error, StAcc1} ->
+                                          {StAcc1,
+                                           [{T, {Ref, P, O, Generation}} | Held]}
                                   end
-                          end
-                  end, {St0#st.redelivered, St0, []}, Do),
-            put_ch(Channel, Ch#ch{deliveries = maps:merge(Keep,
-                                                         maps:from_list(Retained))},
-                   St1#st{redelivered = Red})
+                          end, {St0, []}, Do),
+                    put_ch(Channel, Ch#ch{deliveries = maps:merge(Keep,
+                                                                 maps:from_list(Retained))},
+                           St1)
+            end
+    end.
+
+complete_delivery(Mode, Ref, P, O, Client, Generation, St) ->
+    Result = try
+                case Mode of
+                    ack -> subscription_ack(Ref, P, O, Client, Generation);
+                    release -> subscription_release(Ref, P, [O], Client, Generation)
+                end
+              catch
+                  _:_ -> {error, delivery_completion}
+              end,
+    case Result of
+        ok ->
+            {ok, case Mode of
+                     release -> mark_redelivered(P, O, St);
+                     ack -> St
+                 end};
+        {error, {stale_generation, _}} ->
+            {ok, case Mode of
+                     release -> mark_redelivered(P, O, St);
+                     ack -> St
+                 end};
+        _ ->
+            {error, St}
     end.
 
 mark_redelivered(P, O, St) ->
@@ -1567,9 +1668,14 @@ drop_channel(Channel, St) ->
 %% every other member of the queue redeliver nothing.
 close_channel(Channel, St) ->
     case maps:find(Channel, St#st.channels) of
-        {ok, #ch{deliveries = Deliveries, consumers = Consumers}} ->
-            Released = maps:fold(
-                    fun(_T, {Ref, P, O, Generation}, Acc) ->
+        {ok, #ch{deliveries = Deliveries, consumers = Consumers,
+                 tx_acks = TxAcks}} ->
+            Claims = [{Ref, P, O, Generation}
+                      || {_T, {Ref, P, O, Generation}} <- maps:to_list(Deliveries)]
+                     ++ [{Ref, P, O, Generation}
+                         || {_T, _Mode, Ref, P, O, Generation} <- TxAcks],
+            Released = lists:foldl(
+                    fun({Ref, P, O, Generation}, Acc) ->
                             _ = try
                                 subscription_release(Ref, P, [O],
                                                      Acc#st.client_id, Generation)
@@ -1580,7 +1686,7 @@ close_channel(Channel, St) ->
                             %% delivery of this position on this connection is
                             %% redelivered=1 (RQ-11).
                             mark_redelivered(P, O, Acc)
-                    end, St, Deliveries),
+                    end, St, Claims),
             St1 = drop_channel(Channel, Released),
             Remaining = lists:usort([Ref || {_C, _T, #{ref := Ref}}
                                            <- all_consumers(St1)]),
@@ -1831,6 +1937,15 @@ cleanup(#st{} = St) ->
                             _:_ -> ok
                         end
                 end, maps:to_list(Ch#ch.deliveries)),
+              lists:foreach(
+                fun({_T, _Mode, Ref, P, O, Generation}) ->
+                        _ = try
+                                subscription_release(Ref, P, [O],
+                                                     St#st.client_id, Generation)
+                        catch
+                            _:_ -> ok
+                        end
+                end, Ch#ch.tx_acks),
               lists:foreach(
                 fun({_T, #{ref := Ref}}) ->
                         _ = try

@@ -229,9 +229,9 @@ func (h *UnifiedMQHarness) LatestOffset(ctx context.Context, topic string, parti
 
 ### 5.2 本 Broker AMQP 已实测能力（对照 `docs/protocol-compatibility.md` §4.7 / §2）
 
-S5 用 `amqp091-go v1.10.0` 实测 13/13 用例，已实现 AMQP 0-9-1 子集：`direct/fanout/topic` exchange、queue declare/bind/consume、publish、ack/nack、basic properties、SASL/PLAIN 认证（走统一身份表）。
+S5 的 `amqp091-go v1.10.0` 套件覆盖 23 个用例，已实现 AMQP 0-9-1 子集：`direct/fanout/topic/headers` exchange、queue declare/bind/consume、publish、ack/nack、basic properties、SASL/PLAIN 认证（走统一身份表）、publisher confirm，以及事务 publish/ack 缓冲与 commit/rollback。
 
-**已知限制**：无事务、无 publisher confirm 全档、无流控 tuning、无 AMQP 1.0。
+**已知限制**：事务不保证跨队列原子性或崩溃恢复；无 publisher confirm 全档、无流控 tuning、无 AMQP 1.0。
 
 ### 5.3 落地方案
 
@@ -246,7 +246,7 @@ S5 用 `amqp091-go v1.10.0` 实测 13/13 用例，已实现 AMQP 0-9-1 子集：
 
 约束：
 - 身份统一用 `guest/guest`（避免各客户端默认凭据差异）。
-- 不支持的场景（事务、confirm）显式 SKIP 并标注。
+- 不支持的场景（跨队列原子事务、AMQP 1.0）显式 SKIP 并标注；confirm 与单队列事务路径纳入核心场景。
 - 三种客户端结果必须一致，否则即缺陷。
 
 ---
@@ -331,14 +331,14 @@ test/conformance/
 |---|---|---|
 | Kafka | Producer + Consumer Conformance 全绿 | TransactionConformance（无事务） |
 | MQTT | Paho 3.1.1 + 5.0 全绿；wire 畸形包全绿 | AUTH 扩展认证、topic alias |
-| AMQP | Pika/Bunny/Java 三客户端核心场景一致 | 事务、publisher confirm、AMQP 1.0 |
+| AMQP | Pika/Bunny/Java 三客户端核心场景一致 | 跨队列原子事务、AMQP 1.0 |
 | Pulsar | 官方 Java Client 扩展场景全绿 | 事务、压缩、Key_Shared、schema |
 | NATS | nats.go 扩展 + raw 协商全绿 | JetStream、集群路由 |
 
 ### 9.4 风险与边界声明（对外表述红线）
 
 1. 所有外部套件**都不是官方标准认证**，任何文档/汇报不得声称「通过标准认证」。
-2. 对不支持的能力一律 **SKIP + 明示**，不得伪造通过（尤其 Kafka 事务、AMQP 事务/confirm）。
+2. 对不支持的能力一律 **SKIP + 明示**，不得伪造通过（尤其 Kafka 事务、AMQP 跨队列原子事务）。
 3. 本 Broker 的「带外分区创建」「统一身份表（不信任客户端 tenant）」「崩溃至少一次」等语义，是 conformance 适配器的硬约束，必须在 harness 里体现，不能让套件以为「自动建 Topic / 匿名可指定租户 / exactly-once」。
 4. Pulsar/NATS 的外部资源仅作参考，落地以「扩展本 Broker 既有官方客户端实测」为主。
 

@@ -26,7 +26,7 @@ init_per_testcase` exactly: same env, same ephemeral binding, same
 export PATH="/home/wanli/Development/otp-29.1.2/bin:$PATH"
 export PATH="/home/wanli/Development/go1.26.10/bin:$PATH"
 
-# whole suite (starts one broker, runs all 22 cases)
+# whole suite (starts one broker, runs all 23 cases)
 python3 test/protocol-compatibility/amqp/amqp_compat.py --all
 
 # one case
@@ -68,12 +68,15 @@ leak into a case.
 | `amqp-delete-cancels-consumer` | queue deletion sends `basic.cancel` without closing the consumer channel |
 | `amqp-exchange-auto-delete` | an auto-delete exchange is removed after its final successful unbind |
 | `amqp-no-local` | no-local suppresses same-connection delivery while another connection still receives the messages |
+| `amqp-transactions` | `Tx`/`TxCommit`/`TxRollback` keep publishes invisible before commit, discard rolled-back publishes, and retain transaction mode after rollback |
 
 ## Scope / known limits (AMQP v1)
 
-* **AMQP 0-9-1 subset** — transactions are still rejected. The Go cases cover
-  routing, queue and exchange flags, consume, purge, delete, exchange
-  auto-delete, and no-local paths.
+* **AMQP 0-9-1 subset** — channel transactions buffer publishes and delivery
+  acknowledgements until commit; rollback discards them. Commit is ordered but
+  not atomic across queues, and the transaction buffer is not recovered after a
+  crash. The Go cases cover routing, queue and exchange flags, consume, purge,
+  delete, exchange auto-delete, no-local, and transaction paths.
 * **transient topology** — exchanges/queues/bindings live in ETS and are lost on
   broker restart; message bodies are still fsynced in `broker_queue`, while
   queue-owned cursor files preserve logical purge state.

@@ -63,6 +63,7 @@ func main() {
 		{"amqp-delete-cancels-consumer", queueDeleteCancelsConsumer},
 		{"amqp-exchange-auto-delete", exchangeAutoDelete},
 		{"amqp-no-local", noLocal},
+		{"amqp-transactions", transactions},
 	}
 	pass, fail := 0, 0
 	for _, c := range cases {
@@ -1102,6 +1103,63 @@ func noLocal() (string, error) {
 		}
 	}
 	return `{"same_connection":"suppressed","other_connection":"delivered","redelivered":false}`, nil
+}
+
+func transactions() (string, error) {
+	return withConn(func(_ *amqp.Connection, ch *amqp.Channel) (string, error) {
+		const q = "compat.transactions"
+		if err := declareQueue(ch, q); err != nil {
+			return "", fmt.Errorf("queue: %w", err)
+		}
+		if err := ch.Tx(); err != nil {
+			return "", fmt.Errorf("tx select: %w", err)
+		}
+		if err := publish(ch, "", q, "committed"); err != nil {
+			return "", fmt.Errorf("publish committed: %w", err)
+		}
+		if m, ok, err := ch.Get(q, false); err != nil || ok {
+			return "", fmt.Errorf("uncommitted publish visible: ok=%v err=%v body=%q", ok, err, m.Body)
+		}
+		if err := ch.TxCommit(); err != nil {
+			return "", fmt.Errorf("tx commit: %w", err)
+		}
+		committed, ok, err := ch.Get(q, false)
+		if err != nil || !ok || string(committed.Body) != "committed" {
+			return "", fmt.Errorf("get committed: ok=%v err=%v body=%q", ok, err, committed.Body)
+		}
+		if err := committed.Ack(false); err != nil {
+			return "", fmt.Errorf("ack committed: %w", err)
+		}
+		if err := ch.TxCommit(); err != nil {
+			return "", fmt.Errorf("commit ack: %w", err)
+		}
+		if err := publish(ch, "", q, "discarded"); err != nil {
+			return "", fmt.Errorf("publish discarded: %w", err)
+		}
+		if err := ch.TxRollback(); err != nil {
+			return "", fmt.Errorf("tx rollback: %w", err)
+		}
+		if m, ok, err := ch.Get(q, false); err != nil || ok {
+			return "", fmt.Errorf("rolled-back publish visible: ok=%v err=%v body=%q", ok, err, m.Body)
+		}
+		if err := publish(ch, "", q, "after-rollback"); err != nil {
+			return "", fmt.Errorf("publish after rollback: %w", err)
+		}
+		if err := ch.TxCommit(); err != nil {
+			return "", fmt.Errorf("commit after rollback: %w", err)
+		}
+		after, ok, err := ch.Get(q, false)
+		if err != nil || !ok || string(after.Body) != "after-rollback" {
+			return "", fmt.Errorf("get after rollback: ok=%v err=%v body=%q", ok, err, after.Body)
+		}
+		if err := after.Ack(false); err != nil {
+			return "", fmt.Errorf("ack after rollback: %w", err)
+		}
+		if err := ch.TxCommit(); err != nil {
+			return "", fmt.Errorf("commit final ack: %w", err)
+		}
+		return `{"commit_visible":true,"rollback_discarded":true,"tx_mode_persists":true}`, nil
+	})
 }
 
 func waitQueueAbsent(conn *amqp.Connection, name string, allowInaccessible bool) error {
