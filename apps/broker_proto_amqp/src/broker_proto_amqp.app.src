@@ -9,5 +9,6 @@
     {env, [{%% No listener unless the release config supplies one; CT binds its
             %% own ephemeral port, exactly like the other protocol apps.
             listeners, []},
+           {vhosts, [<<"/">>]},
            {poll_ms, 100}]}
 ]}.

@@ -76,6 +76,7 @@
     publisher = undefined :: term(),
     no_local_excluded = #{} :: #{{non_neg_integer(), term(), non_neg_integer(), binary()} => map()},
     tenant = <<"t0">> :: binary(),
+    vhost = <<"/">> :: binary(),
     principal = undefined :: binary() | undefined,
     frame_max = ?FRAME_MAX :: pos_integer(),
     channels = #{} :: #{non_neg_integer() => #ch{}},
@@ -362,11 +363,18 @@ handle_method(0, 10, 31, Args, #st{phase = tune} = St) ->
     %% The connection is established now: start the heartbeat watchdog.
     {noreply, arm_heartbeat(St1)};
 handle_method(0, 10, 40, Args, #st{phase = open} = St) ->
-    {_VHost, Rest1} = amqp_codec:get_shortstr(Args),
+    {VHost, Rest1} = amqp_codec:get_shortstr(Args),
     {_Capabilities, _Rest2} = amqp_codec:get_shortstr(Rest1),
-    Args2 = amqp_codec:encode_shortstr(<<>>),
-    St1 = send_method(0, 10, 41, Args2, St#st{phase = ready}),
-    {noreply, arm_tick(ensure_client(St1))};
+    case amqp_topo:vhost_allowed(VHost) of
+        true ->
+            Args2 = amqp_codec:encode_shortstr(<<>>),
+            St1 = send_method(0, 10, 41, Args2,
+                              St#st{phase = ready, vhost = VHost}),
+            {noreply, arm_tick(ensure_client(St1))};
+        false ->
+            connection_error(530, <<"NOT_ALLOWED - vhost not found">>,
+                             10, 40, St)
+    end;
 handle_method(0, 10, 50, _Args, St) ->
     %% connection.close -> close-ok then stop.
     _ = send_method(0, 10, 51, <<>>, St),
@@ -417,13 +425,14 @@ handle_channel_method(Channel, 40, 10, Args, St) ->
     {Type, Rest2} = amqp_codec:get_shortstr(Rest1),
     {[Passive, Durable, Auto, Internal, NoWait], Rest3} = amqp_codec:get_bits(Rest2, 5),
     {_Table, _} = amqp_codec:get_table(Rest3),
-    case {Passive, amqp_topo:exchange_type(Exchange)} of
+    case {Passive, amqp_topo:exchange_type(Exchange, St#st.vhost)} of
         {true, {error, no_exchange}} ->
             channel_error(Channel, 404, <<"NOT_FOUND - no exchange">>, 40, 10, St);
         {true, {ok, _}} ->
             {noreply, reply_ok(Channel, 40, 11, NoWait, St)};
         {false, _} ->
-            case amqp_topo:declare_exchange(Exchange, Type, Durable, Auto, Internal) of
+            case amqp_topo:declare_exchange(Exchange, Type, Durable, Auto, Internal,
+                                          St#st.vhost, St#st.tenant) of
                 ok -> {noreply, reply_ok(Channel, 40, 11, NoWait, St)};
                 {ok, _} -> {noreply, reply_ok(Channel, 40, 11, NoWait, St)};
                 {error, Reason} -> channel_error(Channel, 406, reason(Reason), 40, 10, St)
@@ -434,7 +443,7 @@ handle_channel_method(Channel, 40, 20, Args, St) ->
     <<_Ticket:16, Rest0/binary>> = Args,
     {Exchange, Rest1} = amqp_codec:get_shortstr(Rest0),
     {[IfUnused, NoWait], _} = amqp_codec:get_bits(Rest1, 2),
-    case amqp_topo:delete_exchange(Exchange, IfUnused) of
+    case amqp_topo:delete_exchange(Exchange, IfUnused, St#st.vhost) of
         ok -> {noreply, reply_ok(Channel, 40, 21, NoWait, St)};
         {error, in_use} ->
             channel_error(Channel, 406, <<"PRECONDITION_FAILED - exchange in use">>,
@@ -460,14 +469,14 @@ handle_channel_method(Channel, 50, 20, Args, St) ->
     {RK, Rest3} = amqp_codec:get_shortstr(Rest2),
     {[NoWait], Rest4} = amqp_codec:get_bits(Rest3, 1),
     {Table, _} = amqp_codec:get_table(Rest4),
-    case amqp_topo:queue_exists(Queue) of
+    case amqp_topo:queue_exists(Queue, St#st.vhost) of
         false ->
             channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 20, St);
         true ->
             case queue_owned(Queue, St) of
                 false -> queue_access_denied(Channel, 50, 20, Queue, St);
                 true ->
-                    case amqp_topo:bind(Exchange, Queue, RK, Table) of
+                    case amqp_topo:bind(Exchange, Queue, RK, Table, St#st.vhost) of
                         ok -> {noreply, reply_ok(Channel, 50, 21, NoWait, St)};
                         {error, {invalid_x_match, _}} ->
                             channel_error(Channel, 406,
@@ -485,14 +494,14 @@ handle_channel_method(Channel, 50, 50, Args, St) ->
     {Exchange, Rest2} = amqp_codec:get_shortstr(Rest1),
     {RK, Rest3} = amqp_codec:get_shortstr(Rest2),
     {Table, _} = amqp_codec:get_table(Rest3),
-    case amqp_topo:queue_exists(Queue) of
+    case amqp_topo:queue_exists(Queue, St#st.vhost) of
         false ->
             channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 50, St);
         true ->
             case queue_owned(Queue, St) of
                 false -> queue_access_denied(Channel, 50, 50, Queue, St);
                 true ->
-                    case amqp_topo:unbind(Exchange, Queue, RK, Table) of
+                    case amqp_topo:unbind(Exchange, Queue, RK, Table, St#st.vhost) of
                         ok -> {noreply, send_method(Channel, 50, 51, <<>>, St)};
                         {error, Reason} ->
                             channel_error(Channel, 404, reason(Reason), 50, 50, St)
@@ -520,7 +529,7 @@ handle_channel_method(Channel, 50, 40, Args, St) ->
         {error, Reason} ->
             queue_operation_error(Channel, 50, 40, Queue, Reason, St);
         {ok, Generation} ->
-            case acl_allowed(admin, queue_filter(Queue), St) of
+            case acl_allowed(admin, queue_filter(Queue, St), St) of
                 false ->
                     broker_metrics:inc(authz_failures),
                     logger:warning("amqp delete not authorized queue=~p "
@@ -533,12 +542,14 @@ handle_channel_method(Channel, 50, 40, Args, St) ->
                                         {ok, Ready} when IfEmpty andalso Ready > 0 ->
                                             {error, queue_not_empty};
                                         {ok, _} ->
-                                            broker_subscription:delete_queue(Queue, Tenant);
+                                            broker_subscription:delete_queue(
+                                              storage_queue(Queue, St), Tenant);
                                         {error, _} = Error -> Error
                                     end
                             end,
                     case amqp_topo:delete_queue_guarded(
-                           Queue, Tenant, self(), Generation, IfUnused, Delete) of
+                           Queue, Tenant, self(), Generation, IfUnused, Delete,
+                           St#st.vhost) of
                         ok ->
                             St1 = reply_ok(Channel, 50, 41, NoWait, <<0:32>>, St),
                             {noreply, cancel_queue_consumers(Queue, St1)};
@@ -568,7 +579,7 @@ handle_channel_method(Channel, 60, 20, Args, St) ->
               <<>> -> <<"ctag-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>;
               _ -> Tag0
           end,
-    case amqp_topo:queue_exists(Queue) of
+    case amqp_topo:queue_exists(Queue, St#st.vhost) of
         false ->
             channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 60, 20, St);
         true ->
@@ -611,7 +622,7 @@ handle_channel_method(Channel, 60, 40, Args, St) ->
     {Exchange, Rest1} = amqp_codec:get_shortstr(Rest0),
     {RK, Rest2} = amqp_codec:get_shortstr(Rest1),
     {[Mandatory, Immediate], _} = amqp_codec:get_bits(Rest2, 2),
-    case amqp_topo:exchange_type(Exchange) of
+    case amqp_topo:exchange_type(Exchange, St#st.vhost) of
         {error, no_exchange} ->
             channel_error(Channel, 404, <<"NOT_FOUND - no exchange">>, 60, 40, St);
         {ok, _} when Immediate =:= true ->
@@ -628,7 +639,7 @@ handle_channel_method(Channel, 60, 70, Args, St) ->
     <<_Ticket:16, Rest0/binary>> = Args,
     {Queue, Rest1} = amqp_codec:get_shortstr(Rest0),
     {[NoAck], _} = amqp_codec:get_bits(Rest1, 1),
-    case acl_allowed(subscribe, queue_filter(Queue), St) of
+    case acl_allowed(subscribe, queue_filter(Queue, St), St) of
         false ->
             broker_metrics:inc(authz_failures),
             logger:warning("amqp get not authorized queue=~p "
@@ -903,7 +914,7 @@ publish(Channel, Exchange, RK, Mandatory, Body, Headers, Props, St0) ->
                        Table when is_map(Table) -> Table;
                        _ -> #{}
                    end,
-    case amqp_topo:exchange_info(Exchange) of
+    case amqp_topo:exchange_info(Exchange, St0#st.vhost) of
         {error, no_exchange} ->
             {send_channel_error(Channel, 404,
                                 <<"NOT_FOUND - no exchange">>, 60, 40, St0), false};
@@ -916,7 +927,7 @@ publish(Channel, Exchange, RK, Mandatory, Body, Headers, Props, St0) ->
     end.
 
 publish_route(Channel, Exchange, RK, Mandatory, Body, Headers, Props, RouteHeaders, St0) ->
-    Queues = amqp_topo:queues_for(Exchange, RK, RouteHeaders),
+    Queues = amqp_topo:queues_for(Exchange, RK, RouteHeaders, St0#st.vhost),
     St1 = case Mandatory =:= 1 andalso Queues =:= [] of
               true -> basic_return(Channel, Exchange, RK, Body, Props, St0);
               false -> St0
@@ -966,7 +977,7 @@ publish_route(Channel, Exchange, RK, Mandatory, Body, Headers, Props, RouteHeade
 first_denied_queue([], _St) ->
     none;
 first_denied_queue([Q | Qs], St) ->
-    case queue_owned(Q, St) andalso acl_allowed(publish, queue_filter(Q), St) of
+    case queue_owned(Q, St) andalso acl_allowed(publish, queue_filter(Q, St), St) of
         true -> first_denied_queue(Qs, St);
         false -> Q
     end.
@@ -981,7 +992,7 @@ basic_return(Channel, Exchange, RK, Body, Props, St) ->
     send_content(Channel, Body, Props, St1).
 
 publish_to_queue(Channel, Queue, Exchange, RK, Body, Headers, Props, St) ->
-    Destination = queue_filter(Queue),
+    Destination = queue_filter(Queue, St),
     Meta0 = #{<<"amqp">> => #{<<"exchange">> => Exchange,
                               <<"routing_key">> => RK,
                               <<"queue">> => Queue,
@@ -1124,7 +1135,8 @@ clear_no_local(Channel, Tag, St) ->
 queue_consumer(Queue, St) ->
     case maps:find(Queue, St#st.deleted_refs) of
         {ok, OldGeneration} ->
-            Ref = broker_subscription:queue_ref(Queue, St#st.tenant),
+            Ref = broker_subscription:queue_ref(storage_queue(Queue, St),
+                                                St#st.tenant),
             Current = broker_subscription:generation(Ref),
             {St, case OldGeneration =:= Current of true -> none; false -> stale end};
         error ->
@@ -1208,7 +1220,7 @@ pull_partition(Channel, Tag, Ref, Queue, Consumer, Max, P, Generation, St) ->
             St0;
         {ok, Offsets} ->
             {Read, Missing} = read_offsets(P, Offsets),
-            Expected = queue_filter(Queue),
+            Expected = queue_filter(Queue, St),
             St1 = lists:foldl(
                     fun({O, Msg}, Acc) ->
                             case Msg#broker_message.destination =:= Expected andalso
@@ -1327,7 +1339,7 @@ props_of(#broker_message{proto_meta = Meta} = Msg) ->
     end.
 
 queue_purge(Channel, Queue, NoWait, Generation, St) ->
-    case acl_allowed(subscribe, queue_filter(Queue), St) of
+    case acl_allowed(subscribe, queue_filter(Queue, St), St) of
         false ->
             broker_metrics:inc(authz_failures),
             logger:warning("amqp purge not authorized queue=~p "
@@ -1335,15 +1347,16 @@ queue_purge(Channel, Queue, NoWait, Generation, St) ->
             channel_error(Channel, 403, <<"ACCESS_REFUSED">>, 50, 30, St);
         true ->
             Purge = fun() ->
-                            case broker_subscription:ensure_queue(Queue, St#st.tenant) of
+                            case broker_subscription:ensure_queue(
+                                   storage_queue(Queue, St), St#st.tenant) of
                                 {ok, Ref} ->
                                     broker_subscription:purge_ready(
-                                      Ref, queue_filter(Queue));
+                                      Ref, queue_filter(Queue, St));
                                 {error, _} = Error -> Error
                             end
                     end,
             case amqp_topo:queue_operation(Queue, St#st.tenant, self(),
-                                           Generation, Purge) of
+                                           Generation, Purge, St#st.vhost) of
                 {ok, Count} ->
                     {noreply, reply_ok(Channel, 50, 31, NoWait,
                                        <<Count:32>>, St)};
@@ -1370,7 +1383,8 @@ basic_get(Channel, Queue, NoAck, ExpectedGeneration, St0) ->
                                    end;
                                none ->
                                    case broker_subscription:join_queue(
-                                          Queue, St1#st.tenant, St1#st.client_id) of
+                                          storage_queue(Queue, St1), St1#st.tenant,
+                                          St1#st.client_id) of
                                        {ok, Ref} ->
                                            Generation = broker_subscription:generation(Ref),
                                            {ok, Ref, Generation};
@@ -1379,7 +1393,8 @@ basic_get(Channel, Queue, NoAck, ExpectedGeneration, St0) ->
                            end
                    end,
             case amqp_topo:queue_operation(Queue, St1#st.tenant, self(),
-                                           ExpectedGeneration, Join) of
+                                           ExpectedGeneration, Join,
+                                           St1#st.vhost) of
                 {ok, Ref, Generation} ->
                     get_scan(Channel, Ref, Queue, NoAck,
                              broker_queue:partition_ids(), Generation, St1);
@@ -1404,7 +1419,7 @@ get_scan(Channel, Ref, Queue, NoAck, [P | Ps], Generation, St0) ->
                         catch _:_ -> ok
                         end
                 end,
-            Expected = queue_filter(Queue),
+            Expected = queue_filter(Queue, St0),
             case [{O, M} || {O, M} <- Read,
                             M#broker_message.destination =:= Expected andalso
                             M#broker_message.tenant_id =:= St0#st.tenant] of
@@ -1760,11 +1775,14 @@ ensure_client(#st{client_id = undefined} = St) ->
 ensure_client(St) ->
     St.
 
-queue_filter(Queue) ->
-    <<"amqp/", Queue/binary>>.
+storage_queue(Queue, #st{vhost = VHost}) ->
+    amqp_topo:storage_queue(Queue, VHost).
 
-queue_access_generation(Queue, #st{tenant = Tenant}) ->
-    case amqp_topo:queue_info(Queue) of
+queue_filter(Queue, St) ->
+    <<"amqp/", (storage_queue(Queue, St))/binary>>.
+
+queue_access_generation(Queue, #st{tenant = Tenant, vhost = VHost}) ->
+    case amqp_topo:queue_info(Queue, VHost) of
         {ok, #{tenant_id := Tenant, generation := Generation} = Info} ->
             case queue_owned_info(Info) of
                 true -> {ok, Generation};
@@ -1804,9 +1822,9 @@ queue_operation_error(Channel, Class, Method, Queue, Reason, St) ->
             channel_error(Channel, 406, reason(Reason), Class, Method, St)
     end.
 
-queue_ready(Queue, #st{tenant = Tenant}) ->
-    Ref = broker_subscription:queue_ref(Queue, Tenant),
-    broker_subscription:ready_count(Ref, queue_filter(Queue)).
+queue_ready(Queue, St) ->
+    Ref = broker_subscription:queue_ref(storage_queue(Queue, St), St#st.tenant),
+    broker_subscription:ready_count(Ref, queue_filter(Queue, St)).
 
 queue_access_denied(Channel, Class, Method, Queue, St) ->
     broker_metrics:inc(authz_failures),
@@ -1815,36 +1833,45 @@ queue_access_denied(Channel, Class, Method, Queue, St) ->
     channel_error(Channel, 403, <<"ACCESS_REFUSED">>, Class, Method, St).
 
 declare_queue(Channel, Queue0, Durable, Exclusive, Auto, NoWait, St, Passive) ->
-    Backend = fun(Queue) ->
-                      case broker_subscription:ensure_queue(Queue, St#st.tenant) of
-                          {ok, Ref} ->
-                              broker_subscription:ready_count(Ref, queue_filter(Queue));
-                          {error, _} = Error -> Error
-                      end
-              end,
-    case amqp_topo:declare_queue_guarded(Queue0, Durable, Exclusive, Auto,
-                                         St#st.tenant, self(), Passive, Backend) of
-        {ok, Queue, Ready, Count} ->
-            ReplyArgs = <<(amqp_codec:encode_shortstr(Queue))/binary,
-                          Ready:32, Count:32>>,
-            ReplySt = case Passive of
-                          true -> St;
-                          false -> St#st{deleted_refs =
-                                              maps:remove(Queue, St#st.deleted_refs)}
+    case amqp_topo:queue_name_allowed(Queue0, St#st.vhost) of
+        false ->
+            channel_error(Channel, 406, <<"PRECONDITION_FAILED - reserved queue namespace">>,
+                          50, 10, St);
+        true ->
+            Backend = fun(Queue) ->
+                              case broker_subscription:ensure_queue(
+                                     storage_queue(Queue, St), St#st.tenant) of
+                                  {ok, Ref} ->
+                                      broker_subscription:ready_count(
+                                        Ref, queue_filter(Queue, St));
+                                  {error, _} = Error -> Error
+                              end
                       end,
-            {noreply, reply_ok(Channel, 50, 11, NoWait, ReplyArgs, ReplySt)};
-        {error, exclusive_queue} ->
-            queue_access_denied(Channel, 50, 10, Queue0, St);
-        {error, {tenant_conflict, _}} ->
-            queue_access_denied(Channel, 50, 10, Queue0, St);
-        {error, no_queue} ->
-            channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 10, St);
-        {error, Reason} ->
-            channel_error(Channel, 406, reason(Reason), 50, 10, St)
+            case amqp_topo:declare_queue_guarded(Queue0, Durable, Exclusive, Auto,
+                                                 St#st.tenant, self(), Passive, Backend,
+                                                 St#st.vhost) of
+                {ok, Queue, Ready, Count} ->
+                    ReplyArgs = <<(amqp_codec:encode_shortstr(Queue))/binary,
+                                  Ready:32, Count:32>>,
+                    ReplySt = case Passive of
+                                  true -> St;
+                                  false -> St#st{deleted_refs =
+                                                      maps:remove(Queue, St#st.deleted_refs)}
+                              end,
+                    {noreply, reply_ok(Channel, 50, 11, NoWait, ReplyArgs, ReplySt)};
+                {error, exclusive_queue} ->
+                    queue_access_denied(Channel, 50, 10, Queue0, St);
+                {error, {tenant_conflict, _}} ->
+                    queue_access_denied(Channel, 50, 10, Queue0, St);
+                {error, no_queue} ->
+                    channel_error(Channel, 404, <<"NOT_FOUND - no queue">>, 50, 10, St);
+                {error, Reason} ->
+                    channel_error(Channel, 406, reason(Reason), 50, 10, St)
+            end
     end.
 
 subscribe_queue(Channel, Queue, Tag, NoLocal, NoAck, Exclusive, NoWait, St) ->
-    Filter = queue_filter(Queue),
+    Filter = queue_filter(Queue, St),
     case acl_allowed(subscribe, Filter, St) of
         false ->
             broker_metrics:inc(authz_failures),
@@ -1856,10 +1883,12 @@ subscribe_queue(Channel, Queue, Tag, NoLocal, NoAck, Exclusive, NoWait, St) ->
         true ->
             Registration = erlang:unique_integer([positive]),
             case amqp_topo:register_consumer(Queue, self(), Channel, Tag, Exclusive,
-                                             St#st.tenant, Registration) of
+                                             St#st.tenant, Registration,
+                                             St#st.vhost) of
                 ok ->
-                    case broker_subscription:join_queue(Queue, St#st.tenant,
-                                                        St#st.client_id) of
+                    case broker_subscription:join_queue(
+                           storage_queue(Queue, St), St#st.tenant,
+                           St#st.client_id) of
                         {ok, Ref} ->
                             Generation = broker_subscription:generation(Ref),
                             case amqp_topo:consumer_info(self(), Channel, Tag) of

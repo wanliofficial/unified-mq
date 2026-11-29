@@ -7,37 +7,74 @@
 -module(amqp_topo).
 -behaviour(gen_server).
 
--export([start_link/0]).
--export([declare_exchange/3, declare_exchange/5, delete_exchange/1,
-         delete_exchange/2, exchange_info/1,
+-export([start_link/0, vhost_allowed/1, storage_queue/2, queue_name_allowed/2]).
+-export([declare_exchange/3, declare_exchange/5, declare_exchange/7,
+         delete_exchange/1, delete_exchange/2, delete_exchange/3,
+         exchange_info/1, exchange_info/2,
          declare_queue/3, declare_queue/4, declare_queue/5, declare_queue/6,
-         declare_queue_guarded/8,
-         queue_info/1, queue_operation/5, delete_queue/1, delete_queue/2,
-         delete_queue/3, delete_queue_guarded/6,
-         bind/4, unbind/4, queues_for/2, queues_for/3,
-         register_consumer/7, unregister_consumer/3, unregister_connection/1,
-         consumer_info/3, consumer_count/1, exchange_type/1, queue_exists/1,
-         queue_tenant/1, queue_names/0]).
+         declare_queue/7, declare_queue_guarded/8, declare_queue_guarded/9,
+         queue_info/1, queue_info/2, queue_operation/5, queue_operation/6,
+         delete_queue/1, delete_queue/2, delete_queue/3, delete_queue/4,
+         delete_queue_guarded/6, delete_queue_guarded/7,
+         bind/4, bind/5, unbind/4, unbind/5,
+         queues_for/2, queues_for/3, queues_for/4,
+         register_consumer/7, register_consumer/8,
+         unregister_consumer/3, unregister_connection/1,
+         consumer_info/3, consumer_count/1, consumer_count/2,
+         exchange_type/1, exchange_type/2, queue_exists/1, queue_exists/2,
+         queue_tenant/1, queue_tenant/2, queue_names/0, queue_names/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
 -define(TAB, amqp_topo_tab).
 -define(CONSUMERS, amqp_topo_consumers).
+-define(DEFAULT_VHOST, <<"/">>).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
+vhost_allowed(VHost) ->
+    lists:member(VHost, application:get_env(broker_proto_amqp, vhosts,
+                                            [?DEFAULT_VHOST])).
+
+storage_queue(Queue, <<"/">>) ->
+    Queue;
+storage_queue(Queue, VHost) ->
+    <<"vh/", (base64url(VHost))/binary, "/", (base64url(Queue))/binary>>.
+
+queue_name_allowed(<<"vh/", _/binary>>, <<"/">>) ->
+    false;
+queue_name_allowed(_Queue, _VHost) ->
+    true.
+
+base64url(Bin) ->
+    Encoded = base64:encode(Bin, #{padding => false}),
+    << <<(base64url_byte(Byte))>> || <<Byte>> <= Encoded >>.
+
+base64url_byte($/) -> $-;
+base64url_byte($+) -> $_;
+base64url_byte(Byte) -> Byte.
+
 declare_exchange(Name, Type, Durable) ->
     declare_exchange(Name, Type, Durable, false, false).
 declare_exchange(Name, Type, Durable, AutoDelete, Internal) ->
+    declare_exchange(Name, Type, Durable, AutoDelete, Internal,
+                     ?DEFAULT_VHOST).
+declare_exchange(Name, Type, Durable, AutoDelete, Internal, VHost) ->
+    declare_exchange(Name, Type, Durable, AutoDelete, Internal, VHost, undefined).
+declare_exchange(Name, Type, Durable, AutoDelete, Internal, VHost, _Tenant) ->
     gen_server:call(?MODULE, {declare_exchange, Name, Type, Durable,
-                              AutoDelete, Internal}).
+                              AutoDelete, Internal, VHost}).
 delete_exchange(Name) ->
     delete_exchange(Name, false).
 delete_exchange(Name, IfUnused) ->
-    gen_server:call(?MODULE, {delete_exchange, Name, IfUnused}).
+    delete_exchange(Name, IfUnused, ?DEFAULT_VHOST).
+delete_exchange(Name, IfUnused, VHost) ->
+    gen_server:call(?MODULE, {delete_exchange, Name, IfUnused, VHost}).
 exchange_info(Name) ->
-    gen_server:call(?MODULE, {exchange_info, Name}).
+    exchange_info(Name, ?DEFAULT_VHOST).
+exchange_info(Name, VHost) ->
+    gen_server:call(?MODULE, {exchange_info, Name, VHost}).
 declare_queue(Name, Durable, Exclusive) ->
     declare_queue(Name, Durable, Exclusive, undefined).
 declare_queue(Name, Durable, Exclusive, Tenant) ->
@@ -45,37 +82,64 @@ declare_queue(Name, Durable, Exclusive, Tenant) ->
 declare_queue(Name, Durable, Exclusive, AutoDelete, Tenant) ->
     declare_queue(Name, Durable, Exclusive, AutoDelete, Tenant, undefined).
 declare_queue(Name, Durable, Exclusive, AutoDelete, Tenant, Owner) ->
+    declare_queue(Name, Durable, Exclusive, AutoDelete, Tenant, Owner,
+                  ?DEFAULT_VHOST).
+declare_queue(Name, Durable, Exclusive, AutoDelete, Tenant, Owner, VHost) ->
     gen_server:call(?MODULE, {declare_queue, Name, Durable, Exclusive,
-                              AutoDelete, Tenant, Owner}).
+                              AutoDelete, Tenant, Owner, VHost}).
 declare_queue_guarded(Name, Durable, Exclusive, AutoDelete, Tenant, Owner,
                       Passive, Backend) ->
+    declare_queue_guarded(Name, Durable, Exclusive, AutoDelete, Tenant, Owner,
+                          Passive, Backend, ?DEFAULT_VHOST).
+declare_queue_guarded(Name, Durable, Exclusive, AutoDelete, Tenant, Owner,
+                      Passive, Backend, VHost) ->
     gen_server:call(?MODULE, {declare_queue_guarded, Name, Durable, Exclusive,
-                              AutoDelete, Tenant, Owner, Passive, Backend}).
+                              AutoDelete, Tenant, Owner, Passive, Backend,
+                              VHost}).
 queue_info(Name) ->
-    gen_server:call(?MODULE, {queue_info, Name}).
+    queue_info(Name, ?DEFAULT_VHOST).
+queue_info(Name, VHost) ->
+    gen_server:call(?MODULE, {queue_info, Name, VHost}).
 queue_operation(Name, Tenant, Owner, Generation, Operation) ->
+    queue_operation(Name, Tenant, Owner, Generation, Operation, ?DEFAULT_VHOST).
+queue_operation(Name, Tenant, Owner, Generation, Operation, VHost) ->
     gen_server:call(?MODULE, {queue_operation, Name, Tenant, Owner,
-                              Generation, Operation}).
+                              Generation, Operation, VHost}).
 delete_queue(Name) ->
-    gen_server:call(?MODULE, {delete_queue, Name}).
+    delete_queue(Name, undefined, false).
 delete_queue(Name, Tenant) ->
-    gen_server:call(?MODULE, {delete_queue, Name, Tenant}).
+    delete_queue(Name, Tenant, false).
 delete_queue(Name, Tenant, IfUnused) ->
-    gen_server:call(?MODULE, {delete_queue, Name, Tenant, IfUnused}).
+    delete_queue(Name, Tenant, IfUnused, ?DEFAULT_VHOST).
+delete_queue(Name, Tenant, IfUnused, VHost) ->
+    gen_server:call(?MODULE, {delete_queue, Name, Tenant, IfUnused, VHost}).
 delete_queue_guarded(Name, Tenant, Owner, Generation, IfUnused, Delete) ->
+    delete_queue_guarded(Name, Tenant, Owner, Generation, IfUnused, Delete,
+                         ?DEFAULT_VHOST).
+delete_queue_guarded(Name, Tenant, Owner, Generation, IfUnused, Delete, VHost) ->
     gen_server:call(?MODULE, {delete_queue_guarded, Name, Tenant, Owner,
-                              Generation, IfUnused, Delete}).
+                              Generation, IfUnused, Delete, VHost}).
 bind(Exchange, Queue, RoutingKey, Args) ->
-    gen_server:call(?MODULE, {bind, Exchange, Queue, RoutingKey, Args}).
+    bind(Exchange, Queue, RoutingKey, Args, ?DEFAULT_VHOST).
+bind(Exchange, Queue, RoutingKey, Args, VHost) ->
+    gen_server:call(?MODULE, {bind, Exchange, Queue, RoutingKey, Args, VHost}).
 unbind(Exchange, Queue, RoutingKey, Args) ->
-    gen_server:call(?MODULE, {unbind, Exchange, Queue, RoutingKey, Args}).
+    unbind(Exchange, Queue, RoutingKey, Args, ?DEFAULT_VHOST).
+unbind(Exchange, Queue, RoutingKey, Args, VHost) ->
+    gen_server:call(?MODULE, {unbind, Exchange, Queue, RoutingKey, Args, VHost}).
 queues_for(Exchange, RoutingKey) ->
     queues_for(Exchange, RoutingKey, #{}).
 queues_for(Exchange, RoutingKey, Headers) ->
-    gen_server:call(?MODULE, {queues_for, Exchange, RoutingKey, Headers}).
+    queues_for(Exchange, RoutingKey, Headers, ?DEFAULT_VHOST).
+queues_for(Exchange, RoutingKey, Headers, VHost) ->
+    gen_server:call(?MODULE, {queues_for, Exchange, RoutingKey, Headers, VHost}).
 register_consumer(Queue, Owner, Channel, Tag, Exclusive, Tenant, Registration) ->
+    register_consumer(Queue, Owner, Channel, Tag, Exclusive, Tenant, Registration,
+                      ?DEFAULT_VHOST).
+register_consumer(Queue, Owner, Channel, Tag, Exclusive, Tenant, Registration,
+                  VHost) ->
     gen_server:call(?MODULE, {register_consumer, Queue, Owner, Channel, Tag,
-                              Exclusive, Tenant, Registration}).
+                              Exclusive, Tenant, Registration, VHost}).
 unregister_consumer(Owner, Channel, Tag) ->
     gen_server:call(?MODULE, {unregister_consumer, Owner, Channel, Tag}).
 unregister_connection(Owner) ->
@@ -83,34 +147,47 @@ unregister_connection(Owner) ->
 consumer_info(Owner, Channel, Tag) ->
     gen_server:call(?MODULE, {consumer_info, Owner, Channel, Tag}).
 consumer_count(Queue) ->
-    gen_server:call(?MODULE, {consumer_count, Queue}).
+    consumer_count(Queue, ?DEFAULT_VHOST).
+consumer_count(Queue, VHost) ->
+    gen_server:call(?MODULE, {consumer_count, Queue, VHost}).
 exchange_type(Name) ->
-    gen_server:call(?MODULE, {exchange_type, Name}).
+    exchange_type(Name, ?DEFAULT_VHOST).
+exchange_type(Name, VHost) ->
+    gen_server:call(?MODULE, {exchange_type, Name, VHost}).
 queue_exists(Name) ->
-    gen_server:call(?MODULE, {queue_exists, Name}).
+    queue_exists(Name, ?DEFAULT_VHOST).
+queue_exists(Name, VHost) ->
+    gen_server:call(?MODULE, {queue_exists, Name, VHost}).
 queue_tenant(Name) ->
-    gen_server:call(?MODULE, {queue_tenant, Name}).
+    queue_tenant(Name, ?DEFAULT_VHOST).
+queue_tenant(Name, VHost) ->
+    gen_server:call(?MODULE, {queue_tenant, Name, VHost}).
 queue_names() ->
-    gen_server:call(?MODULE, queue_names).
+    queue_names(?DEFAULT_VHOST).
+queue_names(VHost) ->
+    gen_server:call(?MODULE, {queue_names, VHost}).
 
 %%%_* gen_server -----------------------------------------------------------
 
 init([]) ->
     _ = ets:new(?TAB, [named_table, public, set, {read_concurrency, true}]),
     _ = ets:new(?CONSUMERS, [named_table, public, set, {read_concurrency, true}]),
-    %% The default exchange is always present and routes by queue name.
-    true = ets:insert(?TAB, {{exchange, <<>>},
-                             #{type => direct, durable => true,
-                               auto_delete => false, internal => false}}),
+    lists:foreach(
+      fun(VHost) ->
+              true = ets:insert(?TAB, {{exchange, VHost, <<>>},
+                                     #{type => direct, durable => true,
+                                       auto_delete => false, internal => false}})
+      end, application:get_env(broker_proto_amqp, vhosts, [?DEFAULT_VHOST])),
     {ok, #{monitors => #{}}}.
 
-handle_call({declare_exchange, Name, Type0, Durable, AutoDelete, Internal}, _From, St) ->
+handle_call({declare_exchange, Name, Type0, Durable, AutoDelete, Internal, VHost},
+            _From, St) ->
     Type = normalize_type(Type0),
-    case ets:lookup(?TAB, {exchange, Name}) of
+    case ets:lookup(?TAB, {exchange, VHost, Name}) of
         [{_, #{type := Existing}}] when Type =:= Existing ->
             Info = #{type => Type, durable => Durable,
                      auto_delete => AutoDelete, internal => Internal},
-            case exchange_equivalent(Name, Info) of
+            case exchange_equivalent(VHost, Name, Info) of
                 ok -> {reply, {ok, Existing}, St};
                 {error, _} = Error -> {reply, Error, St}
             end;
@@ -119,47 +196,50 @@ handle_call({declare_exchange, Name, Type0, Durable, AutoDelete, Internal}, _Fro
         [] when Name =:= <<>> ->
             {reply, {error, invalid_default_exchange}, St};
         [] ->
-            true = ets:insert(?TAB, {{exchange, Name},
+            true = ets:insert(?TAB, {{exchange, VHost, Name},
                                      #{type => Type, durable => Durable,
                                        auto_delete => AutoDelete,
                                        internal => Internal}}),
             {reply, ok, St}
     end;
-handle_call({delete_exchange, Name, IfUnused}, _From, St) ->
+handle_call({delete_exchange, Name, IfUnused, VHost}, _From, St) ->
     case Name of
         <<>> ->
             {reply, {error, default_exchange}, St};
         _ ->
-            case ets:member(?TAB, {exchange, Name}) of
+            case ets:member(?TAB, {exchange, VHost, Name}) of
                 false ->
                     {reply, {error, no_exchange}, St};
                 true ->
-                    case IfUnused andalso exchange_in_use(Name) of
+                    case IfUnused andalso exchange_in_use(VHost, Name) of
                         true -> {reply, {error, in_use}, St};
                         false ->
-                            _ = ets:delete(?TAB, {exchange, Name}),
-                            _ = [ets:delete(?TAB, K) || {{binding, E, _, _}, _} = K
-                                                     <- ets:tab2list(?TAB), E =:= Name],
+                            _ = ets:delete(?TAB, {exchange, VHost, Name}),
+                            _ = [ets:delete(?TAB, K) || {{binding, V, E, _, _}, _} = K
+                                                     <- ets:tab2list(?TAB),
+                                 V =:= VHost, E =:= Name],
                             {reply, ok, St}
                     end
             end
     end;
-handle_call({exchange_info, Name}, _From, St) ->
-    Reply = case ets:lookup(?TAB, {exchange, Name}) of
+handle_call({exchange_info, Name, VHost}, _From, St) ->
+    Reply = case ets:lookup(?TAB, {exchange, VHost, Name}) of
                 [{_, Info}] -> {ok, Info};
                 [] -> {error, no_exchange}
             end,
     {reply, Reply, St};
-handle_call({declare_queue, Name, Durable, Exclusive, AutoDelete, Tenant, Owner},
-            _From, St) ->
+handle_call({declare_queue, Name, Durable, Exclusive, AutoDelete, Tenant, Owner,
+             VHost}, _From, St) ->
     {Reply, _Created, St1} = declare_queue_local(Name, Durable, Exclusive,
-                                                 AutoDelete, Tenant, Owner, St),
+                                                 AutoDelete, Tenant, Owner,
+                                                 VHost, St),
     {reply, Reply, St1};
 handle_call({declare_queue_guarded, Name, Durable, Exclusive, AutoDelete, Tenant,
-             Owner, Passive, Backend}, _From, St) ->
+             Owner, Passive, Backend, VHost}, _From, St) ->
     {Declaration, Created, St1} = case Passive of
                                      true ->
-                                         Access = queue_access_current(Name, Tenant, Owner),
+                                         Access = queue_access_current(Name, Tenant,
+                                                                       Owner, VHost),
                                          {case Access of
                                               ok -> {ok, Name};
                                               {error, _} = AccessError -> AccessError
@@ -167,76 +247,70 @@ handle_call({declare_queue_guarded, Name, Durable, Exclusive, AutoDelete, Tenant
                                      false ->
                                          declare_queue_local(Name, Durable, Exclusive,
                                                              AutoDelete, Tenant, Owner,
-                                                             St)
+                                                             VHost, St)
                                  end,
     Result = case Declaration of
                  {ok, Queue} ->
                      case run_queue_operation(fun() -> Backend(Queue) end) of
                          {ok, Ready} when is_integer(Ready) ->
-                             {ok, Queue, Ready, consumer_count_local(Queue)};
+                             {ok, Queue, Ready, consumer_count_local(Queue, VHost)};
                          {error, _} = Error ->
-                             rollback_queue_declare(Queue, Created),
+                             rollback_queue_declare(Queue, Created, VHost),
                              Error;
                          Other ->
-                             rollback_queue_declare(Queue, Created),
+                             rollback_queue_declare(Queue, Created, VHost),
                              {error, {invalid_backend_result, Other}}
                      end;
                  {error, _} = Error ->
                      Error
              end,
     {reply, Result, St1};
-handle_call({queue_info, Name}, _From, St) ->
-    Reply = case ets:lookup(?TAB, {queue, Name}) of
+handle_call({queue_info, Name, VHost}, _From, St) ->
+    Reply = case ets:lookup(?TAB, {queue, VHost, Name}) of
                 [{_, Info}] -> {ok, Info};
                 [] -> {error, not_found}
             end,
     {reply, Reply, St};
-handle_call({queue_operation, Name, Tenant, Owner, Generation, Operation},
+handle_call({queue_operation, Name, Tenant, Owner, Generation, Operation, VHost},
             _From, St) ->
-    Reply = case queue_access_expected(Name, Tenant, Owner, Generation) of
+    Reply = case queue_access_expected(Name, Tenant, Owner, Generation, VHost) of
                 ok -> run_queue_operation(Operation);
                 {error, _} = Error -> Error
             end,
     {reply, Reply, St};
-handle_call({delete_queue, Name}, _From, St) ->
-    {reply, remove_queue(Name, true), St};
-handle_call({delete_queue, Name, Tenant}, _From, St) ->
-    case queue_tenant_matches(Name, Tenant) of
-        true -> {reply, remove_queue(Name, true), St};
-        false -> {reply, {error, {tenant_conflict, existing_tenant(Name)}}, St}
-    end;
-handle_call({delete_queue, Name, Tenant, IfUnused}, _From, St) ->
-    case queue_tenant_matches(Name, Tenant) of
-        false ->
-            {reply, {error, {tenant_conflict, existing_tenant(Name)}}, St};
+handle_call({delete_queue, Name, Tenant, IfUnused, VHost}, _From, St) ->
+    case queue_tenant_matches(Name, Tenant, VHost) of
         true ->
-            case IfUnused andalso consumer_count_local(Name) > 0 of
+            case IfUnused andalso consumer_count_local(Name, VHost) > 0 of
                 true -> {reply, {error, in_use}, St};
-                false -> {reply, remove_queue(Name, true), St}
-            end
+                false -> {reply, remove_queue(Name, true, VHost), St}
+            end;
+        false ->
+            {reply, {error, {tenant_conflict, existing_tenant(Name, VHost)}}, St}
     end;
 handle_call({delete_queue_guarded, Name, Tenant, Owner, Generation, IfUnused,
-             Delete}, _From, St) ->
-    Reply = case queue_access_expected(Name, Tenant, Owner, Generation) of
+             Delete, VHost}, _From, St) ->
+    Reply = case queue_access_expected(Name, Tenant, Owner, Generation, VHost) of
                 ok ->
-                    case IfUnused andalso consumer_count_local(Name) > 0 of
+                    case IfUnused andalso consumer_count_local(Name, VHost) > 0 of
                         true -> {error, in_use};
                         false ->
                             case run_queue_delete(Delete) of
-                                ok -> remove_queue(Name, true);
+                                ok -> remove_queue(Name, true, VHost);
                                 {error, _} = Error -> Error
                             end
                     end;
                 {error, _} = Error -> Error
             end,
     {reply, Reply, St};
-handle_call({bind, Exchange, Queue, RK, Args}, _From, St) ->
-    case {ets:member(?TAB, {queue, Queue}), ets:member(?TAB, {exchange, Exchange})} of
+handle_call({bind, Exchange, Queue, RK, Args, VHost}, _From, St) ->
+    case {ets:member(?TAB, {queue, VHost, Queue}),
+          ets:member(?TAB, {exchange, VHost, Exchange})} of
         {true, true} ->
-            [{_, #{type := Type}}] = ets:lookup(?TAB, {exchange, Exchange}),
+            [{_, #{type := Type}}] = ets:lookup(?TAB, {exchange, VHost, Exchange}),
             case validate_binding_args(Type, Args) of
                 ok ->
-                    Key = {binding, Exchange, Queue, RK},
+                    Key = {binding, VHost, Exchange, Queue, RK},
                     Bindings = case ets:lookup(?TAB, Key) of
                                    [{_, Existing}] -> Existing;
                                    [] -> []
@@ -251,8 +325,8 @@ handle_call({bind, Exchange, Queue, RK, Args}, _From, St) ->
         _ ->
             {reply, {error, no_exchange}, St}
     end;
-handle_call({unbind, Exchange, Queue, RK, Args}, _From, St) ->
-    Key = {binding, Exchange, Queue, RK},
+handle_call({unbind, Exchange, Queue, RK, Args, VHost}, _From, St) ->
+    Key = {binding, VHost, Exchange, Queue, RK},
     case ets:lookup(?TAB, Key) of
         [{_, Bindings}] ->
             Remaining = lists:delete(Args, Bindings),
@@ -260,7 +334,7 @@ handle_call({unbind, Exchange, Queue, RK, Args}, _From, St) ->
                 [] ->
                     ets:delete(?TAB, Key),
                     case Remaining =/= Bindings of
-                        true -> maybe_auto_delete_exchanges([Exchange]);
+                        true -> maybe_auto_delete_exchanges([{VHost, Exchange}]);
                         false -> ok
                     end;
                 _ -> true = ets:insert(?TAB, {Key, Remaining})
@@ -268,35 +342,38 @@ handle_call({unbind, Exchange, Queue, RK, Args}, _From, St) ->
         [] -> ok
     end,
     {reply, ok, St};
-handle_call({queues_for, <<>>, RK, _Headers}, _From, St) ->
-    {reply, case ets:member(?TAB, {queue, RK}) of true -> [RK]; false -> [] end, St};
-handle_call({queues_for, Exchange, RoutingKey, Headers}, _From, St) ->
-    case ets:lookup(?TAB, {exchange, Exchange}) of
+handle_call({queues_for, <<>>, RK, _Headers, VHost}, _From, St) ->
+    {reply, case ets:member(?TAB, {queue, VHost, RK}) of
+                true -> [RK];
+                false -> []
+            end, St};
+handle_call({queues_for, Exchange, RoutingKey, Headers, VHost}, _From, St) ->
+    case ets:lookup(?TAB, {exchange, VHost, Exchange}) of
         [] ->
             {reply, [], St};
         [{_, #{type := Type}}] ->
-            Queues = [Q || {{binding, E, Q, Key}, Bindings} <- ets:tab2list(?TAB),
-                           E =:= Exchange,
+            Queues = [Q || {{binding, V, E, Q, Key}, Bindings} <- ets:tab2list(?TAB),
+                           V =:= VHost, E =:= Exchange,
                            binding_matches(Type, Bindings, Key, RoutingKey, Headers)],
             {reply, lists:usort(Queues), St}
     end;
 handle_call({register_consumer, Queue, Owner, Channel, Tag, Exclusive, Tenant,
-             Registration}, _From, St) ->
+             Registration, VHost}, _From, St) ->
     Key = {Owner, Channel, Tag},
-    case queue_tenant_matches(Queue, Tenant) of
+    case queue_tenant_matches(Queue, Tenant, VHost) of
         false ->
-            {reply, {error, {tenant_conflict, existing_tenant(Queue)}}, St};
+            {reply, {error, {tenant_conflict, existing_tenant(Queue, VHost)}}, St};
         true ->
-            case ets:lookup(?TAB, {queue, Queue}) of
+            case ets:lookup(?TAB, {queue, VHost, Queue}) of
                 [{_, Info}] ->
                     case queue_owner_allowed(Info, Owner) of
                         false ->
                             {reply, {error, exclusive_queue}, St};
                         true ->
-                            Count = consumer_count_local(Queue),
+                            Count = consumer_count_local(Queue, VHost),
                             case (Exclusive andalso Count > 0) orelse
                                  lists:any(fun(#{exclusive := E}) -> E end,
-                                           queue_consumers_local(Queue)) of
+                                           queue_consumers_local(Queue, VHost)) of
                                 true ->
                                     {reply, {error, in_use}, St};
                                 false ->
@@ -305,12 +382,13 @@ handle_call({register_consumer, Queue, Owner, Channel, Tag, Exclusive, Tenant,
                                         false ->
                                             true = ets:insert(?CONSUMERS,
                                                               {Key, #{queue => Queue,
+                                                                     vhost => VHost,
                                                                      owner => Owner,
                                                                      channel => Channel,
                                                                      tag => Tag,
                                                                      exclusive => Exclusive,
                                                                      registration => Registration}}),
-                                            true = ets:insert(?TAB, {{queue, Queue},
+                                            true = ets:insert(?TAB, {{queue, VHost, Queue},
                                                                      Info#{auto_delete_used => true}}),
                                             {reply, ok, monitor_owner(Owner, St)}
                                     end
@@ -323,8 +401,8 @@ handle_call({register_consumer, Queue, Owner, Channel, Tag, Exclusive, Tenant,
 handle_call({unregister_consumer, Owner, Channel, Tag}, _From, St) ->
     Key = {Owner, Channel, Tag},
     case ets:take(?CONSUMERS, Key) of
-        [{_, #{queue := Queue}}] ->
-            maybe_auto_delete(Queue),
+        [{_, #{queue := Queue, vhost := VHost}}] ->
+            maybe_auto_delete(Queue, VHost),
             {reply, ok, St};
         [] ->
             {reply, ok, St}
@@ -337,24 +415,24 @@ handle_call({consumer_info, Owner, Channel, Tag}, _From, St) ->
                 [] -> {error, not_found}
             end,
     {reply, Reply, St};
-handle_call({consumer_count, Queue}, _From, St) ->
-    {reply, consumer_count_local(Queue), St};
-handle_call({exchange_type, Name}, _From, St) ->
-    Reply = case ets:lookup(?TAB, {exchange, Name}) of
+handle_call({consumer_count, Queue, VHost}, _From, St) ->
+    {reply, consumer_count_local(Queue, VHost), St};
+handle_call({exchange_type, Name, VHost}, _From, St) ->
+    Reply = case ets:lookup(?TAB, {exchange, VHost, Name}) of
                 [{_, #{type := T}}] -> {ok, T};
                 [] -> {error, no_exchange}
             end,
     {reply, Reply, St};
-handle_call({queue_exists, Name}, _From, St) ->
-    {reply, ets:member(?TAB, {queue, Name}), St};
-handle_call({queue_tenant, Name}, _From, St) ->
-    Reply = case ets:lookup(?TAB, {queue, Name}) of
+handle_call({queue_exists, Name, VHost}, _From, St) ->
+    {reply, ets:member(?TAB, {queue, VHost, Name}), St};
+handle_call({queue_tenant, Name, VHost}, _From, St) ->
+    Reply = case ets:lookup(?TAB, {queue, VHost, Name}) of
                 [{_, #{tenant_id := Tenant}}] -> {ok, Tenant};
                 [] -> {error, not_found}
             end,
     {reply, Reply, St};
-handle_call(queue_names, _From, St) ->
-    {reply, [N || {{queue, N}, _} <- ets:tab2list(?TAB)], St};
+handle_call({queue_names, VHost}, _From, St) ->
+    {reply, [N || {{queue, V, N}, _} <- ets:tab2list(?TAB), V =:= VHost], St};
 handle_call(_Req, _From, St) ->
     {reply, {error, unsupported}, St}.
 
@@ -367,15 +445,15 @@ code_change(_OldVsn, St, _Extra) -> {ok, St}.
 
 %%%_* Helpers --------------------------------------------------------------
 
-declare_queue_local(Name0, Durable, Exclusive, AutoDelete, Tenant, Owner, St) ->
+declare_queue_local(Name0, Durable, Exclusive, AutoDelete, Tenant, Owner, VHost, St) ->
     Name = case Name0 of
                <<>> -> generated_name();
                _ -> Name0
            end,
-    case ets:lookup(?TAB, {queue, Name}) of
+    case ets:lookup(?TAB, {queue, VHost, Name}) of
         [{_, Info}] ->
             Info0 = ensure_queue_generation(Info),
-            case queue_tenant_matches(Name, Tenant) of
+            case queue_tenant_matches(Name, Tenant, VHost) of
                 false ->
                     {{error, {tenant_conflict, maps:get(tenant_id, Info0)}},
                      false, St};
@@ -389,7 +467,7 @@ declare_queue_local(Name0, Durable, Exclusive, AutoDelete, Tenant, Owner, St) ->
                                                     Info0#{tenant_id => Tenant};
                                                 _ -> Info0
                                             end,
-                                    true = ets:insert(?TAB, {{queue, Name}, Info1}),
+                                    true = ets:insert(?TAB, {{queue, VHost, Name}, Info1}),
                                     {{ok, Name}, false,
                                      monitor_queue_owner(Info1, Owner, St)};
                                 false ->
@@ -404,7 +482,7 @@ declare_queue_local(Name0, Durable, Exclusive, AutoDelete, Tenant, Owner, St) ->
                      auto_delete => AutoDelete, auto_delete_used => false,
                      tenant_id => Tenant, owner => Owner,
                      generation => erlang:unique_integer([positive])},
-            true = ets:insert(?TAB, {{queue, Name}, Info}),
+            true = ets:insert(?TAB, {{queue, VHost, Name}, Info}),
             {{ok, Name}, true, monitor_queue_owner(Info, Owner, St)}
     end.
 
@@ -414,19 +492,19 @@ ensure_queue_generation(Info) ->
         false -> Info#{generation => erlang:unique_integer([positive])}
     end.
 
-rollback_queue_declare(_Queue, false) ->
+rollback_queue_declare(_Queue, false, _VHost) ->
     ok;
-rollback_queue_declare(Queue, true) ->
-    remove_queue(Queue, false).
+rollback_queue_declare(Queue, true, VHost) ->
+    remove_queue(Queue, false, VHost).
 
-queue_access_current(Name, Tenant, Owner) ->
-    case ets:lookup(?TAB, {queue, Name}) of
+queue_access_current(Name, Tenant, Owner, VHost) ->
+    case ets:lookup(?TAB, {queue, VHost, Name}) of
         [{_, Info}] -> queue_access_info(Info, Tenant, Owner);
         [] -> {error, no_queue}
     end.
 
-queue_access_expected(Name, Tenant, Owner, Generation) ->
-    case ets:lookup(?TAB, {queue, Name}) of
+queue_access_expected(Name, Tenant, Owner, Generation, VHost) ->
+    case ets:lookup(?TAB, {queue, VHost, Name}) of
         [{_, Info}] ->
             case maps:get(generation, Info, undefined) =:= Generation of
                 true -> queue_access_info(Info, Tenant, Owner);
@@ -454,8 +532,8 @@ run_queue_operation(Operation) ->
         Class:Reason -> {error, {operation_crashed, Class, Reason}}
     end.
 
-exchange_equivalent(Name, Declared) ->
-    [{_, Existing}] = ets:lookup(?TAB, {exchange, Name}),
+exchange_equivalent(VHost, Name, Declared) ->
+    [{_, Existing}] = ets:lookup(?TAB, {exchange, VHost, Name}),
     Checks = [{durable, durable_mismatch},
               {auto_delete, auto_delete_mismatch},
               {internal, internal_mismatch}],
@@ -482,41 +560,44 @@ queue_owner_allowed(#{exclusive := true}, _Owner) ->
 queue_owner_allowed(_Info, _Owner) ->
     true.
 
-queue_tenant_matches(Name, Tenant) ->
-    case ets:lookup(?TAB, {queue, Name}) of
+queue_tenant_matches(Name, Tenant, VHost) ->
+    case ets:lookup(?TAB, {queue, VHost, Name}) of
         [] -> true;
         [{_, #{tenant_id := Existing}}] ->
             Existing =:= undefined orelse Existing =:= Tenant
     end.
 
-existing_tenant(Name) ->
-    case ets:lookup(?TAB, {queue, Name}) of
+existing_tenant(Name, VHost) ->
+    case ets:lookup(?TAB, {queue, VHost, Name}) of
         [{_, #{tenant_id := Tenant}}] -> Tenant;
         [] -> undefined
     end.
 
-exchange_in_use(Name) ->
-    [] =/= [K || {{binding, E, _, _}, _} = K <- ets:tab2list(?TAB), E =:= Name].
+exchange_in_use(VHost, Name) ->
+    [] =/= [K || {{binding, V, E, _, _}, _} = K <- ets:tab2list(?TAB),
+                  V =:= VHost, E =:= Name].
 
-maybe_auto_delete_exchanges(Names) ->
+maybe_auto_delete_exchanges(Scopes) ->
     lists:foreach(
-      fun(Name) ->
-              case ets:lookup(?TAB, {exchange, Name}) of
+      fun({VHost, Name}) ->
+              case ets:lookup(?TAB, {exchange, VHost, Name}) of
                   [{_, #{auto_delete := true}}] ->
-                      case exchange_in_use(Name) of
-                          false -> ets:delete(?TAB, {exchange, Name});
+                      case exchange_in_use(VHost, Name) of
+                          false -> ets:delete(?TAB, {exchange, VHost, Name});
                           true -> ok
                       end;
                   _ -> ok
               end
-      end, lists:usort(Names)).
+      end, lists:usort(Scopes)).
 
-remove_queue(Name, Notify) ->
-    Consumers = queue_consumers_local(Name),
-    Exchanges = [E || {{binding, E, Q, _}, _} <- ets:tab2list(?TAB), Q =:= Name],
-    _ = ets:delete(?TAB, {queue, Name}),
-    _ = [ets:delete(?TAB, Key) || {{binding, _, Q, _} = Key, _}
-                                     <- ets:tab2list(?TAB), Q =:= Name],
+remove_queue(Name, Notify, VHost) ->
+    Consumers = queue_consumers_local(Name, VHost),
+    Exchanges = [{VHost, E} || {{binding, V, E, Q, _}, _} <- ets:tab2list(?TAB),
+                              V =:= VHost, Q =:= Name],
+    _ = ets:delete(?TAB, {queue, VHost, Name}),
+    _ = [ets:delete(?TAB, Key) || {{binding, V, _, Q, _} = Key, _}
+                                     <- ets:tab2list(?TAB),
+                                 V =:= VHost, Q =:= Name],
     maybe_auto_delete_exchanges(Exchanges),
     lists:foreach(
       fun(#{owner := Owner, channel := Channel, tag := Tag,
@@ -529,12 +610,12 @@ remove_queue(Name, Notify) ->
       end, Consumers),
     ok.
 
-consumer_count_local(Queue) ->
-    length(queue_consumers_local(Queue)).
+consumer_count_local(Queue, VHost) ->
+    length(queue_consumers_local(Queue, VHost)).
 
-queue_consumers_local(Queue) ->
-    [Consumer || {_, Consumer = #{queue := Q}} <- ets:tab2list(?CONSUMERS),
-                Q =:= Queue].
+queue_consumers_local(Queue, VHost) ->
+    [Consumer || {_, Consumer = #{queue := Q, vhost := V}} <- ets:tab2list(?CONSUMERS),
+                Q =:= Queue, V =:= VHost].
 
 monitor_queue_owner(#{exclusive := true, owner := Owner}, Owner, St)
   when is_pid(Owner) ->
@@ -560,30 +641,30 @@ demonitor_owner(Owner, #{monitors := Monitors} = St) ->
 
 release_connection(Owner, St) ->
     Keys = [K || {K, #{owner := O}} <- ets:tab2list(?CONSUMERS), O =:= Owner],
-    ConsumerQueues = lists:usort([Q || {_, #{queue := Q, owner := O}}
+    ConsumerQueues = lists:usort([{V, Q} || {_, #{queue := Q, vhost := V, owner := O}}
                                       <- ets:tab2list(?CONSUMERS), O =:= Owner]),
-    ExclusiveQueues = [Q || {{queue, Q}, #{exclusive := true, owner := O}}
+    ExclusiveQueues = [{V, Q} || {{queue, V, Q}, #{exclusive := true, owner := O}}
                            <- ets:tab2list(?TAB), O =:= Owner],
     Queues = lists:usort(ConsumerQueues ++ ExclusiveQueues),
     lists:foreach(fun(K) -> ets:delete(?CONSUMERS, K) end, Keys),
-    lists:foreach(fun maybe_auto_delete/1, Queues),
-    Exclusive = [{Q, Info} || Q <- Queues,
+    lists:foreach(fun({V, Q}) -> maybe_auto_delete(Q, V) end, Queues),
+    Exclusive = [{V, Q, Info} || {V, Q} <- Queues,
                      {ok, Info = #{exclusive := true, owner := O}}
-                         <- [queue_info_local(Q)], O =:= Owner],
+                         <- [queue_info_local(Q, V)], O =:= Owner],
     lists:foreach(
-      fun({Name, Info}) ->
-              remove_queue(Name, false),
-              delete_persistent_queue(Name, Info)
+      fun({V, Name, Info}) ->
+              remove_queue(Name, false, V),
+              delete_persistent_queue(Name, V, Info)
       end, Exclusive),
     demonitor_owner(Owner, St).
 
-maybe_auto_delete(Queue) ->
-    case queue_info_local(Queue) of
+maybe_auto_delete(Queue, VHost) ->
+    case queue_info_local(Queue, VHost) of
         {ok, #{auto_delete := true, auto_delete_used := true} = Info} ->
-            case consumer_count_local(Queue) of
+            case consumer_count_local(Queue, VHost) of
                 0 ->
-                    remove_queue(Queue, false),
-                    delete_persistent_queue(Queue, Info);
+                    remove_queue(Queue, false, VHost),
+                    delete_persistent_queue(Queue, VHost, Info);
                 _ -> ok
             end;
         _ -> ok
@@ -598,21 +679,22 @@ run_queue_delete(Delete) ->
         Class:Reason -> {error, {delete_crashed, Class, Reason}}
     end.
 
-delete_persistent_queue(Queue, #{tenant_id := Tenant}) when is_binary(Tenant) ->
+delete_persistent_queue(Queue, VHost, #{tenant_id := Tenant}) when is_binary(Tenant) ->
+    StorageQueue = storage_queue(Queue, VHost),
     case whereis(broker_subscription_worker) of
         undefined -> ok;
         _ ->
-            try broker_subscription:delete_queue(Queue, Tenant) of
+            try broker_subscription:delete_queue(StorageQueue, Tenant) of
                 _ -> ok
             catch
                 _:_ -> ok
             end
     end;
-delete_persistent_queue(_Queue, _Info) ->
+delete_persistent_queue(_Queue, _VHost, _Info) ->
     ok.
 
-queue_info_local(Queue) ->
-    case ets:lookup(?TAB, {queue, Queue}) of
+queue_info_local(Queue, VHost) ->
+    case ets:lookup(?TAB, {queue, VHost, Queue}) of
         [{_, Info}] -> {ok, Info};
         [] -> {error, not_found}
     end.

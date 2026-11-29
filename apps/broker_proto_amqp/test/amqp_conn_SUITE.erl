@@ -32,6 +32,10 @@ all() ->
      nack_requeue_redelivers,
      prefetch_limits_unacked,
      multi_channel_isolation,
+     vhosts_isolate_topology_and_messages,
+     vhost_storage_names_do_not_collide,
+     vhost_exclusive_queue_cleanup_uses_scoped_storage,
+     unknown_vhost_is_refused,
      connection_close_gets_close_ok,
      heartbeat_frame_is_accepted,
      heartbeat_is_negotiated_and_enforced,
@@ -169,6 +173,8 @@ init_per_testcase(Case, Config) ->
                              [#{port => 0, ref => ?REF,
                                 num_acceptors => 4, max_connections => 128}]),
     ok = application:set_env(broker_proto_amqp, poll_ms, 25),
+    ok = application:set_env(broker_proto_amqp, vhosts,
+                             [<<"/">>, <<"a">>, <<"b">>, <<"a/b">>]),
     {ok, _} = application:ensure_all_started(broker_storage),
     ok = create_partitions(),
     {ok, _} = application:ensure_all_started(broker_proto_amqp),
@@ -491,6 +497,98 @@ multi_channel_isolation(Config) ->
     ?assertEqual(<<"via-a">>, maps:get(body, Da)),
     ?assertEqual(<<"via-b">>, maps:get(body, Db)),
     close(C9),
+    ok.
+
+vhosts_isolate_topology_and_messages(Config) ->
+    A0 = open_channel(connect_as_vhost(Config, <<"guest">>, <<"guest">>, <<"a">>), 1),
+    A1 = declare_exchange(A0, 1, <<"vhost.ex">>, <<"direct">>),
+    {_, A2} = declare_queue(A1, 1, <<"vhost.q">>),
+    {_, A3} = declare_queue(A2, 1, <<"only.in.a">>),
+    A4 = bind(A3, 1, <<"vhost.q">>, <<"vhost.ex">>, <<"rk">>),
+    {_, A5} = consume(A4, 1, <<"vhost.q">>, <<"a">>, true),
+    A6 = publish(A5, 1, <<"vhost.ex">>, <<"rk">>, <<"from-a">>),
+    {Da, A7} = recv_deliver(A6),
+    ?assertEqual(<<"from-a">>, maps:get(body, Da)),
+    B0 = open_channel(connect_as_vhost(Config, <<"guest">>, <<"guest">>, <<"b">>), 1),
+    B1 = declare_exchange(B0, 1, <<"vhost.ex">>, <<"direct">>),
+    {_, B2} = declare_queue(B1, 1, <<"vhost.q">>),
+    B3 = bind(B2, 1, <<"vhost.q">>, <<"vhost.ex">>, <<"rk">>),
+    {_, B4} = consume(B3, 1, <<"vhost.q">>, <<"b">>, true),
+    B5 = publish(B4, 1, <<"vhost.ex">>, <<"rk">>, <<"from-b">>),
+    {Db, B6} = recv_deliver(B5),
+    ?assertEqual(<<"from-b">>, maps:get(body, Db)),
+    B7 = open_channel(B6, 2),
+    B8 = declare_queue_passive_expect_error(B7, 2, <<"only.in.a">>, 404),
+    close(A7),
+    close(B8),
+    ok.
+
+vhost_storage_names_do_not_collide(Config) ->
+    D0 = open_channel(connect_as(Config, <<"guest">>, <<"guest">>), 1),
+    D1 = declare_queue_expect_error(D0, 1, <<"vh/a/q">>, 406),
+    close(D1),
+    A0 = open_channel(connect_as_vhost(Config, <<"guest">>, <<"guest">>, <<"a">>), 1),
+    {_, A1} = declare_queue_flags(A0, 1, <<"b/q">>, false, true, false),
+    {_, A2} = consume(A1, 1, <<"b/q">>, <<"a">>, true),
+    A3 = publish(A2, 1, <<>>, <<"b/q">>, <<"from-a">>),
+    {Da, A4} = recv_deliver(A3),
+    ?assertEqual(<<"from-a">>, maps:get(body, Da)),
+    AB0 = open_channel(connect_as_vhost(Config, <<"guest">>, <<"guest">>, <<"a/b">>), 1),
+    {_, AB1} = declare_queue(AB0, 1, <<"q">>),
+    {_, AB2} = consume(AB1, 1, <<"q">>, <<"ab">>, true),
+    AB3 = publish(AB2, 1, <<>>, <<"q">>, <<"from-ab">>),
+    {Dab, AB4} = recv_deliver(AB3),
+    ?assertEqual(<<"from-ab">>, maps:get(body, Dab)),
+    RefA = broker_subscription:queue_ref(
+             amqp_topo:storage_queue(<<"b/q">>, <<"a">>), <<"t0">>),
+    RefAB = broker_subscription:queue_ref(
+              amqp_topo:storage_queue(<<"q">>, <<"a/b">>), <<"t0">>),
+    ?assertNotEqual(RefA, RefAB),
+    close(A4),
+    ok = wait_generation_undefined(RefA),
+    ?assertNotEqual(undefined, broker_subscription:generation(RefAB)),
+    close(AB4),
+    ok.
+
+vhost_exclusive_queue_cleanup_uses_scoped_storage(Config) ->
+    Queue = <<"vhost.exclusive">>,
+    C0 = open_channel(connect_as_vhost(Config, <<"guest">>, <<"guest">>, <<"a">>), 1),
+    {Queue, C1} = declare_queue_flags(C0, 1, Queue, false, true, false),
+    C2 = publish(C1, 1, <<>>, Queue, <<"stale">>),
+    Ref = broker_subscription:queue_ref(
+             amqp_topo:storage_queue(Queue, <<"a">>), <<"t0">>),
+    ?assertNotEqual(undefined, broker_subscription:generation(Ref)),
+    CloseArgs = <<200:16, (amqp_codec:encode_shortstr(<<"bye">>))/binary,
+                  0:16, 0:16>>,
+    C3 = send_method(C2, 0, 10, 50, CloseArgs),
+    {0, 10, 51, _, C4} = recv_method(C3),
+    close(C4),
+    ok = wait_generation_undefined(Ref),
+    ok.
+
+wait_generation_undefined(Ref) ->
+    wait_generation_undefined(Ref, 100).
+
+wait_generation_undefined(Ref, 0) ->
+    {error, generation_still_present, broker_subscription:generation(Ref)};
+wait_generation_undefined(Ref, Budget) ->
+    case broker_subscription:generation(Ref) of
+        undefined -> ok;
+        _ ->
+            timer:sleep(10),
+            wait_generation_undefined(Ref, Budget - 1)
+    end.
+
+unknown_vhost_is_refused(Config) ->
+    C1 = connect_with(Config, <<"guest">>, <<"guest">>),
+    {0, 10, 30, _Tune, C2} = recv_method(C1),
+    C3 = send_method(C2, 0, 10, 31, <<2047:16, 131072:32, 0:16>>),
+    Open = <<(amqp_codec:encode_shortstr(<<"missing">>))/binary,
+             (amqp_codec:encode_shortstr(<<>>))/binary, 0:8>>,
+    C4 = send_method(C3, 0, 10, 40, Open),
+    {0, 10, 50, Args, C5} = recv_method(C4),
+    <<530:16, _/binary>> = Args,
+    close(C5),
     ok.
 
 connection_close_gets_close_ok(Config) ->
@@ -2045,10 +2143,13 @@ connect(Config) ->
     connect_as(Config, <<"guest">>, <<"guest">>).
 
 connect_as(Config, User, Pass) ->
+    connect_as_vhost(Config, User, Pass, <<"/">>).
+
+connect_as_vhost(Config, User, Pass, VHost) ->
     C2 = connect_with(Config, User, Pass),
     {0, 10, 30, _Tune, C3} = recv_method(C2),
     C4 = send_method(C3, 0, 10, 31, <<2047:16, 131072:32, 0:16>>),
-    Open = <<(amqp_codec:encode_shortstr(<<"/">>))/binary,
+    Open = <<(amqp_codec:encode_shortstr(VHost))/binary,
              (amqp_codec:encode_shortstr(<<>>))/binary, 0:8>>,
     C5 = send_method(C4, 0, 10, 40, Open),
     {0, 10, 41, _, C6} = recv_method(C5),

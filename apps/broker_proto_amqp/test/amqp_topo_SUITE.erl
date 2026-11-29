@@ -300,7 +300,7 @@ guarded_queue_delete_serializes_consumer_registration([{topo_pid, Topo} | _]) ->
                       end),
     wait_topo_call(Topo, fun
                               ({register_consumer, Q, Pid, 1, <<"ctag">>, false,
-                                <<"t0">>, 1}) ->
+                                <<"t0">>, 1, <<"/">>}) ->
                                   Q =:= Queue andalso Pid =:= Registrar;
                               (_) -> false
                           end),
@@ -331,12 +331,14 @@ guarded_queue_delete_rejects_a_stale_incarnation([{topo_pid, Topo} | _]) ->
     {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
     {ok, #{generation := OldGeneration}} = amqp_topo:queue_info(Queue),
     ok = sys:suspend(Topo),
-    DeleteRef = enqueue_topo_call(Topo, {delete_queue, Queue, <<"t0">>}),
+    DeleteRef = enqueue_topo_call(Topo, {delete_queue, Queue, <<"t0">>, false,
+                                         <<"/">>}),
     DeclareRef = enqueue_topo_call(Topo, {declare_queue, Queue, true, false,
-                                          false, <<"t0">>, self()}),
+                                          false, <<"t0">>, self(), <<"/">>}),
     StaleRef = enqueue_topo_call(Topo, {delete_queue_guarded, Queue, <<"t0">>,
                                         self(), OldGeneration, false,
-                                        fun() -> erlang:error(stale_delete_ran) end}),
+                                        fun() -> erlang:error(stale_delete_ran) end,
+                                        <<"/">>}),
     ok = sys:resume(Topo),
     ?assertEqual(ok, await_topo_reply(DeleteRef)),
     ?assertEqual({ok, Queue}, await_topo_reply(DeclareRef)),
@@ -354,11 +356,12 @@ guarded_queue_delete_rechecks_exclusive_ownership([{topo_pid, Topo} | _]) ->
     {ok, _} = amqp_topo:declare_queue(Queue, false, true, false, <<"t0">>, Owner),
     {ok, #{generation := Generation}} = amqp_topo:queue_info(Queue),
     ok = sys:suspend(Topo),
-    [{_, Info}] = ets:lookup(amqp_topo_tab, {queue, Queue}),
-    true = ets:insert(amqp_topo_tab, {{queue, Queue}, Info#{owner => Other}}),
+    [{_, Info}] = ets:lookup(amqp_topo_tab, {queue, <<"/">>, Queue}),
+    true = ets:insert(amqp_topo_tab, {{queue, <<"/">>, Queue}, Info#{owner => Other}}),
     StaleRef = enqueue_topo_call(Topo, {delete_queue_guarded, Queue, <<"t0">>,
                                         Owner, Generation, false,
-                                        fun() -> erlang:error(foreign_delete_ran) end}),
+                                        fun() -> erlang:error(foreign_delete_ran) end,
+                                        <<"/">>}),
     ok = sys:resume(Topo),
     ?assertEqual({error, exclusive_queue}, await_topo_reply(StaleRef)),
     ?assert(amqp_topo:queue_exists(Queue)),
@@ -388,10 +391,11 @@ guarded_queue_declare_serializes_backend_creation([{topo_pid, Topo} | _]) ->
     _Deleter = spawn(fun() ->
                              Parent ! {delete_result, amqp_topo:delete_queue(Queue, <<"t0">>)}
                      end),
-    wait_topo_call(Topo, fun({delete_queue, Q, <<"t0">>}) -> Q =:= Queue;
+    wait_topo_call(Topo, fun({delete_queue, Q, <<"t0">>, false, <<"/">>}) ->
+                                Q =:= Queue;
                           (_) -> false
                        end),
-    ?assert(ets:member(amqp_topo_tab, {queue, Queue})),
+    ?assert(ets:member(amqp_topo_tab, {queue, <<"/">>, Queue})),
     receive
         {delete_result, Result} -> error({delete_ran_during_declare, Result})
     after 0 ->
@@ -591,15 +595,16 @@ assert_stale_operation_fenced(Topo, Queue, Label) ->
     {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
     {ok, #{generation := OldGeneration}} = amqp_topo:queue_info(Queue),
     ok = sys:suspend(Topo),
-    DeleteRef = enqueue_topo_call(Topo, {delete_queue, Queue, <<"t0">>}),
+    DeleteRef = enqueue_topo_call(Topo, {delete_queue, Queue, <<"t0">>, false,
+                                         <<"/">>}),
     DeclareRef = enqueue_topo_call(Topo, {declare_queue, Queue, true, false,
-                                          false, <<"t0">>, self()}),
+                                          false, <<"t0">>, self(), <<"/">>}),
     StaleRef = enqueue_topo_call(
                  Topo, {queue_operation, Queue, <<"t0">>, self(), OldGeneration,
                         fun() ->
                                 Parent ! {stale_backend_ran, Label},
                                 ok
-                        end}),
+                        end, <<"/">>}),
     ok = sys:resume(Topo),
     ?assertEqual(ok, await_topo_reply(DeleteRef)),
     ?assertEqual({ok, Queue}, await_topo_reply(DeclareRef)),
