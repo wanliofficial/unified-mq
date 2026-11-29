@@ -37,9 +37,10 @@ python3 test/protocol-compatibility/amqp/amqp_compat.py --all --skip-build
 ```
 
 Offline build notes: `go.mod` pins `amqp091-go v1.10.0`; the driver sets
-`GOPROXY=off`. Reports land in `run/report.json`; the broker log in
-`run/broker.log` (`run/`, `data/` and `_build/` are gitignored). The suite starts
-from a clean data dir so a previous run cannot leak into a case.
+`GOPROXY=off`. Reports land in `_build/t15/amqp/run/report.json`; the broker log
+in `_build/t15/amqp/run/broker.log` (`run/`, `data/` and `_build/` are
+gitignored). The suite starts from a clean data dir so a previous run cannot
+leak into a case.
 
 ## Cases → contract
 
