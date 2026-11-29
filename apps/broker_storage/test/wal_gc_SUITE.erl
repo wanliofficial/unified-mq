@@ -23,7 +23,8 @@ all() ->
      run_is_safe_with_no_partitions,
      status_reports_the_oldest_segment_and_deletable_bytes,
      lag_bytes_counts_segments_pinned_by_committed,
-     retention_lag_reports_pinned_bytes].
+     retention_lag_reports_pinned_bytes,
+     scan_reads_the_partition_layout_from_disk].
 
 init_per_suite(Config) ->
     %% `data_dir' is the suite's persistent data directory; `priv_dir' is a
@@ -155,6 +156,56 @@ retention_lag_reports_pinned_bytes(Config) ->
     true = Lag > 0,
     ok.
 
+%% `scan/1' is the only place GC reads the filesystem: every decision in
+%% `plan/3' is made from the map it builds.  The existing cases hand-craft that
+%% map, so the scanner itself was never executed -- a wrong partition id, a
+%% missing size or a directory filter that admits non-partitions would leave GC
+%% silently blind (or deleting the wrong thing) with every current test green.
+scan_reads_the_partition_layout_from_disk(Config) ->
+    Root = ?config(priv_dir, Config),
+    Wal = filename:join(Root, "wal"),
+    %% Two real segments in partition 7: 3 and 5 bytes, at starts 1 and 4.
+    P7 = filename:join(Wal, "7"),
+    ok = filelib:ensure_dir(filename:join(P7, "x")),
+    ok = file:write_file(filename:join(P7, seg_name(1)), <<"abc">>),
+    ok = file:write_file(filename:join(P7, seg_name(4)), <<"abcde">>),
+    %% A numeric name that is a file, not a directory: not a partition.
+    ok = file:write_file(filename:join(Wal, "8"), <<"not a dir">>),
+    %% A non-numeric directory: not a partition, even though it holds a segment.
+    PNot = filename:join(Wal, "not-a-partition"),
+    ok = filelib:ensure_dir(filename:join(PNot, "x")),
+    ok = file:write_file(filename:join(PNot, seg_name(1)), <<"zz">>),
+    %% A numeric partition directory with no segments yet: reported, zero bytes.
+    P9 = filename:join(Wal, "9"),
+    ok = filelib:ensure_dir(filename:join(P9, "x")),
+
+    Scanned = wal_gc:scan(Root),
+    %% Partition 7: id is an integer, dir is the joined path, total_bytes is the
+    %% sum of the two files, and the segments are ascending with real sizes.
+    [Scan7] = [Scan || #{partition := P} = Scan <- Scanned, P =:= 7],
+    P7 = maps:get(dir, Scan7),
+    8 = maps:get(total_bytes, Scan7),
+    [#{start := 1, path := Seg1Path, size := 3, mtime_ms := MTime1},
+     #{start := 4, path := Seg4Path, size := 5, mtime_ms := _MTime4}] =
+        maps:get(segments, Scan7),
+    Seg1Path = filename:join(P7, seg_name(1)),
+    Seg4Path = filename:join(P7, seg_name(4)),
+    %% mtime comes from the file, not the 0 fallback of a failed stat.
+    true = is_integer(MTime1) andalso MTime1 > 0,
+    %% An empty numeric partition is present with nothing to collect, so a
+    %% brand-new partition does not vanish from the operator's status view.
+    [Scan9] = [Scan || #{partition := P} = Scan <- Scanned, P =:= 9],
+    P9 = maps:get(dir, Scan9),
+    0 = maps:get(total_bytes, Scan9),
+    [] = maps:get(segments, Scan9),
+    %% The numeric file and the non-numeric directory are not partitions.
+    [] = [Scan || #{dir := D} = Scan <- Scanned, D =:= filename:join(Wal, "8")],
+    [] = [Scan || #{dir := D} = Scan <- Scanned, D =:= PNot],
+    %% A node that never created a partition has no `wal' directory at all:
+    %% that is an empty result, not a crash.
+    [] = wal_gc:scan(filename:join(Root, "absent")),
+    ok.
+
 run_is_safe_with_no_partitions(_Config) ->
     ok = wal_gc:run(),
     ok.
@@ -196,6 +247,11 @@ seg(Start, Next, Size, MTime) ->
 
 path(Start) ->
     "segment-" ++ integer_to_list(Start) ++ ".log".
+
+%% The 20-digit zero-padded name `wal_segment:path/2' writes, which is the only
+%% shape `scan/1' accepts as a segment.
+seg_name(Start) ->
+    lists:flatten(io_lib:format("segment-~20..0B.log", [Start])).
 
 scan(Segments) ->
     #{partition => 1,
