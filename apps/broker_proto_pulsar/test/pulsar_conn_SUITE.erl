@@ -36,6 +36,7 @@ all() ->
      ack_response_echoes_request_id,
      unknown_ack_consumer_returns_error,
      redelivery_after_consumer_close,
+     connection_close_removes_registry_consumer,
      seek_replays_from_entry,
      ping_returns_pong,
      get_last_message_id,
@@ -435,6 +436,28 @@ redelivery_after_consumer_close(Config) ->
     {EntryId2, Payload2} = recv_message(C),
     ?assertEqual(<<"redeliver-me">>, Payload2),
     ?assertEqual(0, EntryId2),
+    ok.
+
+connection_close_removes_registry_consumer(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"connection.close.cleanup">>,
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    {st, Subs, _, _, _} = sys:get_state(pulsar_subscriptions),
+    Consumers = maps:get(consumers, maps:get({<<"t0">>, Topic, <<"s">>}, Subs)),
+    Conn = maps:get(pid, maps:get(10, Consumers)),
+    Ref = monitor(process, Conn),
+    ok = gen_tcp:close(C#c.s),
+    receive
+        {'DOWN', Ref, process, Conn, Reason} -> ?assertEqual(normal, Reason)
+    after 2000 ->
+        error(connection_close_timeout)
+    end,
+    {st, Subs1, _, _, _} = sys:get_state(pulsar_subscriptions),
+    ?assertEqual(#{}, maps:get(consumers,
+                 maps:get({<<"t0">>, Topic, <<"s">>}, Subs1))),
+    ?assertEqual([{<<"t0">>, Topic, <<"s">>, 0, 0, 0, 0, 0}],
+                 pulsar_subscriptions:stats()),
     ok.
 
 seek_replays_from_entry(Config) ->

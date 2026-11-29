@@ -82,7 +82,7 @@ terminate(_Reason, #st{consumers = Consumers, counted = Counted,
     close_socket(St),
     ok = broker_metrics:connection_closed(Counted),
     ok = broker_admission:release(St#st.admission),
-    maps:foreach(fun({{ConsumerId, _RequestId}, {Topic, Sub, Registration}}, _Value) ->
+    maps:foreach(fun({ConsumerId, _RequestId}, {Topic, Sub, Registration}) ->
                          _ = try
                              pulsar_subscriptions:close_consumer(
                                St#st.tenant, Topic, Sub, ConsumerId, Registration, self())
