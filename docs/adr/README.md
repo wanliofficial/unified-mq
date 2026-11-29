@@ -85,6 +85,12 @@
 >
 > **2026-11-25（MQ-15）**：ADR-034 D5 里「放开 shared 跨节点需要分布式 claim」这句预留已由 **MQ-15 共享订阅集群再均衡**填上——分配决策进 ra 元数据组串行化（`shared_assignments`/`shared_consumers` 两表 + 7 命令），开关 `broker_subscription.cluster_shared_rebalance` **默认关闭**（关时与 D5 逐字相同）。MQ-15 以设计稿 + 计划推进、**未新增 ADR**，故 **D5 正文保持冻结**，放开说明见 [ADR-034 §「后续放开的裁决边界」](034-s12d-cross-node-delivery.md) 与 `docs/roadmap.md` §14.4。
 
+### 读侧租户隔离（已采纳，2026-11-29）
+
+| ADR | 主题 | 关键依据 |
+|---|---|---|
+| [036](036-kafka-pulsar-read-side-tenant-isolation.md) | Kafka / Pulsar 读侧租户隔离：保留 destination 范围共享逻辑 offset，复合租户过滤、消费 ACL、租户私有 group/subscription 状态；接受共享水位与活动量泄漏，禁止跨租户正文泄漏 | Kafka/Pulsar 直读分区日志；ADR-007/010/013/019/034；用户选定保留共享 offset |
+
 ## Gate S0 验收清单（roadmap §2）
 
 - [x] S0.1（ra 评估）与 S0.3（WAL）产出明确结论（采用 ra / 采用方案 A 自研 WAL）
