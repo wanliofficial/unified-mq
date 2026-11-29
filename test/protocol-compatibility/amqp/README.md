@@ -26,7 +26,7 @@ init_per_testcase` exactly: same env, same ephemeral binding, same
 export PATH="/home/wanli/Development/otp-29.1.2/bin:$PATH"
 export PATH="/home/wanli/Development/go1.26.10/bin:$PATH"
 
-# whole suite (starts one broker, runs all 15 cases)
+# whole suite (starts one broker, runs all 17 cases)
 python3 test/protocol-compatibility/amqp/amqp_compat.py --all
 
 # one case
@@ -51,6 +51,8 @@ leak into a case.
 | `amqp-direct` | routing-key match delivers; a non-matching binding receives nothing |
 | `amqp-fanout` | three bound queues all receive the same message |
 | `amqp-topic` | `stock.*` matches one word; `stock.#` matches the rest; `*` never matches two words |
+| `amqp-headers` | `x-match=all/any` and binding arguments route only matching message headers |
+| `amqp-publish-missing-exchange` | publishing to a missing exchange closes the channel with 404 |
 | `amqp-competing-consumers` | two consumers on one queue receive 10 messages **exactly once each** |
 | `amqp-manual-ack` | an acked message is not redelivered |
 | `amqp-nack-requeue` | `nack(requeue=true)` puts the message back and it is redelivered |
@@ -64,8 +66,8 @@ leak into a case.
 
 ## Scope / known limits (AMQP v1)
 
-* **AMQP 0-9-1 subset** — no headers-exchange routing or transactions; the Go
-  cases cover the implemented direct/fanout/topic, consume, purge and delete paths.
+* **AMQP 0-9-1 subset** — transactions are still rejected; the Go cases cover
+  direct/fanout/topic/headers routing, consume, purge and delete paths.
 * **transient topology** — exchanges/queues/bindings live in ETS and are lost on
   broker restart; message bodies are still fsynced in `broker_queue`, while
   queue-owned cursor files preserve logical purge state.

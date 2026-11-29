@@ -10,7 +10,7 @@
 -export([start_link/0]).
 -export([declare_exchange/3, delete_exchange/1, declare_queue/3,
          declare_queue/4, delete_queue/1, delete_queue/2, bind/4, unbind/4, queues_for/2,
-         exchange_type/1, queue_exists/1, queue_tenant/1, queue_names/0]).
+         queues_for/3, exchange_type/1, queue_exists/1, queue_tenant/1, queue_names/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
@@ -36,7 +36,9 @@ bind(Exchange, Queue, RoutingKey, Args) ->
 unbind(Exchange, Queue, RoutingKey, Args) ->
     gen_server:call(?MODULE, {unbind, Exchange, Queue, RoutingKey, Args}).
 queues_for(Exchange, RoutingKey) ->
-    gen_server:call(?MODULE, {queues_for, Exchange, RoutingKey}).
+    queues_for(Exchange, RoutingKey, #{}).
+queues_for(Exchange, RoutingKey, Headers) ->
+    gen_server:call(?MODULE, {queues_for, Exchange, RoutingKey, Headers}).
 exchange_type(Name) ->
     gen_server:call(?MODULE, {exchange_type, Name}).
 queue_exists(Name) ->
@@ -106,28 +108,49 @@ handle_call({delete_queue, Name, Tenant}, _From, St) ->
                                              <- ets:tab2list(?TAB), Q =:= Name],
             {reply, ok, St}
     end;
-handle_call({bind, Exchange, Queue, RK, _Args}, _From, St) ->
+handle_call({bind, Exchange, Queue, RK, Args}, _From, St) ->
     case {ets:member(?TAB, {queue, Queue}), ets:member(?TAB, {exchange, Exchange})} of
         {true, true} ->
-            true = ets:insert(?TAB, {{binding, Exchange, Queue, RK}, true}),
-            {reply, ok, St};
+            [{_, #{type := Type}}] = ets:lookup(?TAB, {exchange, Exchange}),
+            case validate_binding_args(Type, Args) of
+                ok ->
+                    Key = {binding, Exchange, Queue, RK},
+                    Bindings = case ets:lookup(?TAB, Key) of
+                                   [{_, Existing}] -> Existing;
+                                   [] -> []
+                               end,
+                    true = ets:insert(?TAB, {Key, [Args | lists:delete(Args, Bindings)]}),
+                    {reply, ok, St};
+                {error, _} = Error ->
+                    {reply, Error, St}
+            end;
         {false, _} ->
             {reply, {error, no_queue}, St};
         _ ->
             {reply, {error, no_exchange}, St}
     end;
-handle_call({unbind, Exchange, Queue, RK, _Args}, _From, St) ->
-    _ = ets:delete(?TAB, {binding, Exchange, Queue, RK}),
+handle_call({unbind, Exchange, Queue, RK, Args}, _From, St) ->
+    Key = {binding, Exchange, Queue, RK},
+    case ets:lookup(?TAB, Key) of
+        [{_, Bindings}] ->
+            Remaining = lists:delete(Args, Bindings),
+            case Remaining of
+                [] -> ets:delete(?TAB, Key);
+                _ -> true = ets:insert(?TAB, {Key, Remaining})
+            end;
+        [] -> ok
+    end,
     {reply, ok, St};
-handle_call({queues_for, <<>>, RK}, _From, St) ->
+handle_call({queues_for, <<>>, RK, _Headers}, _From, St) ->
     {reply, case ets:member(?TAB, {queue, RK}) of true -> [RK]; false -> [] end, St};
-handle_call({queues_for, Exchange, RK}, _From, St) ->
+handle_call({queues_for, Exchange, RoutingKey, Headers}, _From, St) ->
     case ets:lookup(?TAB, {exchange, Exchange}) of
         [] ->
             {reply, [], St};
         [{_, #{type := Type}}] ->
-            Queues = [Q || {{binding, E, Q, Key}, _} <- ets:tab2list(?TAB),
-                           E =:= Exchange, key_matches(Type, Key, RK)],
+            Queues = [Q || {{binding, E, Q, Key}, Bindings} <- ets:tab2list(?TAB),
+                           E =:= Exchange,
+                           binding_matches(Type, Bindings, Key, RoutingKey, Headers)],
             {reply, lists:usort(Queues), St}
     end;
 handle_call({exchange_type, Name}, _From, St) ->
@@ -166,15 +189,51 @@ normalize_type(_) -> direct.
 generated_name() ->
     <<"amq.gen-", (base64:encode(crypto:strong_rand_bytes(9)))/binary>>.
 
-%% AMQP topic matching: `*' is exactly one word, `#' is zero or more words.
+validate_binding_args(headers, Args) when is_map(Args) ->
+    case maps:get(<<"x-match">>, Args, <<"all">>) of
+        <<"all">> -> ok;
+        <<"any">> -> ok;
+        Other -> {error, {invalid_x_match, Other}}
+    end;
+validate_binding_args(_Type, _Args) ->
+    ok.
+
+binding_matches(headers, [Binding | Rest], _Key, _RoutingKey, Headers) ->
+    headers_match(Binding, Headers) orelse binding_matches(headers, Rest, _Key, _RoutingKey, Headers);
+binding_matches(headers, [], _Key, _RoutingKey, _Headers) ->
+    false;
+binding_matches(Type, _Bindings, Key, RoutingKey, _Headers) ->
+    key_matches(Type, Key, RoutingKey).
+
+headers_match(Binding, Headers) ->
+    Match = maps:get(<<"x-match">>, Binding, <<"all">>),
+    Predicate = case Match of
+                    <<"all">> -> fun matches_all/2;
+                    <<"any">> -> fun matches_any/2
+                end,
+    Predicate(maps:remove(<<"x-match">>, Binding), Headers).
+
+matches_all(Binding, Headers) ->
+    lists:all(fun({Key, Value}) -> header_matches(Key, Value, Headers) end,
+              maps:to_list(Binding)).
+
+matches_any(Binding, Headers) ->
+    lists:any(fun({Key, Value}) -> header_matches(Key, Value, Headers) end,
+              maps:to_list(Binding)).
+
+header_matches(Key, Value, Headers) ->
+    case maps:find(Key, Headers) of
+        {ok, Value} -> true;
+        _ -> false
+    end.
+
 key_matches(direct, Binding, Routing) ->
     Binding =:= Routing;
 key_matches(fanout, _Binding, _Routing) ->
     true;
+%% AMQP topic matching: `*' is exactly one word, `#' is zero or more words.
 key_matches(topic, Binding, Routing) ->
-    topic_match(words(Binding), words(Routing));
-key_matches(headers, _Binding, _Routing) ->
-    false.
+    topic_match(words(Binding), words(Routing)).
 
 words(Bin) -> binary:split(Bin, <<".">>, [global]).
 

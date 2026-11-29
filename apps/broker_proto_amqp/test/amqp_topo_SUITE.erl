@@ -25,6 +25,8 @@ all() ->
      fanout_exchange_ignores_routing_key,
      topic_exchange_star_matches_one_word,
      topic_exchange_hash_matches_zero_or_more,
+     headers_exchange_matches_all_any_and_default,
+     headers_exchange_distinguishes_binding_arguments,
      delete_exchange_cascades_bindings,
      delete_queue_cascades_bindings,
      delete_queue_requires_the_declaring_tenant,
@@ -167,6 +169,46 @@ topic_exchange_hash_matches_zero_or_more(_Config) ->
     ?assertEqual([<<"q1">>], amqp_topo:queues_for(<<"tex">>, <<"logs">>)),
     ?assertEqual([<<"q1">>], amqp_topo:queues_for(<<"tex">>, <<"logs.api">>)),
     ?assertEqual([<<"q1">>], amqp_topo:queues_for(<<"tex">>, <<"logs.api.error">>)).
+
+headers_exchange_matches_all_any_and_default(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"hex">>, <<"headers">>, true),
+    lists:foreach(
+      fun({Queue, Args}) ->
+              {ok, _} = amqp_topo:declare_queue(Queue, true, false),
+              ok = amqp_topo:bind(<<"hex">>, Queue, <<>>, Args)
+      end,
+      [{<<"all">>, #{<<"x-match">> => <<"all">>,
+                     <<"color">> => <<"red">>, <<"shape">> => <<"round">>}},
+       {<<"any">>, #{<<"x-match">> => <<"any">>,
+                     <<"color">> => <<"red">>, <<"shape">> => <<"square">>}},
+       {<<"default">>, #{<<"color">> => <<"red">>}},
+       {<<"empty">>, #{}},
+       {<<"wrong">>, #{<<"x-match">> => <<"all">>, <<"color">> => <<"blue">>}}]),
+    Both = #{<<"color">> => <<"red">>, <<"shape">> => <<"round">>},
+    ?assertEqual([<<"all">>, <<"any">>, <<"default">>, <<"empty">>],
+                 amqp_topo:queues_for(<<"hex">>, <<>>, Both)),
+    OnlyColor = #{<<"color">> => <<"red">>},
+    ?assertEqual([<<"any">>, <<"default">>, <<"empty">>],
+                 amqp_topo:queues_for(<<"hex">>, <<"ignored">>, OnlyColor)),
+    ?assertEqual([<<"empty">>], amqp_topo:queues_for(<<"hex">>, <<>>, #{})).
+
+headers_exchange_distinguishes_binding_arguments(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"hex">>, <<"headers">>, true),
+    {ok, _} = amqp_topo:declare_queue(<<"q">>, true, false),
+    All = #{<<"x-match">> => <<"all">>, <<"color">> => <<"red">>},
+    Any = #{<<"x-match">> => <<"any">>, <<"color">> => <<"blue">>},
+    ok = amqp_topo:bind(<<"hex">>, <<"q">>, <<>>, All),
+    ok = amqp_topo:bind(<<"hex">>, <<"q">>, <<>>, All),
+    ok = amqp_topo:bind(<<"hex">>, <<"q">>, <<>>, Any),
+    Headers = #{<<"color">> => <<"red">>},
+    ?assertEqual([<<"q">>], amqp_topo:queues_for(<<"hex">>, <<>>, Headers)),
+    ok = amqp_topo:unbind(<<"hex">>, <<"q">>, <<>>, All),
+    ?assertEqual([], amqp_topo:queues_for(<<"hex">>, <<>>, Headers)),
+    ?assertEqual([<<"q">>],
+                 amqp_topo:queues_for(<<"hex">>, <<>>, #{<<"color">> => <<"blue">>})),
+    ok = amqp_topo:unbind(<<"hex">>, <<"q">>, <<>>, Any),
+    ?assertEqual([], amqp_topo:queues_for(<<"hex">>, <<>>,
+                                         #{<<"color">> => <<"blue">>})).
 
 %% Deleting an exchange also deletes its bindings
 delete_exchange_cascades_bindings(_Config) ->

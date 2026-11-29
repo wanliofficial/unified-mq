@@ -39,8 +39,8 @@
 -define(FRAME_MAX, 131072).
 -define(PAYLOAD_MAX, (?FRAME_MAX - 8)).
 -define(DEFAULT_TICK, 100).
-%% §4.2.7: the server's proposed heartbeat (seconds). Clients may lower it in
-%% tune-ok; a proposal of 0 from either side disables heartbeats entirely.
+%% §4.2.7: a zero means the peer does not support heartbeating; otherwise the
+%% lower of the two proposed values is used.
 -define(DEFAULT_HEARTBEAT, 60).
 
 -record(ch, {
@@ -70,8 +70,8 @@
     frame_max = ?FRAME_MAX :: pos_integer(),
     channels = #{} :: #{non_neg_integer() => #ch{}},
     tick :: reference() | undefined,
-    %% §4.2.7 heartbeat negotiation, in milliseconds (0 = disabled, which is
-    %% what a proposal of 0 from either side means). `hb_ref' is the watchdog
+    %% §4.2.7 heartbeat negotiation, in milliseconds. Zero disables the
+    %% watchdog only when both peers propose zero. `hb_ref' is the watchdog
     %% timer and `hb_misses' counts consecutive ticks with no inbound traffic:
     %% two of them (2*Hb of silence) means the peer is dead and the connection
     %% closes. The pull `tick' above is a different thing (the poll interval)
@@ -316,13 +316,15 @@ handle_method(0, 10, 11, Args, #st{phase = start} = St) ->
                              0, 0, St)
     end;
 handle_method(0, 10, 31, Args, #st{phase = tune} = St) ->
-    %% connection.tune-ok: channel-max, frame-max, heartbeat. The client may
-    %% lower the heartbeat we proposed; 0 from either side disables it.
+    %% connection.tune-ok: channel-max, frame-max, heartbeat. A zero from one
+    %% peer means it cannot heartbeat, so the other peer's nonzero value wins.
     <<_ChannelMax:16, FrameMax:32, ClientHb:16>> = Args,
     ServerHb = server_heartbeat(),
-    Negotiated = case min(ServerHb, ClientHb) of
-                     0 -> 0;
-                     Hb -> Hb
+    Negotiated = case {ServerHb, ClientHb} of
+                     {0, 0} -> 0;
+                     {0, Client} -> Client;
+                     {Server, 0} -> Server;
+                     _ -> min(ServerHb, ClientHb)
                  end,
     %% Stored in milliseconds for the watchdog timer; 0 stays 0 (disabled).
     St1 = St#st{phase = open,
@@ -433,6 +435,10 @@ handle_channel_method(Channel, 50, 20, Args, St) ->
                 true ->
                     case amqp_topo:bind(Exchange, Queue, RK, Table) of
                         ok -> {noreply, reply_ok(Channel, 50, 21, NoWait, St)};
+                        {error, {invalid_x_match, _}} ->
+                            channel_error(Channel, 406,
+                                          <<"PRECONDITION_FAILED - invalid x-match">>,
+                                          50, 20, St);
                         {error, Reason} ->
                             channel_error(Channel, 404, reason(Reason), 50, 20, St)
                     end
@@ -596,11 +602,13 @@ handle_channel_method(Channel, 60, 40, Args, St) ->
     {Exchange, Rest1} = amqp_codec:get_shortstr(Rest0),
     {RK, Rest2} = amqp_codec:get_shortstr(Rest1),
     {[Mandatory, Immediate], _} = amqp_codec:get_bits(Rest2, 2),
-    case Immediate of
-        true ->
+    case amqp_topo:exchange_type(Exchange) of
+        {error, no_exchange} ->
+            channel_error(Channel, 404, <<"NOT_FOUND - no exchange">>, 60, 40, St);
+        {ok, _} when Immediate =:= true ->
             channel_error(Channel, 540,
                           <<"NOT_IMPLEMENTED - immediate publishing">>, 60, 40, St);
-        false ->
+        {ok, _} ->
             Ch = ch(Channel, St),
             {noreply,
              put_ch(Channel, Ch#ch{pending = {Exchange, RK, bitval(Mandatory), 0, <<>>}}, St)}
@@ -647,11 +655,9 @@ handle_channel_method(Channel, 60, 120, Args, St) ->
     {noreply, ack_deliveries(Channel, Tag, Multiple,
                              case Requeue of true -> release; false -> ack end,
                              120, St)};
-handle_channel_method(Channel, 60, 110, _Args, St) ->
-    %% basic.recover: requeue every unacked delivery of the channel; the next
-    %% delivery of each is redelivered=1 (RQ-10/RQ-11; the old build only
-    %% answered recover-ok).
-    {noreply, basic_recover(Channel, St)};
+handle_channel_method(Channel, 60, 110, Args, St) ->
+    {[Requeue], _} = amqp_codec:get_bits(Args, 1),
+    {noreply, basic_recover(Channel, Requeue, St)};
 %% confirm.select (class 85): switch the channel to confirm mode; every
 %% completed publish then owes the client a basic.ack/basic.nack (RQ-07; the
 %% old build dropped the method silently and clients waited forever).
@@ -794,7 +800,11 @@ complete_publish(Channel, St0) ->
 %% Returns {St, StoreOk}. A mandatory publish with no queue gets basic.return
 %% before anything is stored (RQ-05: the old build dropped it silently).
 publish(Channel, Exchange, RK, Mandatory, Body, Headers, Props, St0) ->
-    Queues = amqp_topo:queues_for(Exchange, RK),
+    RouteHeaders = case maps:get(headers, Props, #{}) of
+                       Table when is_map(Table) -> Table;
+                       _ -> #{}
+                   end,
+    Queues = amqp_topo:queues_for(Exchange, RK, RouteHeaders),
     St1 = case Mandatory =:= 1 andalso Queues =:= [] of
               true -> basic_return(Channel, Exchange, RK, Body, Props, St0);
               false -> St0
@@ -1251,7 +1261,9 @@ get_empty(Channel, St) ->
 %% RQ-10: recover requeues every unacked delivery of the channel and each
 %% subsequent delivery of those positions is redelivered=1 (RQ-11). basic.get
 %% deliveries resolve their transient membership too.
-basic_recover(Channel, St0) ->
+basic_recover(Channel, false, St) ->
+    send_method(Channel, 60, 111, <<>>, St);
+basic_recover(Channel, true, St0) ->
     Ch = ch(Channel, St0),
     {Held, Red} = lists:foldl(
             fun({T, {Ref, P, O, Generation}}, {Keep, Acc}) ->

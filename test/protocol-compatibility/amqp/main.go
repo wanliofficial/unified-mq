@@ -46,6 +46,8 @@ func main() {
 		{"amqp-direct", directRouting},
 		{"amqp-fanout", fanoutRouting},
 		{"amqp-topic", topicRouting},
+		{"amqp-headers", headersRouting},
+		{"amqp-publish-missing-exchange", publishMissingExchange},
 		{"amqp-competing-consumers", competingConsumers},
 		{"amqp-manual-ack", manualAck},
 		{"amqp-nack-requeue", nackRequeue},
@@ -292,6 +294,91 @@ func topicRouting() (string, error) {
 			return "", fmt.Errorf("hash two words: %v %q", err, m.Body)
 		}
 		return `{"star":"one-word","hash":"rest"}`, nil
+	})
+}
+
+func headersRouting() (string, error) {
+	return withConn(func(_ *amqp.Connection, ch *amqp.Channel) (string, error) {
+		const exchange = "compat.headers"
+		if err := ch.ExchangeDeclare(exchange, "headers", false, false, false, false, nil); err != nil {
+			return "", err
+		}
+		bindings := []struct {
+			queue string
+			args  amqp.Table
+		}{
+			{"compat.headers.all", amqp.Table{"x-match": "all", "color": "green", "size": int32(1)}},
+			{"compat.headers.any", amqp.Table{"x-match": "any", "color": "green", "size": int32(2)}},
+			{"compat.headers.miss", amqp.Table{"x-match": "all", "color": "purple"}},
+		}
+		consumers := make(map[string]<-chan amqp.Delivery)
+		for _, binding := range bindings {
+			if err := declareQueue(ch, binding.queue); err != nil {
+				return "", err
+			}
+			if err := ch.QueueBind(binding.queue, "ignored", exchange, false, binding.args); err != nil {
+				return "", err
+			}
+			msgs, err := ch.Consume(binding.queue, "", true, false, false, false, nil)
+			if err != nil {
+				return "", err
+			}
+			consumers[binding.queue] = msgs
+		}
+
+		if err := ch.Publish(exchange, "ignored", false, false, amqp.Publishing{
+			ContentType: "text/plain",
+			Headers:     amqp.Table{"color": "green", "size": int32(1)},
+			Body:        []byte("all-and-any"),
+		}); err != nil {
+			return "", err
+		}
+		for _, queue := range []string{"compat.headers.all", "compat.headers.any"} {
+			m, err := recvOne(consumers[queue], 5*time.Second)
+			if err != nil || string(m.Body) != "all-and-any" {
+				return "", fmt.Errorf("%s: %v %q", queue, err, m.Body)
+			}
+		}
+		if err := expectNoDelivery(consumers["compat.headers.miss"], 600*time.Millisecond,
+			"headers all mismatch"); err != nil {
+			return "", err
+		}
+
+		if err := ch.Publish(exchange, "different", false, false, amqp.Publishing{
+			ContentType: "application/json",
+			Headers:     amqp.Table{"color": "blue", "size": int32(2)},
+			Body:        []byte("any-only"),
+		}); err != nil {
+			return "", err
+		}
+		if err := expectNoDelivery(consumers["compat.headers.all"], 600*time.Millisecond,
+			"headers all partial match"); err != nil {
+			return "", err
+		}
+		m, err := recvOne(consumers["compat.headers.any"], 5*time.Second)
+		if err != nil || string(m.Body) != "any-only" {
+			return "", fmt.Errorf("headers any: %v %q", err, m.Body)
+		}
+		return `{"all":true,"any":true,"binding_args":true}`, nil
+	})
+}
+
+func publishMissingExchange() (string, error) {
+	return withConn(func(_ *amqp.Connection, ch *amqp.Channel) (string, error) {
+		closed := make(chan *amqp.Error, 1)
+		ch.NotifyClose(closed)
+		_ = publish(ch, "compat.missing.publish.exchange", "key", "body")
+		var err error
+		select {
+		case err = <-closed:
+		case <-time.After(5 * time.Second):
+			return "", errors.New("timeout waiting for missing-exchange channel close")
+		}
+		var channelErr *amqp.Error
+		if !errors.As(err, &channelErr) || channelErr.Code != 404 {
+			return "", fmt.Errorf("expected NOT_FOUND channel error 404, got %v", err)
+		}
+		return `{"code":404,"channel_closed":true}`, nil
 	})
 }
 

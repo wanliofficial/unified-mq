@@ -24,6 +24,8 @@ all() ->
      direct_routing_key_isolation,
      fanout_delivers_to_all,
      topic_star_and_hash,
+     headers_exchange_routes_message_headers,
+     headers_exchange_rejects_invalid_x_match,
      queue_unbind_stops_routing,
      queue_delete_then_passive_fails,
      passive_missing_exchange_is_channel_error,
@@ -33,6 +35,7 @@ all() ->
      connection_close_gets_close_ok,
      heartbeat_frame_is_accepted,
      heartbeat_is_negotiated_and_enforced,
+     heartbeat_zero_does_not_disable_a_nonzero_peer,
      bad_frame_end_stops_connection,
      a_valid_credential_is_accepted,
      a_wrong_credential_is_refused,
@@ -44,11 +47,13 @@ all() ->
      %% Compatibility remediation (docs/compatibility RQ items).
      auth_close_carries_a_short_reply_code,
      mandatory_unroutable_gets_basic_return,
+     publish_to_missing_exchange_is_404,
      immediate_publish_is_refused_540,
      confirm_select_acks_after_the_store,
      confirm_select_twice_keeps_the_sequence,
      tx_select_is_refused_540,
      recover_requeues_with_the_redelivered_flag,
+     recover_without_requeue_keeps_unacked_messages,
      nack_requeue_sets_redelivered,
      basic_properties_roundtrip,
      unknown_method_is_refused_540,
@@ -347,6 +352,40 @@ topic_star_and_hash(Config) ->
     close(C12),
     ok.
 
+headers_exchange_routes_message_headers(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = declare_exchange(C0, 1, <<"ct.headers">>, <<"headers">>),
+    {_, C2} = declare_queue(C1, 1, <<"ct.headers.q">>),
+    Args = #{<<"x-match">> => <<"all">>,
+             <<"color">> => <<"red">>, <<"count">> => 2},
+    C3 = bind_with_args(C2, 1, <<"ct.headers.q">>, <<"ct.headers">>, <<>>, Args),
+    {_, C4} = consume(C3, 1, <<"ct.headers.q">>, <<"headers">>, false),
+    Props = #{headers => #{<<"color">> => <<"red">>, <<"count">> => 2}},
+    C5 = publish_props(C4, 1, <<"ct.headers">>, <<"ignored">>, <<"matched">>, Props),
+    {D1, C6} = recv_deliver(C5),
+    ?assertEqual(<<"matched">>, maps:get(body, D1)),
+    C7 = ack(C6, 1, maps:get(delivery_tag, D1)),
+    Props1 = Props#{headers := maps:remove(<<"color">>, maps:get(headers, Props))},
+    C8 = publish_props(C7, 1, <<"ct.headers">>, <<"ignored">>, <<"missed">>, Props1),
+    ?assertEqual(timeout, recv_frame(C8, 600)),
+    close(C8),
+    ok.
+
+headers_exchange_rejects_invalid_x_match(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = declare_exchange(C0, 1, <<"ct.headers.invalid">>, <<"headers">>),
+    {_, C2} = declare_queue(C1, 1, <<"ct.headers.invalid.q">>),
+    Args = <<0:16,
+             (amqp_codec:encode_shortstr(<<"ct.headers.invalid.q">>))/binary,
+             (amqp_codec:encode_shortstr(<<"ct.headers.invalid">>))/binary,
+             (amqp_codec:encode_shortstr(<<>>))/binary,
+             (amqp_codec:encode_bits([false]))/binary,
+             (amqp_codec:encode_table(#{<<"x-match">> => <<"neither">>}))/binary>>,
+    C3 = method_expect_error(C2, 1, 50, 20, Args, 406),
+    C4 = open_channel(C3, 2),
+    close(C4),
+    ok.
+
 queue_unbind_stops_routing(Config) ->
     C0 = open_channel(connect(Config), 1),
     C1 = declare_exchange(C0, 1, <<"ct.unbind">>, <<"direct">>),
@@ -465,6 +504,29 @@ heartbeat_is_negotiated_and_enforced(Config) ->
         ok
     after
         ok = application:unset_env(broker_proto_amqp, heartbeat)
+    end.
+
+heartbeat_zero_does_not_disable_a_nonzero_peer(Config) ->
+    try
+        lists:foreach(
+          fun({Server, Client}) ->
+                  application:set_env(broker_proto_amqp, heartbeat, Server),
+                  {Proposed, C0} = connect_with_heartbeat(Config, Client),
+                  ?assertEqual(Server, Proposed),
+                  C1 = open_channel(C0, 1),
+                  case Server + Client of
+                      0 ->
+                          ?assertEqual(timeout, recv_frame(C1, 1500)),
+                          close(C1);
+                      _ ->
+                          {8, 0, <<>>, C2} = recv_frame(C1, 5000),
+                          ok = gen_tcp:send(C2#c.s, <<8:8, 0:16, 0:32, 16#CE>>),
+                          close(C2)
+                  end
+          end, [{1, 0}, {0, 1}, {0, 0}]),
+        ok
+    after
+        application:unset_env(broker_proto_amqp, heartbeat)
     end.
 
 bad_frame_end_stops_connection(Config) ->
@@ -672,8 +734,9 @@ basic_get_acks_only_its_cross_destination_scan(Config) ->
 
 mandatory_unroutable_gets_basic_return(Config) ->
     C0 = open_channel(connect(Config), 1),
+    C0a = declare_exchange(C0, 1, <<"ct.mand">>, <<"direct">>),
     %% No binding at all: a mandatory publish must come back, body intact.
-    C1 = publish_mandatory(C0, 1, <<"ct.mand">>, <<"no-such-rk">>, <<"give-back">>),
+    C1 = publish_mandatory(C0a, 1, <<"ct.mand">>, <<"no-such-rk">>, <<"give-back">>),
     {1, 60, 50, RetArgs, C2} = recv_method(C1),
     <<312:16, TLen:8, _Text:TLen/binary, Rest/binary>> = RetArgs,
     {ExchangeName, R3} = amqp_codec:get_shortstr(Rest),
@@ -684,6 +747,15 @@ mandatory_unroutable_gets_basic_return(Config) ->
     {3, 1, <<"give-back">>, C4} = recv_frame(C3),
     close(C4),
     ok.
+
+publish_to_missing_exchange_is_404(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = publish_expect_error(C0, 1, <<"ct.missing.ex">>, <<"rk">>, 404),
+    C2 = open_channel(C1, 2),
+    Args = <<0:16, (amqp_codec:encode_shortstr(<<"ct.missing.ex">>))/binary,
+             (amqp_codec:encode_shortstr(<<"rk">>))/binary,
+             (amqp_codec:encode_bits([true, false]))/binary>>,
+    method_expect_error(C2, 2, 60, 40, Args, 404).
 
 immediate_publish_is_refused_540(Config) ->
     C0 = open_channel(connect(Config), 1),
@@ -747,6 +819,22 @@ recover_requeues_with_the_redelivered_flag(Config) ->
     C7 = ack(C6, 1, maps:get(delivery_tag, D2)),
     ?assertEqual(timeout, recv_frame(C7, 500)),
     close(C7),
+    ok.
+
+recover_without_requeue_keeps_unacked_messages(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, <<"ct.rec.keep">>),
+    {_, C2} = consume(C1, 1, <<"ct.rec.keep">>, <<"keep">>, false),
+    C3 = publish(C2, 1, <<>>, <<"ct.rec.keep">>, <<"still-held">>),
+    {_D1, C4} = recv_deliver(C3),
+    C5 = recover(C4, 1, false),
+    ?assertEqual(timeout, recv_frame(C5, 600)),
+    {1, 60, 72, _, C6} = basic_get(C5, 1, <<"ct.rec.keep">>),
+    C7 = recover(C6, 1, true),
+    {D2, C8} = recv_deliver(C7),
+    ?assertEqual(<<"still-held">>, maps:get(body, D2)),
+    ?assertEqual(true, maps:get(redelivered, D2)),
+    close(ack(C8, 1, maps:get(delivery_tag, D2))),
     ok.
 
 nack_requeue_sets_redelivered(Config) ->
@@ -1641,6 +1729,16 @@ bind(C, Ch, Queue, Exchange, RK) ->
     {Ch, 50, 21, _, C2} = recv_method(C1),
     C2.
 
+bind_with_args(C, Ch, Queue, Exchange, RK, Args) ->
+    Payload = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+                (amqp_codec:encode_shortstr(Exchange))/binary,
+                (amqp_codec:encode_shortstr(RK))/binary,
+                (amqp_codec:encode_bits([false]))/binary,
+                (amqp_codec:encode_table(Args))/binary>>,
+    C1 = send_method(C, Ch, 50, 20, Payload),
+    {Ch, 50, 21, _, C2} = recv_method(C1),
+    C2.
+
 unbind(C, Ch, Queue, Exchange, RK) ->
     Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
              (amqp_codec:encode_shortstr(Exchange))/binary,
@@ -1724,7 +1822,10 @@ confirm_select(C, Ch) ->
     C2.
 
 recover(C, Ch) ->
-    C1 = send_method(C, Ch, 60, 110, <<>>),
+    recover(C, Ch, true).
+
+recover(C, Ch, Requeue) ->
+    C1 = send_method(C, Ch, 60, 110, (amqp_codec:encode_bits([Requeue]))),
     {Ch, 60, 111, _, C2} = recv_method(C1),
     C2.
 
