@@ -58,6 +58,9 @@ func main() {
 		{"amqp-multi-channel", multiChannel},
 		{"amqp-backlog-before-consume", backlogBeforeConsume},
 		{"amqp-purge-counts", purgeCounts},
+		{"amqp-topology-flags", topologyFlags},
+		{"amqp-exclusive-topology", exclusiveTopology},
+		{"amqp-delete-cancels-consumer", queueDeleteCancelsConsumer},
 	}
 	pass, fail := 0, 0
 	for _, c := range cases {
@@ -805,6 +808,215 @@ func purgeCounts() (string, error) {
 		}
 		return `{"purged":2,"empty":0,"unacked_tag":"ackable","missing":"404"}`, nil
 	})
+}
+
+func topologyFlags() (string, error) {
+	a, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer a.Close()
+	b, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer b.Close()
+
+	chA, err := a.Channel()
+	if err != nil {
+		return "", err
+	}
+	const exchange = "compat.flags.exchange"
+	const queue = "compat.flags.queue"
+	if err := chA.ExchangeDeclare(exchange, "direct", false, false, false, false, nil); err != nil {
+		return "", fmt.Errorf("declare exchange: %w", err)
+	}
+	if _, err := chA.QueueDeclare(queue, false, false, true, false, nil); err != nil {
+		return "", fmt.Errorf("declare auto-delete queue: %w", err)
+	}
+	if err := chA.QueueBind(queue, "key", exchange, false, nil); err != nil {
+		return "", fmt.Errorf("bind: %w", err)
+	}
+
+	chB, err := b.Channel()
+	if err != nil {
+		return "", err
+	}
+	info, err := chB.QueueDeclarePassive(queue, false, false, true, false, nil)
+	if err != nil || info.Consumers != 0 {
+		return "", fmt.Errorf("initial passive declare: count=%d err=%v", info.Consumers, err)
+	}
+	msgs, err := chA.Consume(queue, "owner", false, false, false, false, nil)
+	if err != nil {
+		return "", fmt.Errorf("consume: %w", err)
+	}
+
+	chC, err := b.Channel()
+	if err != nil {
+		return "", err
+	}
+	info, err = chC.QueueDeclarePassive(queue, false, false, true, false, nil)
+	if err != nil || info.Consumers != 1 {
+		return "", fmt.Errorf("cross-connection passive declare: count=%d err=%v", info.Consumers, err)
+	}
+	if err := chC.ExchangeDelete(exchange, true, false); err == nil {
+		return "", errors.New("exchange delete with if-unused=true ignored bindings")
+	}
+
+	chC, err = b.Channel()
+	if err != nil {
+		return "", err
+	}
+	if _, err := chC.QueueDelete(queue, true, false, false); err == nil {
+		return "", errors.New("queue delete with if-unused=true ignored consumers")
+	}
+
+	chC, err = b.Channel()
+	if err != nil {
+		return "", err
+	}
+	if _, err := chC.QueueDeclare(queue, false, false, false, false, nil); err == nil {
+		return "", errors.New("queue redeclare ignored auto-delete mismatch")
+	}
+
+	chC, err = b.Channel()
+	if err != nil {
+		return "", err
+	}
+	const internal = "compat.flags.internal"
+	if err := chC.ExchangeDeclare(internal, "direct", false, false, true, false, nil); err != nil {
+		return "", fmt.Errorf("declare internal exchange: %w", err)
+	}
+	if err := publish(chC, internal, "key", "blocked"); err == nil {
+		return "", errors.New("direct publish to internal exchange succeeded")
+	}
+
+	if err := chA.Cancel("owner", false); err != nil {
+		return "", fmt.Errorf("cancel: %w", err)
+	}
+	_ = msgs
+	if err := waitQueueAbsent(b, queue); err != nil {
+		return "", err
+	}
+	return `{"global_consumers":true,"if_unused":true,"equivalence":true,"auto_delete":true}`, nil
+}
+
+func exclusiveTopology() (string, error) {
+	owner, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer owner.Close()
+	other, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer other.Close()
+
+	ch, err := owner.Channel()
+	if err != nil {
+		return "", err
+	}
+	const queue = "compat.exclusive.queue"
+	if _, err := ch.QueueDeclare(queue, false, true, false, false, nil); err != nil {
+		return "", fmt.Errorf("declare exclusive queue: %w", err)
+	}
+
+	otherCh, err := other.Channel()
+	if err != nil {
+		return "", err
+	}
+	if _, err := otherCh.QueueDeclarePassive(queue, false, true, false, false, nil); err == nil {
+		return "", errors.New("another connection declared an exclusive queue")
+	}
+
+	if _, err := ch.Consume(queue, "exclusive", false, true, false, false, nil); err != nil {
+		return "", fmt.Errorf("exclusive consume: %w", err)
+	}
+	consumerCh, err := other.Channel()
+	if err != nil {
+		return "", err
+	}
+	if _, err := consumerCh.Consume(queue, "competitor", false, false, false, false, nil); err == nil {
+		return "", errors.New("another connection consumed from an exclusive queue")
+	}
+
+	if err := owner.Close(); err != nil {
+		return "", fmt.Errorf("close owner: %w", err)
+	}
+	if err := waitQueueAbsent(other, queue); err != nil {
+		return "", err
+	}
+	return `{"queue_owner":true,"consume_exclusive":true,"connection_cleanup":true}`, nil
+}
+
+func queueDeleteCancelsConsumer() (string, error) {
+	consumer, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer consumer.Close()
+	deleter, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer deleter.Close()
+
+	consumerCh, err := consumer.Channel()
+	if err != nil {
+		return "", err
+	}
+	const queue = "compat.delete.consumer"
+	if err := declareQueue(consumerCh, queue); err != nil {
+		return "", err
+	}
+	msgs, err := consumerCh.Consume(queue, "remote", false, false, false, false, nil)
+	if err != nil {
+		return "", fmt.Errorf("consume: %w", err)
+	}
+	deleteCh, err := deleter.Channel()
+	if err != nil {
+		return "", err
+	}
+	if _, err := deleteCh.QueueDelete(queue, false, false, false); err != nil {
+		return "", fmt.Errorf("delete: %w", err)
+	}
+	select {
+	case _, ok := <-msgs:
+		if ok {
+			return "", errors.New("deleted queue delivered a message")
+		}
+	case <-time.After(5 * time.Second):
+		return "", errors.New("timeout waiting for broker basic.cancel")
+	}
+	if consumerCh.IsClosed() {
+		return "", errors.New("queue deletion closed the consumer channel")
+	}
+	if err := waitQueueAbsent(consumer, queue); err != nil {
+		return "", err
+	}
+	return `{"basic_cancel":true,"consumer_channel":"open"}`, nil
+}
+
+func waitQueueAbsent(conn *amqp.Connection, name string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ch, err := conn.Channel()
+		if err != nil {
+			return fmt.Errorf("passive channel: %w", err)
+		}
+		_, err = ch.QueueDeclarePassive(name, false, false, false, false, nil)
+		_ = ch.Close()
+		if err != nil {
+			var ae *amqp.Error
+			if !errors.As(err, &ae) || ae.Code != 404 {
+				return fmt.Errorf("queue %q still exists or is inaccessible: %w", name, err)
+			}
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return fmt.Errorf("queue %q still exists", name)
 }
 
 func firstDiff(want, got []string) int {

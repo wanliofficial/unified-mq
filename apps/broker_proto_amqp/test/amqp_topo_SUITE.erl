@@ -12,6 +12,7 @@
 
 all() ->
     [default_exchange_routes_by_queue_name,
+     default_exchange_cannot_be_deleted,
      declare_exchange_is_idempotent,
      declare_exchange_type_mismatch_fails,
      declare_queue_auto_generates_name,
@@ -30,6 +31,19 @@ all() ->
      delete_exchange_cascades_bindings,
      delete_queue_cascades_bindings,
      delete_queue_requires_the_declaring_tenant,
+     delete_queue_if_unused_checks_tenant_before_consumers,
+     guarded_queue_delete_serializes_consumer_registration,
+     guarded_queue_delete_preserves_topology_on_backend_failure,
+     queue_delete_notification_carries_the_registration,
+     consumer_info_tracks_the_current_registration,
+     consumer_registration_rechecks_the_queue_tenant,
+     exchange_flags_are_part_of_equivalence,
+     exchange_delete_if_unused_requires_no_bindings,
+     queue_flags_are_part_of_equivalence,
+     exclusive_queue_is_owned_by_its_connection,
+     consumer_registry_counts_across_connections,
+     exclusive_consumer_rejects_an_existing_consumer,
+     auto_delete_queue_is_removed_with_its_last_consumer,
      exchange_type_query,
      queue_exists_query].
 
@@ -69,6 +83,10 @@ default_exchange_routes_by_queue_name(_Config) ->
     {ok, _} = amqp_topo:declare_queue(<<"test.q">>, true, false),
     ?assertEqual([<<"test.q">>], amqp_topo:queues_for(<<>>, <<"test.q">>)),
     ?assertEqual([], amqp_topo:queues_for(<<>>, <<"other">>)).
+
+default_exchange_cannot_be_deleted(_Config) ->
+    ?assertEqual({error, default_exchange}, amqp_topo:delete_exchange(<<>>, false)),
+    ?assertEqual({ok, direct}, amqp_topo:exchange_type(<<>>)).
 
 %% Declaring the same exchange twice with the same type is idempotent
 declare_exchange_is_idempotent(_Config) ->
@@ -240,6 +258,97 @@ delete_queue_requires_the_declaring_tenant(_Config) ->
     ?assertEqual(false, amqp_topo:queue_exists(<<"owned">>)),
     ok.
 
+delete_queue_if_unused_checks_tenant_before_consumers(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"guarded">>, true, false, <<"t0">>),
+    ok = amqp_topo:register_consumer(<<"guarded">>, self(), 1, <<"ctag">>,
+                                     false, <<"t0">>, 1),
+    ?assertEqual({error, {tenant_conflict, <<"t0">>}},
+                 amqp_topo:delete_queue(<<"guarded">>, <<"t1">>, true)),
+    ?assertEqual({error, in_use}, amqp_topo:delete_queue(<<"guarded">>, <<"t0">>, true)),
+    ok = amqp_topo:unregister_consumer(self(), 1, <<"ctag">>),
+    ok = amqp_topo:delete_queue(<<"guarded">>, <<"t0">>, true).
+
+guarded_queue_delete_serializes_consumer_registration(_Config) ->
+    Queue = <<"guarded.atomic">>,
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    Parent = self(),
+    _Deleter = spawn(fun() ->
+                             Delete = fun() ->
+                                             Parent ! {delete_started, self()},
+                                             receive continue_delete -> ok end
+                                     end,
+                             Parent ! {delete_result,
+                                       amqp_topo:delete_queue_guarded(
+                                         Queue, <<"t0">>, true, Delete)}
+                     end),
+    receive {delete_started, Topo} -> ok end,
+    _Registrar = spawn(fun() ->
+                             Parent ! {register_result,
+                                       amqp_topo:register_consumer(
+                                         Queue, self(), 1, <<"ctag">>, false,
+                                         <<"t0">>, 1)}
+                     end),
+    receive
+        {register_result, Result} -> error({registration_was_not_serialized, Result})
+    after 50 ->
+        ok
+    end,
+    Topo ! continue_delete,
+    receive {delete_result, ok} -> ok end,
+    receive {register_result, {error, no_queue}} -> ok end,
+    ?assertNot(amqp_topo:queue_exists(Queue)).
+
+guarded_queue_delete_preserves_topology_on_backend_failure(_Config) ->
+    Queue = <<"guarded.failed">>,
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    ?assertEqual({error, backend_busy},
+                 amqp_topo:delete_queue_guarded(
+                   Queue, <<"t0">>, false, fun() -> {error, backend_busy} end)),
+    ?assertEqual({error, {delete_crashed, error, backend_crash}},
+                 amqp_topo:delete_queue_guarded(
+                   Queue, <<"t0">>, false,
+                   fun() -> erlang:error(backend_crash) end)),
+    ?assert(amqp_topo:queue_exists(Queue)),
+    ok = amqp_topo:delete_queue_guarded(Queue, <<"t0">>, false, fun() -> ok end),
+    ?assertNot(amqp_topo:queue_exists(Queue)).
+
+queue_delete_notification_carries_the_registration(_Config) ->
+    Queue = <<"guarded.notification">>,
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    ok = amqp_topo:register_consumer(Queue, self(), 1, <<"ctag">>, false,
+                                     <<"t0">>, 77),
+    ok = amqp_topo:delete_queue(Queue, <<"t0">>),
+    receive
+        {amqp_queue_deleted, 1, <<"ctag">>, 77} -> ok
+    after 1000 ->
+        error(missing_queue_delete_notification)
+    end,
+    ?assertEqual(0, amqp_topo:consumer_count(Queue)).
+
+consumer_info_tracks_the_current_registration(_Config) ->
+    Queue = <<"guarded.consumer-info">>,
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    ok = amqp_topo:register_consumer(Queue, self(), 1, <<"ctag">>, false,
+                                     <<"t0">>, 10),
+    ?assertMatch({ok, #{queue := Queue, registration := 10}},
+                 amqp_topo:consumer_info(self(), 1, <<"ctag">>)),
+    ok = amqp_topo:delete_queue(Queue, <<"t0">>),
+    ?assertEqual({error, not_found}, amqp_topo:consumer_info(self(), 1, <<"ctag">>)),
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    ok = amqp_topo:register_consumer(Queue, self(), 1, <<"ctag">>, false,
+                                     <<"t0">>, 11),
+    ?assertMatch({ok, #{queue := Queue, registration := 11}},
+                 amqp_topo:consumer_info(self(), 1, <<"ctag">>)),
+    ok = amqp_topo:unregister_consumer(self(), 1, <<"ctag">>),
+    ?assertEqual({error, not_found}, amqp_topo:consumer_info(self(), 1, <<"ctag">>)).
+
+consumer_registration_rechecks_the_queue_tenant(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"rechecked">>, true, false, <<"t0">>),
+    ?assertEqual({error, {tenant_conflict, <<"t0">>}},
+                 amqp_topo:register_consumer(<<"rechecked">>, self(), 1, <<"ctag">>,
+                                            false, <<"t1">>, 1)),
+    ?assertEqual(0, amqp_topo:consumer_count(<<"rechecked">>)).
+
 exchange_type_query(_Config) ->
     ok = amqp_topo:declare_exchange(<<"tex">>, <<"topic">>, true),
     ?assertEqual({ok, topic}, amqp_topo:exchange_type(<<"tex">>)),
@@ -250,3 +359,87 @@ queue_exists_query(_Config) ->
     {ok, _} = amqp_topo:declare_queue(<<"exists">>, true, false),
     ?assert(amqp_topo:queue_exists(<<"exists">>)),
     ?assertNot(amqp_topo:queue_exists(<<"missing">>)).
+
+exchange_flags_are_part_of_equivalence(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"flagged">>, <<"direct">>, true, false, true),
+    ?assertMatch({ok, direct},
+                 amqp_topo:declare_exchange(<<"flagged">>, <<"direct">>, true, false, true)),
+    ?assertMatch({error, {precondition_failed, durable_mismatch}},
+                 amqp_topo:declare_exchange(<<"flagged">>, <<"direct">>, false, false, true)),
+    ?assertMatch({error, {precondition_failed, auto_delete_mismatch}},
+                 amqp_topo:declare_exchange(<<"flagged">>, <<"direct">>, true, true, true)),
+    ?assertMatch({error, {precondition_failed, internal_mismatch}},
+                 amqp_topo:declare_exchange(<<"flagged">>, <<"direct">>, true, false, false)).
+
+exchange_delete_if_unused_requires_no_bindings(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"unused">>, <<"direct">>, true),
+    {ok, _} = amqp_topo:declare_queue(<<"q">>, true, false),
+    ok = amqp_topo:bind(<<"unused">>, <<"q">>, <<>>, #{}),
+    ?assertEqual({error, in_use},
+                 amqp_topo:delete_exchange(<<"unused">>, true)),
+    ok = amqp_topo:unbind(<<"unused">>, <<"q">>, <<>>, #{}),
+    ok = amqp_topo:delete_exchange(<<"unused">>, true),
+    ?assertEqual({error, no_exchange}, amqp_topo:exchange_type(<<"unused">>)).
+
+queue_flags_are_part_of_equivalence(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"flagged.q">>, true, true, true, <<"t0">>),
+    ?assertMatch({ok, <<"flagged.q">>},
+                 amqp_topo:declare_queue(<<"flagged.q">>, true, true, true, <<"t0">>)),
+    ?assertMatch({error, {precondition_failed, exclusive_mismatch}},
+                 amqp_topo:declare_queue(<<"flagged.q">>, true, false, true, <<"t0">>)),
+    ?assertMatch({error, {precondition_failed, auto_delete_mismatch}},
+                 amqp_topo:declare_queue(<<"flagged.q">>, true, true, false, <<"t0">>)).
+
+exclusive_queue_is_owned_by_its_connection(_Config) ->
+    Owner = self(),
+    Other = spawn(fun() -> receive stop -> ok end end),
+    {ok, _} = amqp_topo:declare_queue(<<"exclusive.q">>, false, true, false,
+                                      <<"t0">>, Owner),
+    ?assertMatch({error, exclusive_queue},
+                 amqp_topo:declare_queue(<<"exclusive.q">>, false, true, false,
+                                         <<"t0">>, Other)),
+    ?assertMatch({ok, <<"exclusive.q">>},
+                 amqp_topo:declare_queue(<<"exclusive.q">>, false, true, false,
+                                         <<"t0">>, Owner)),
+    Other ! stop,
+    ok.
+
+consumer_registry_counts_across_connections(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"counted">>, true, false, false, <<"t0">>),
+    Owner1 = self(),
+    Owner2 = spawn(fun() -> receive stop -> ok end end),
+    ?assertEqual(0, amqp_topo:consumer_count(<<"counted">>)),
+    ok = amqp_topo:register_consumer(<<"counted">>, Owner1, 1, <<"a">>, false,
+                                     <<"t0">>, 1),
+    ok = amqp_topo:register_consumer(<<"counted">>, Owner2, 1, <<"b">>, false,
+                                     <<"t0">>, 2),
+    ?assertEqual(2, amqp_topo:consumer_count(<<"counted">>)),
+    ?assertMatch({error, in_use},
+                 amqp_topo:register_consumer(<<"counted">>, Owner1, 2, <<"c">>, true,
+                                             <<"t0">>, 3)),
+    ok = amqp_topo:unregister_consumer(Owner1, 1, <<"a">>),
+    ?assertEqual(1, amqp_topo:consumer_count(<<"counted">>)),
+    ok = amqp_topo:unregister_consumer(Owner2, 1, <<"b">>),
+    ?assertEqual(0, amqp_topo:consumer_count(<<"counted">>)),
+    Owner2 ! stop,
+    ok.
+
+exclusive_consumer_rejects_an_existing_consumer(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"one.consumer">>, true, false, false, <<"t0">>),
+    Owner1 = self(),
+    Owner2 = spawn(fun() -> receive stop -> ok end end),
+    ok = amqp_topo:register_consumer(<<"one.consumer">>, Owner1, 1, <<"a">>, false,
+                                     <<"t0">>, 1),
+    ?assertMatch({error, in_use},
+                 amqp_topo:register_consumer(<<"one.consumer">>, Owner2, 1, <<"b">>, true,
+                                             <<"t0">>, 2)),
+    Owner2 ! stop,
+    ok.
+
+auto_delete_queue_is_removed_with_its_last_consumer(_Config) ->
+    {ok, _} = amqp_topo:declare_queue(<<"auto.q">>, false, false, true, <<"t0">>),
+    ?assert(amqp_topo:queue_exists(<<"auto.q">>)),
+    ok = amqp_topo:register_consumer(<<"auto.q">>, self(), 1, <<"a">>, false,
+                                     <<"t0">>, 1),
+    ok = amqp_topo:unregister_consumer(self(), 1, <<"a">>),
+    ?assertNot(amqp_topo:queue_exists(<<"auto.q">>)).

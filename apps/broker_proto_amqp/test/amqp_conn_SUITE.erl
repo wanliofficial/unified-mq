@@ -90,7 +90,19 @@ all() ->
      queue_generation_fences_stale_requeue,
      local_queue_generation_fences_stale_ack,
      stale_consumer_cannot_rejoin_recreated_queue,
-     queue_delete_cancels_consumers_before_recreation].
+     queue_delete_cancels_consumers_before_recreation,
+     exchange_redeclare_checks_durable_and_other_flags,
+     exchange_delete_if_unused_checks_bindings,
+     default_exchange_delete_is_refused,
+     internal_exchange_refuses_direct_publish,
+     exclusive_queue_refuses_another_connection,
+     auto_delete_queue_is_removed_on_disconnect,
+     channel_error_cleans_up_an_auto_delete_consumer,
+     queue_declare_counts_consumers_across_connections,
+     queue_delete_if_unused_checks_all_connections,
+     queue_delete_if_empty_checks_ready_messages,
+     exclusive_consume_refuses_an_existing_consumer,
+     queue_delete_notifies_another_connection].
 
 suite() -> [{timetrap, {seconds, 90}}].
 
@@ -1442,9 +1454,10 @@ stale_consumer_cannot_rejoin_recreated_queue(Config) ->
         {ok, _} = append_amqp_record(P, Queue, <<"t0">>, <<"old">>),
         C2 = queue_delete(C1, 1, Queue),
         {_, C3} = declare_queue(C2, 1, Queue),
+        {1, 60, 31, _, R2} = recv_method(R1),
         %% A get on the surviving connection must not re-join the recreated
         %% queue or drain either its inherited old record or a later new one.
-        {1, 60, 72, <<0>>, R2} = basic_get(R1, 1, Queue),
+        {1, 60, 72, <<0>>, R2} = basic_get(R2, 1, Queue),
         C4 = publish(C3, 1, <<>>, Queue, <<"new-generation">>),
         C5 = wait_ready_count(C4, 1, Queue, 2, 100),
         ?assertEqual(timeout, recv_frame(R2, 300)),
@@ -1476,6 +1489,7 @@ queue_delete_cancels_consumers_before_recreation(Config) ->
     {_, R2} = consume(R1, 1, Queue, <<"remote-consumer">>, true),
     C6 = queue_delete(C5, 2, Queue),
     {1, 60, 31, _, C7} = recv_method(C6),
+    {1, 60, 31, _, R3} = recv_method(R2),
     C8 = open_channel(C7, 3),
     {_, C9} = declare_queue(C8, 3, Queue),
     %% queue.delete deliberately does not remove shared-WAL records (RQ-12).
@@ -1484,12 +1498,164 @@ queue_delete_cancels_consumers_before_recreation(Config) ->
     C11 = publish(C10, 3, <<>>, Queue, <<"new">>),
     C12 = wait_ready_count(C11, 3, Queue, 1, 100),
     ?assertEqual(timeout, recv_frame(C12)),
-    ?assertEqual(timeout, recv_frame(R2)),
+    ?assertEqual(timeout, recv_frame(R3)),
     {3, 60, 71, Args, C13} = basic_get(C12, 3, Queue),
     Tag = get_ok_tag(Queue, Args),
     {2, 3, _, C14} = recv_frame(C13),
     {3, 3, <<"new">>, C15} = recv_frame(C14),
     close(ack(C15, 3, Tag)),
+    ok.
+
+exchange_redeclare_checks_durable_and_other_flags(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = declare_exchange_flags(C0, 1, <<"ct.flags.ex">>, <<"direct">>,
+                                true, false, false),
+    C2 = declare_exchange_flags(C1, 1, <<"ct.flags.ex">>, <<"direct">>,
+                                false, false, false),
+    {1, 20, 40, Args, C3} = C2,
+    <<406:16, _/binary>> = Args,
+    C4 = open_channel(C3, 2),
+    _ = declare_exchange_flags(C4, 2, <<"ct.flags.ex">>, <<"direct">>,
+                               true, false, false),
+    close(C4),
+    ok.
+
+exchange_delete_if_unused_checks_bindings(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = declare_exchange_flags(C0, 1, <<"ct.if-unused.ex">>, <<"direct">>,
+                                false, false, false),
+    {_, C2} = declare_queue(C1, 1, <<"ct.if-unused.q">>),
+    C3 = bind(C2, 1, <<"ct.if-unused.q">>, <<"ct.if-unused.ex">>, <<"k">>),
+    C4 = exchange_delete(C3, 1, <<"ct.if-unused.ex">>, true),
+    {1, 20, 40, Args, C5} = C4,
+    <<406:16, _/binary>> = Args,
+    C6 = open_channel(C5, 2),
+    C7 = unbind(C6, 2, <<"ct.if-unused.q">>, <<"ct.if-unused.ex">>, <<"k">>),
+    ?assertNotMatch({_, 20, 40, _, _},
+                    exchange_delete(C7, 2, <<"ct.if-unused.ex">>, true)),
+    close(C6),
+    ok.
+
+default_exchange_delete_is_refused(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = exchange_delete(C0, 1, <<>>, false),
+    {1, 20, 40, Args, C2} = C1,
+    <<403:16, _/binary>> = Args,
+    _ = open_channel(C2, 2),
+    ?assertEqual({ok, direct}, amqp_topo:exchange_type(<<>>)),
+    ok.
+
+internal_exchange_refuses_direct_publish(Config) ->
+    C0 = open_channel(connect(Config), 1),
+    C1 = declare_exchange_flags(C0, 1, <<"ct.internal.ex">>, <<"fanout">>,
+                                false, false, true),
+    C2 = publish(C1, 1, <<"ct.internal.ex">>, <<>>, <<"body">>),
+    {1, 20, 40, Args, _} = recv_method(C2),
+    <<403:16, _/binary>> = Args,
+    ok.
+
+exclusive_queue_refuses_another_connection(Config) ->
+    Queue = <<"ct.exclusive.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue_flags(C0, 1, Queue, false, true, false),
+    R0 = open_channel(connect(Config), 1),
+    R1 = declare_queue_flags(R0, 1, Queue, false, true, false),
+    {1, 20, 40, Args, _} = R1,
+    <<403:16, _/binary>> = Args,
+    close(C1),
+    ok.
+
+auto_delete_queue_is_removed_on_disconnect(Config) ->
+    Queue = <<"ct.auto-delete.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue_flags(C0, 1, Queue, false, false, true),
+    {_, C2} = consume(C1, 1, Queue, <<"auto">>, true),
+    close(C2),
+    P0 = open_channel(connect(Config), 1),
+    P1 = wait_queue_absent(P0, 1, Queue, 200),
+    _ = declare_queue(P1, 1, Queue),
+    close(P1),
+    ok.
+
+channel_error_cleans_up_an_auto_delete_consumer(Config) ->
+    Queue = <<"ct.channel-error.auto-delete.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue_flags(C0, 1, Queue, false, false, true),
+    {_, C2} = consume(C1, 1, Queue, <<"auto">>, true),
+    C3 = exchange_delete(C2, 1, <<"ct.channel-error.missing">>, false),
+    {1, 20, 40, <<404:16, _/binary>>, C4} = C3,
+    C5 = open_channel(C4, 2),
+    C6 = wait_queue_absent(C5, 2, Queue, 200),
+    close(C6),
+    ok.
+
+queue_declare_counts_consumers_across_connections(Config) ->
+    Queue = <<"ct.consumer-count.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    R0 = open_channel(connect(Config), 1),
+    {_, R1} = consume(R0, 1, Queue, <<"remote">>, true),
+    {Queue, Count, C2} = queue_declare_counts(C1, 2, Queue),
+    ?assertEqual(1, Count),
+    close(R1),
+    close(C2),
+    ok.
+
+queue_delete_if_unused_checks_all_connections(Config) ->
+    Queue = <<"ct.remote-if-unused.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    R0 = open_channel(connect(Config), 1),
+    {_, R1} = consume(R0, 1, Queue, <<"remote">>, true),
+    C2 = queue_delete_flags(C1, 1, Queue, true, false),
+    {1, 20, 40, Args, C3} = C2,
+    <<406:16, _/binary>> = Args,
+    C4 = open_channel(C3, 2),
+    _ = cancel(R1, 1, <<"remote">>),
+    ?assertNotMatch({_, 20, 40, _, _}, queue_delete_flags(C4, 2, Queue, true, false)),
+    close(C4),
+    close(R1),
+    ok.
+
+queue_delete_if_empty_checks_ready_messages(Config) ->
+    Queue = <<"ct.if-empty.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    C2 = publish(C1, 1, <<>>, Queue, <<"ready">>),
+    C3 = wait_ready_count(C2, 1, Queue, 1, 100),
+    C4 = queue_delete_flags(C3, 1, Queue, false, true),
+    {1, 20, 40, Args, C5} = C4,
+    <<406:16, _/binary>> = Args,
+    C6 = open_channel(C5, 2),
+    {2, 50, 31, _Purged, C7} = queue_purge(C6, 2, Queue, false),
+    ?assertNotMatch({_, 20, 40, _, _}, queue_delete_flags(C7, 2, Queue, false, true)),
+    close(C6),
+    ok.
+
+exclusive_consume_refuses_an_existing_consumer(Config) ->
+    Queue = <<"ct.exclusive-consumer.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    {_, C2} = consume(C1, 1, Queue, <<"first">>, true),
+    R0 = open_channel(connect(Config), 1),
+    R1 = consume_flags(R0, 1, Queue, <<"second">>, true, true),
+    {1, 20, 40, Args, _} = R1,
+    <<403:16, _/binary>> = Args,
+    close(C2),
+    ok.
+
+queue_delete_notifies_another_connection(Config) ->
+    Queue = <<"ct.delete-notify.q">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    R0 = open_channel(connect(Config), 1),
+    {_, R1} = consume(R0, 1, Queue, <<"remote-tag">>, true),
+    C2 = queue_delete(C1, 2, Queue),
+    {1, 60, 31, RemoteArgs, R2} = recv_method(R1),
+    {RemoteTag, _} = amqp_codec:get_shortstr(RemoteArgs),
+    ?assertEqual(<<"remote-tag">>, RemoteTag),
+    close(C2),
+    close(R2),
     ok.
 
 start_shared_cluster(Config) ->
@@ -1662,6 +1828,59 @@ declare_exchange(C, Ch, Name, Type) ->
     {Ch, 40, 11, _, C2} = recv_method(C1),
     C2.
 
+declare_exchange_flags(C, Ch, Name, Type, Durable, AutoDelete, Internal) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Name))/binary,
+             (amqp_codec:encode_shortstr(Type))/binary,
+             (amqp_codec:encode_bits([false, Durable, AutoDelete,
+                                      Internal, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    C1 = send_method(C, Ch, 40, 10, Args),
+    case recv_method(C1) of
+        {Ch, 40, 11, _, C2} -> C2;
+        {Ch, 20, 40, _, _} = Error -> Error
+    end.
+
+declare_queue_flags(C, Ch, Name, Durable, Exclusive, AutoDelete) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Name))/binary,
+             (amqp_codec:encode_bits([false, Durable, Exclusive,
+                                      AutoDelete, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    C1 = send_method(C, Ch, 50, 10, Args),
+    case recv_method(C1) of
+        {Ch, 50, 11, Reply, C2} ->
+            {Queue, _} = amqp_codec:get_shortstr(Reply),
+            {Queue, C2};
+        {Ch, 20, 40, _, _} = Error -> Error
+    end.
+
+exchange_delete(C, Ch, Name, IfUnused) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Name))/binary,
+             (amqp_codec:encode_bits([IfUnused, false]))/binary>>,
+    C1 = send_method(C, Ch, 40, 20, Args),
+    case recv_method(C1) of
+        {Ch, 40, 21, _, C2} -> C2;
+        {Ch, 20, 40, _, _} = Error -> Error
+    end.
+
+queue_delete_flags(C, Ch, Queue, IfUnused, IfEmpty) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([IfUnused, IfEmpty, false]))/binary>>,
+    C1 = send_method(C, Ch, 50, 40, Args),
+    case recv_method(C1) of
+        {Ch, 50, 41, _, C2} -> C2;
+        {Ch, 20, 40, _, _} = Error -> Error
+    end.
+
+queue_declare_counts(C, Ch, Queue) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_bits([false, false, false, false, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    C1 = send_method(C, Ch, 50, 10, Args),
+    {Ch, 50, 11, Reply, C2} = recv_method(C1),
+    {Declared, Rest} = amqp_codec:get_shortstr(Reply),
+    <<_Ready:32, Count:32>> = Rest,
+    {Declared, Count, C2}.
+
 declare_queue(C, Ch, Name) ->
     Args = <<0:16, (amqp_codec:encode_shortstr(Name))/binary,
              (amqp_codec:encode_bits([false, false, false, false, false]))/binary,
@@ -1792,6 +2011,27 @@ consume(C, Ch, Queue, Tag, NoAck) ->
     {Ch, 60, 21, Reply, C2} = recv_method(C1),
     {Tag2, _} = amqp_codec:get_shortstr(Reply),
     {Tag2, C2}.
+
+consume_flags(C, Ch, Queue, Tag, NoAck, Exclusive) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_shortstr(Tag))/binary,
+             (amqp_codec:encode_bits([false, NoAck, Exclusive, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    C1 = send_method(C, Ch, 60, 20, Args),
+    case recv_method(C1) of
+        {Ch, 60, 21, Reply, C2} ->
+            {ConsumerTag, _} = amqp_codec:get_shortstr(Reply),
+            {ConsumerTag, C2};
+        {Ch, 20, 40, _, _} = Error -> Error
+    end.
+
+wait_queue_absent(C, Ch, Queue, Budget) ->
+    case amqp_topo:queue_exists(Queue) of
+        false -> C;
+        true when Budget > 0 ->
+            timer:sleep(10), wait_queue_absent(C, Ch, Queue, Budget - 1);
+        true -> ct:fail({queue_not_auto_deleted, Queue})
+    end.
 
 qos(C, Ch, Prefetch) ->
     C1 = send_method(C, Ch, 60, 10, <<0:32, Prefetch:16, 0:8>>),
