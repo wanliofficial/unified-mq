@@ -35,7 +35,8 @@ all() ->
      channel_number_roundtrip,
      method_names_round_trip,
      unknown_required_attributes_are_listed,
-     software_attribute_is_comprehension_optional].
+     software_attribute_is_comprehension_optional,
+     attribute_3_replaces_not_duplicates].
 
 %%%_* Header ---------------------------------------------------------------
 
@@ -326,3 +327,19 @@ software_attribute_is_comprehension_optional(_Config) ->
     {ok, Decoded} = stun_codec:decode(stun_codec:encode(Msg)),
     ?assertEqual(<<"unified-mq/0.1.0">>,
                  stun_codec:attribute(maps:get(attributes, Decoded), 16#8022)).
+
+attribute_3_replaces_not_duplicates(_Config) ->
+    %% STUN attributes of a given type are unique per message (RFC 8489 §14):
+    %% a server that sees duplicates can pick either value, so the encoder must
+    %% replace-or-append, never duplicate. attribute/3 documents this contract
+    %% but it was never tested directly.
+    Original = [{16#0006, <<"alice">>}, {16#000D, <<0:32>>}],
+    Updated = stun_codec:attribute(Original, 16#0006, <<"bob">>),
+    ?assertEqual(2, length(Updated)),
+    ?assertEqual(<<"bob">>, stun_codec:attribute(Updated, 16#0006)),
+    %% The other attribute is untouched and order is preserved.
+    ?assertEqual([{16#0006, <<"bob">>}, {16#000D, <<0:32>>}], Updated),
+    %% A type that is not present is simply prepended.
+    New = stun_codec:attribute(Original, 16#0024, <<"x">>),
+    ?assertEqual(3, length(New)),
+    ?assertEqual(<<"x">>, stun_codec:attribute(New, 16#0024)).
