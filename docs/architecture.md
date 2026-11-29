@@ -699,7 +699,7 @@ Client ──PUBLISH(qos=1, pid=P, topic=T)──► mqtt_conn_fsm
 - **⑤ 依赖 ④ 返回，且先于 ⑥ 的投递**。PUBACK 必须代表"已按声明的可靠性落盘"。
 - **⑥ 失败不回滚 ⑤**。下游抖动不撤销生产者已获得的承诺；恢复靠订阅层 cursor 追赶与重投。
 
-`broker_queue:append/3` **不经过** `broker_queue_partition`。真正的串行化点是每分区唯一的 `wal_writer`；若在中间加一次 `gen_server:call`，每批会退化成 1 条，group commit 的 17× 收益归零（设计文档 §5.1 T6 批注，`broker_queue_SUITE` 用挂起 worker 与 writer 计数器两例锁死）。
+`broker_queue:append/3` 与 `broker_queue:append_batch/3` **不经过** `broker_queue_partition`。真正的串行化点是每分区唯一的 `wal_writer`；若在中间加一次 `gen_server:call`，每批会退化成 1 条，group commit 的 17× 收益归零（设计文档 §5.1 T6 批注，`broker_queue_SUITE` 用挂起 worker 与 writer 计数器两例锁死）。Kafka 的 destination 相对逻辑 offset 同样不在写入前扫描，而是利用批量追加返回的物理 offset，在写入后统计该物理位置之前的 destination 记录。
 
 ### 5.1.1 MQTT 5 properties → proto_meta（S2.5）
 

@@ -462,14 +462,14 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 
 ### 4.8 S5 追加（2026-11-09）：Kafka 适配器（`broker_proto_kafka`）
 
-> **Kafka 复用 MQTT 的存储/路由路径**——Produce 经 `broker_queue:append/3` 写入分区日志（fsync），同一 destination 的其它协议订阅者由 `broker_subscription` 唤醒；没有 Kafka 专属存储。反过来，MQTT/AMQP/NATS 发到 `kafka/<topic>` 的消息也能被 Kafka 消费者读到。
+> **Kafka 复用 MQTT 的存储/路由路径**——Produce 经 `broker_queue:append_batch/3` 写入分区日志（fsync），同一 destination 的其它协议订阅者由 `broker_subscription` 唤醒；没有 Kafka 专属存储。反过来，MQTT/AMQP/NATS 发到 `kafka/<topic>` 的消息也能被 Kafka 消费者读到。
 
 **协议范围（`apps/broker_proto_kafka/src/` 自实现 Kafka 线协议子集）**：
 
 - 每个 API 只广告**一个精确的非 flexible 版本**（`ApiVersions` 除外）：Produce 8、Fetch 11、ListOffsets 5、Metadata 8、OffsetCommit 7、**OffsetFetch 5**、FindCoordinator 2、JoinGroup 5、Heartbeat 3、LeaveGroup 3、SyncGroup 3、InitProducerId 0、ApiVersions 0–3。
 - **topic 模型**：Kafka topic `t` 映射 destination `kafka/t`；Kafka 分区数 = `broker_queue` 分区数（`partitions` 配置）。Produce(p) 追加到 broker 分区 p，Fetch(p) 读 broker 分区 p 并按 destination 过滤。Metadata 对任意 topic 自动回全量分区（`auto.create.topics` 无需真实建 topic）。
 - **offset 语义**：broker 分区被多个 topic 共享，因此 Kafka offset 是「该 topic 在该分区内的记录序号」（从 0 起）。Produce 返回 `base_offset`，Fetch/ListOffsets 用同一换算；消费组提交的 offset 也是这个值。该 destination 相对逻辑 offset 由租户共享：异租户记录推进共享 offset 但不投递；payload 不跨租户，group/offset 状态按 `{Tenant, Group}` 与 `{{Tenant, Group}, Topic, Partition}` 隔离（ADR-036）。
-- **记录**：RecordBatch v2（magic=2、CRC32C 覆盖 attributes 起至 batch 末尾）、单条/多条 record、同一 Produce record set 内的多个连续 RecordBatch、key、value、headers、timestamp；未压缩（attributes 压缩位非 0 时回 `unsupported_compression`）。
+- **记录**：RecordBatch v2（magic=2、CRC32C 覆盖 attributes 起至 batch 末尾）、单条/多条 record、同一 Produce record set 内的多个连续 RecordBatch、key、value、headers、timestamp；未压缩（attributes 压缩位非 0 时回 `unsupported_compression`）。同一分区先全量预检事件策略与消息大小限制，再通过一次 `append_batch/3` 写入；逻辑 base offset 根据批量追加返回的物理 offset，在追加后只统计它之前的记录，因此并发 Kafka/其它协议写入、跨节点转发均不会重复或跳过逻辑 offset，普通失败也不会留下部分 Produce 批次。
 - **消费组**（`kafka_group`）：FindCoordinator 指向本节点；JoinGroup 用 barrier 完成 rebalance（rebalance_timeout 兜底），SyncGroup 下发 leader 的分配，Heartbeat 维持成员，LeaveGroup 移除成员；offset 由客户端提交（`OffsetCommit`/`OffsetFetch`），不做服务端自动提交。带 generation/member 的提交必须命中当前成员与代数，旧代返回 `ILLEGAL_GENERATION`，未知成员返回 `UNKNOWN_MEMBER_ID`；未提交的 offset 返回 `-1`。协调器、pending SyncGroup 关联与 offset 状态均按认证租户隔离；Metadata/Fetch/ListOffsets/OffsetCommit/OffsetFetch 在解析 topic 前要求 consume ACL，null-topic OffsetFetch 只返回当前租户且 ACL 允许的 offset。
 - **幂等生产**：InitProducerId 返回固定 producer id/epoch，`acks=all` 的 Produce 正常应答；不做真正的幂等去重（见限制）。
 
@@ -482,7 +482,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 **已知限制（协议对端可观察，不是内部 TODO）**：
 
 1. **offset 是扫描换算，O(n)**：每次 Produce/Fetch/ListOffsets 都要数该 topic 在分区内的记录数；v1 以正确性优先，未做 offset 索引。
-2. **并发 Produce 未串行化**：同一 topic-partition 的并发生产可能得到重复/交错的 base_offset；单连接顺序生产正确。
+2. **WAL 批次不是崩溃事务**：普通校验/存储失败不会留下部分 Produce 批次，但 WAL 没有 commit/visibility 标记；进程在批量写入中途崩溃时，已写入前缀在恢复后仍可能可见。
 3. **消费组 offset 内存态**：`kafka_group` 的 committed offsets 在 broker 重启后清空；无 `__consumer_offsets` 主题，多节点不共享协调器。
 4. **无事务/幂等去重**：InitProducerId 返回固定值，`enable.idempotence=true` 的客户端可连接，但重复批次不会被服务端去重。
 5. **无压缩**：客户端若配置 `compression.type` 非 none，Produce 解码返回错误；官方客户端默认 none，故 12 例实测通过。
@@ -498,7 +498,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 | 层 | 用例 |
 |---|---|
 | Kafka 原语/RecordBatch（`kafka_codec_SUITE`） | 13 例：uvarint/varint/varlong、string/bytes/array、compact 值、CRC32C 已知向量、批次往返、多记录偏移、多 RecordBatch 顺序解码、headers/timestamp、CRC 篡改检测、截断批次、空批次、**`nullable_bytes` 往返（`undefined`↔int32(-1) 哨兵双向，2026-11-29）** |
-| Kafka 连接/协议（`kafka_conn_SUITE`） | **41 例（当前）**：S5 时点 14 例；S7 追加 SASL/PLAIN 三例；S12-B 追加连接计数与准入闸门三例；随后追加 ACL 发布/消费、重复 SASL 认证、匿名身份 fencing、null-topic OffsetFetch 过滤、读侧租户隔离、多 RecordBatch Produce 与 OffsetCommit member/generation fencing 回归 |
+| Kafka 连接/协议（`kafka_conn_SUITE`） | **45 例（当前）**：S5 时点 14 例；S7 追加 SASL/PLAIN 三例；S12-B 追加连接计数与准入闸门三例；随后追加 ACL 发布/消费、重复 SASL 认证、匿名身份 fencing、null-topic OffsetFetch 过滤、读侧租户隔离、多 RecordBatch Produce、OffsetCommit member/generation fencing，以及并发 Produce/共享队列追加与失败批次零前缀回归 |
 | Kafka 消费组协调器（`kafka_group_SUITE`） | **16 例（当前）**：覆盖租户私有 group/offset、member/generation 范围下的 pending SyncGroup 关联、同组成员新 SyncGroup 清理旧关联与通知回显，以及 OffsetCommit 对旧代/未知成员的拒绝 |
 | 真实第三方客户端（`kafka_compat.py` + `kafka-clients` 3.7.1） | 12/12 PASS（见上） |
 
@@ -517,6 +517,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 11. **读侧跨租户泄漏与协调器串扰**：Fetch/OffsetFetch 等读路径现按 destination + tenant 复合过滤，异租户记录只推进共享逻辑 offset；group/offset/pending SyncGroup 关联按 tenant 隔离，pending key 同时绑定 member 与 generation，新的 SyncGroup 会清理同组成员旧关联。
 12. **同一 Produce 丢弃后续 RecordBatch**：解码器原先只消费第一个批次并把剩余字节当 Tail，连接层又忽略 Tail；现递归解码完整 record set，codec 与真实 socket 回归验证多个批次按顺序持久化。
 13. **OffsetCommit 缺少 fencing**：协调器原先不校验 member/generation，且缺失 offset 默认返回 0；现带成员身份的提交必须命中当前代，错误按分区返回 22/25，缺失 offset 返回 `-1`。
+14. **Produce 并发 offset 竞态与部分前缀写入**：原先先扫描逻辑 offset 再逐条追加，并发请求会返回相同 base，后续记录校验失败也会留下已写前缀；现全量预检后单次批量追加，并按返回的首个物理 offset 在追加后计算逻辑 base，覆盖并发 Kafka、共享队列写入、转发和复制失败路径。
 
 ---
 

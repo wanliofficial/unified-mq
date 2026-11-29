@@ -24,7 +24,7 @@
 -include_lib("broker_core/include/broker_message.hrl").
 
 -export([partition_ids/0, create_partition/1, storage_config/0]).
--export([append/3, append_replica/3, reliability/0, read_from/3,
+-export([append/3, append_batch/3, append_replica/3, reliability/0, read_from/3,
          advance_committed/2, capability/1, watermarks/1]).
 -export([subscribe/2, unsubscribe/2]).
 %% S12-D (ADR-034): the single remote entry point for a node that owns the
@@ -146,6 +146,73 @@ append(PartitionId, Msg, Mode) ->
             Error
     end.
 
+-spec append_batch(partition_id(), [#broker_message{}], sync_mode()) ->
+    {ok, [offset()]} | {error, term()}.
+append_batch(_PartitionId, [], _Mode) ->
+    {ok, []};
+append_batch(PartitionId, Msgs, Mode) ->
+    case check_messages(Msgs) of
+        ok ->
+            case route(append_batch, PartitionId, [Msgs, Mode]) of
+                local -> append_batch_local(PartitionId, Msgs, Mode);
+                {forward, Node} -> forward(Node, append_batch, PartitionId, [Msgs, Mode]);
+                {error, _Reason} = Error -> Error
+            end;
+        {error, _Reason} = Error ->
+            Error
+    end.
+
+check_messages([]) ->
+    ok;
+check_messages([Msg | Rest]) ->
+    case broker_limits:check_message(Msg) of
+        ok -> check_messages(Rest);
+        {error, _Reason} = Error -> Error
+    end.
+
+append_batch_local(PartitionId, Msgs, Mode) ->
+    case append_batch_guard(PartitionId, Msgs, Mode) of
+        ok -> append_batch_checked(PartitionId, Msgs, Mode);
+        {error, _Reason} = Error -> Error
+    end.
+
+append_batch_guard(_PartitionId, [], _Mode) ->
+    ok;
+append_batch_guard(PartitionId, [Msg | Rest], Mode) ->
+    case append_guard(PartitionId, Msg, Mode) of
+        ok -> append_batch_guard(PartitionId, Rest, Mode);
+        {error, _Reason} = Error -> Error
+    end.
+
+append_batch_checked(PartitionId, Msgs, replicated_commit) ->
+    case replicator() of
+        undefined ->
+            do_append_batch(PartitionId, Msgs, replicated_commit, true);
+        Replicate ->
+            case do_append_batch(PartitionId, Msgs, fsync, false) of
+                {ok, Offsets} ->
+                    case replicate_batch(Replicate, PartitionId, Msgs) of
+                        ok ->
+                            notify_offsets(PartitionId, Offsets),
+                            {ok, Offsets};
+                        {error, _Reason} = Error ->
+                            Error
+                    end;
+                {error, _Reason} = Error ->
+                    Error
+            end
+    end;
+append_batch_checked(PartitionId, Msgs, Mode) ->
+    do_append_batch(PartitionId, Msgs, Mode, true).
+
+replicate_batch(_Replicate, _PartitionId, []) ->
+    ok;
+replicate_batch(Replicate, PartitionId, [Msg | Rest]) ->
+    case Replicate(PartitionId, Msg) of
+        ok -> replicate_batch(Replicate, PartitionId, Rest);
+        {error, _Reason} = Error -> Error
+    end.
+
 %% The guard stays here, after routing: a forwarded write runs this same guard
 %% on the owner, so a router whose ownership view lagged cannot produce a write
 %% the fencing layer would have refused.
@@ -210,6 +277,26 @@ do_append(PartitionId, Msg, Mode, Notify) ->
                            end
                    end).
 
+do_append_batch(PartitionId, Msgs, Mode, Notify) ->
+    with_partition(PartitionId,
+                   fun(#{backend := Backend, handle := Hd, worker := Worker}) ->
+                           try Backend:append(Hd, Msgs, Mode) of
+                               {ok, Offsets} when length(Offsets) =:= length(Msgs) ->
+                                   case Notify of
+                                       true -> notify_offsets(PartitionId, Offsets);
+                                       false -> ok
+                                   end,
+                                   {ok, Offsets};
+                               {ok, Offsets} ->
+                                   {error, {unexpected_offsets, Offsets}};
+                               {error, _Reason} = Error ->
+                                   Error
+                           catch
+                               Class:Reason ->
+                                   {error, stale(PartitionId, Worker, Class, Reason)}
+                           end
+                   end).
+
 append_guard(PartitionId, Msg, Mode) ->
     case persistent_term:get({?MODULE, append_guard}, undefined) of
         undefined -> ok;
@@ -223,9 +310,16 @@ replicator() ->
     end.
 
 notify_range(PartitionId, Offset) ->
+    notify_offsets(PartitionId, [Offset]).
+
+notify_offsets(_PartitionId, []) ->
+    ok;
+notify_offsets(PartitionId, Offsets) ->
+    First = hd(Offsets),
+    Last = lists:last(Offsets),
     case broker_queue_store:lookup(PartitionId) of
         {ok, #{worker := Worker}} ->
-            notify(Worker, {appended, PartitionId, Offset, Offset});
+            notify(Worker, {appended, PartitionId, First, Last});
         {error, _Reason} ->
             ok
     end.
@@ -412,6 +506,7 @@ forwarded(Op, PartitionId, Args) ->
     end.
 
 forwarded_op(append, P, [Msg, Mode]) -> append(P, Msg, Mode);
+forwarded_op(append_batch, P, [Msgs, Mode]) -> append_batch(P, Msgs, Mode);
 forwarded_op(read_from, P, [From, Limit]) -> read_from(P, From, Limit);
 forwarded_op(watermarks, P, []) -> watermarks(P);
 forwarded_op(advance_committed, P, [Candidate, Origin]) ->

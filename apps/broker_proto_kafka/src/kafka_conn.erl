@@ -528,30 +528,28 @@ deny_consume(Topic, St) ->
 append_batches(Topic, Partition, Batches, St) ->
     Destination = destination(Topic),
     Refs = route_refs(Destination, St),
-    Base = topic_count(Partition, Destination),
-    Results = [append_record(Topic, Partition, Record, Destination, Refs, St)
-               || Record <- lists:append([Records || #{records := Records} <- Batches])],
-    case first_error(Results) of
-        ok -> produce_ok(Partition, Base);
-        {error, {cloudevent_rejected, _}} -> produce_error(Partition, 87); % INVALID_RECORD
-        {error, _Reason} -> produce_error(Partition, 2)                    % CORRUPT_MESSAGE
+    Records = lists:append([Records || #{records := Records} <- Batches]),
+    case prepare_records(Topic, Partition, Records, Destination, St, []) of
+        {error, _Reason} = Error ->
+            produce_failure(Partition, Error);
+        {ok, Accepted} ->
+            case broker_queue:append_batch(Partition, Accepted, fsync) of
+                {ok, []} ->
+                    produce_ok(Partition, topic_count(Partition, Destination));
+                {ok, [FirstPhysical | _] = Offsets} ->
+                    %% Later appends may already be visible; only this batch's
+                    %% predecessors contribute to its logical base offset.
+                    Base = topic_count_before(Partition, Destination, FirstPhysical),
+                    dispatch_records(lists:zip(Accepted, Offsets), Partition, Refs),
+                    produce_ok(Partition, Base);
+                {error, _Reason} = Error ->
+                    produce_failure(Partition, Error)
+            end
     end.
 
-first_error([]) -> ok;
-first_error([ok | Rest]) -> first_error(Rest);
-first_error([{error, _} = Error | _]) -> Error.
-
-produce_ok(Partition, BaseOffset) ->
-    iolist_to_binary(
-      [<<Partition:32/signed, 0:16/signed>>,
-       <<BaseOffset:64/signed>>,
-       <<-1:64/signed>>,                        % log_append_time
-       <<0:64/signed>>,                         % log_start_offset
-       kafka_codec:array(fun(X) -> X end, []),  % record_errors
-       kafka_codec:nullable_string(undefined)]).
-
-append_record(Topic, Partition, Record, Destination, Refs, St) ->
-    _ = Topic,
+prepare_records(_Topic, _Partition, [], _Destination, _St, Acc) ->
+    {ok, lists:reverse(Acc)};
+prepare_records(Topic, Partition, [Record | Rest], Destination, St, Acc) ->
     Msg = #broker_message{message_id = message_id(),
                           tenant_id = St#st.tenant,
                           destination = Destination,
@@ -572,23 +570,33 @@ append_record(Topic, Partition, Record, Destination, Refs, St) ->
                           event = undefined},
     case broker_event:apply_policy(Msg) of
         {ok, Accepted} ->
-            try broker_queue:append(Partition, Accepted, fsync) of
-                {ok, Offset} ->
-                    _ = try
-                        broker_subscription:dispatch(
-                        Refs, {Partition, Offset, Accepted})
-                    catch
-                        _:_ -> ok
-                    end,
-                    ok;
-                {error, Reason} ->
-                    {error, Reason}
-            catch
-                Class:Reason -> {error, {append_crashed, {Class, Reason}}}
-            end;
+            prepare_records(Topic, Partition, Rest, Destination, St,
+                            [Accepted | Acc]);
         {error, Reason} ->
             {error, {cloudevent_rejected, Reason}}
     end.
+
+dispatch_records([], _Partition, _Refs) ->
+    ok;
+dispatch_records([{Msg, Offset} | Rest], Partition, Refs) ->
+    _ = try broker_subscription:dispatch(Refs, {Partition, Offset, Msg})
+        catch _:_ -> ok
+        end,
+    dispatch_records(Rest, Partition, Refs).
+
+produce_ok(Partition, BaseOffset) ->
+    iolist_to_binary(
+      [<<Partition:32/signed, 0:16/signed>>,
+       <<BaseOffset:64/signed>>,
+       <<-1:64/signed>>,                        % log_append_time
+       <<0:64/signed>>,                         % log_start_offset
+       kafka_codec:array(fun(X) -> X end, []),  % record_errors
+       kafka_codec:nullable_string(undefined)]).
+
+produce_failure(Partition, {error, {cloudevent_rejected, _}}) ->
+    produce_error(Partition, 87);                      % INVALID_RECORD
+produce_failure(Partition, {error, _Reason}) ->
+    produce_error(Partition, 2).                       % CORRUPT_MESSAGE
 
 value_of(Record) ->
     case maps:get(value, Record, undefined) of
@@ -697,46 +705,66 @@ topic_entries(Partition, Destination) ->
 topic_entries(Partition, Destination, Tenant) ->
     case broker_queue:watermarks(Partition) of
         {ok, _Committed, High} ->
-            collect_entries(Partition, 0, High, Destination, Tenant, 0, []);
+            collect_entries(Partition, 0, High, Destination, Tenant, infinity, 0, []);
         {error, Reason} ->
             {error, Reason}
     end.
 
-collect_entries(_Partition, From, High, _Destination, _Tenant, K, Acc) when From >= High ->
+topic_entries_before(Partition, Destination, Before) ->
+    case broker_queue:watermarks(Partition) of
+        {ok, _Committed, High} ->
+            collect_entries(Partition, 0, min(High, Before), Destination, undefined,
+                            Before, 0, []);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+collect_entries(_Partition, From, High, _Destination, _Tenant, _Before, K, Acc) when From >= High ->
     {ok, lists:reverse(Acc), K};
-collect_entries(Partition, From, High, Destination, Tenant, K, Acc) ->
+collect_entries(Partition, From, High, Destination, Tenant, Before, K, Acc) ->
     try broker_queue:read_from(Partition, From, 256) of
         {ok, [], _Next} ->
             {ok, lists:reverse(Acc), K};
         {ok, Page, Next} ->
-            {K1, Acc1} = collect_page(Page, Destination, Tenant, K, Acc),
+            {K1, Acc1} = collect_page(Page, Destination, Tenant, Before, K, Acc),
             Next1 = case Next > From of
                         true -> Next;
                         false -> From + length(Page)
                     end,
-            collect_entries(Partition, Next1, High, Destination, Tenant, K1, Acc1);
+            collect_entries(Partition, Next1, High, Destination, Tenant, Before,
+                            K1, Acc1);
         {error, Reason} ->
             {error, Reason}
     catch
         Class:Reason -> {error, {read_crashed, {Class, Reason}}}
     end.
 
-collect_page([], _Destination, _Tenant, K, Acc) ->
+collect_page([], _Destination, _Tenant, _Before, K, Acc) ->
     {K, Acc};
-collect_page([{Abs, Msg} | Rest], Destination, Tenant, K, Acc) ->
+collect_page([{Abs, _Msg} | _Rest], _Destination, _Tenant, Before, K, Acc)
+  when Abs >= Before ->
+    {K, Acc};
+collect_page([{_Abs, Msg} | Rest], Destination, Tenant, Before, K, Acc) ->
     case Msg#broker_message.destination =:= Destination of
         true ->
             K1 = K + 1,
             case Tenant =:= undefined orelse Msg#broker_message.tenant_id =:= Tenant of
-                true -> collect_page(Rest, Destination, Tenant, K1, [{K, Abs, Msg} | Acc]);
-                false -> collect_page(Rest, Destination, Tenant, K1, Acc)
+                true -> collect_page(Rest, Destination, Tenant, Before, K1,
+                                     [{K, _Abs, Msg} | Acc]);
+                false -> collect_page(Rest, Destination, Tenant, Before, K1, Acc)
             end;
         false ->
-            collect_page(Rest, Destination, Tenant, K, Acc)
+            collect_page(Rest, Destination, Tenant, Before, K, Acc)
     end.
 
 topic_count(Partition, Destination) ->
     case topic_entries(Partition, Destination) of
+        {ok, _Entries, Total} -> Total;
+        {error, _} -> 0
+    end.
+
+topic_count_before(Partition, Destination, Before) ->
+    case topic_entries_before(Partition, Destination, Before) of
         {ok, _Entries, Total} -> Total;
         {error, _} -> 0
     end.

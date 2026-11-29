@@ -28,6 +28,10 @@ all() ->
      produce_offsets_are_topic_relative,
      batch_offsets_are_contiguous,
      produce_preserves_multiple_record_batches,
+     concurrent_produces_get_distinct_base_offsets,
+     concurrent_produce_and_shared_queue_append_keep_offsets_distinct,
+     failed_batch_does_not_append_a_prefix,
+     produce_limit_failure_does_not_append_a_prefix,
      list_offsets_earliest_latest,
      empty_topic_fetch_is_empty,
      unknown_partition_is_an_error,
@@ -317,6 +321,93 @@ produce_preserves_multiple_record_batches(Config) ->
     ?assertEqual([0, 1], [maps:get(offset, R) || R <- Got]),
     ?assertEqual([<<"first">>, <<"second">>],
                  [maps:get(value, R) || R <- Got]),
+    ok.
+
+concurrent_produces_get_distinct_base_offsets(Config) ->
+    C1 = connect(Config),
+    C2 = connect(Config),
+    Topic = <<"ct.concurrent-produce">>,
+    First = iolist_to_binary(kafka_codec:encode_record_batch(
+                              0, records(0, [<<"a0">>, <<"a1">>]))),
+    Second = iolist_to_binary(kafka_codec:encode_record_batch(
+                               0, records(0, [<<"b0">>, <<"b1">>]))),
+    Writer = writer_pid(0),
+    ok = sys:suspend(Writer),
+    A = async(fun() -> produce_batch(C1, Topic, 0, First) end),
+    B = async(fun() -> produce_batch(C2, Topic, 0, Second) end),
+    timer:sleep(100),
+    ok = sys:resume(Writer),
+    Results = lists:sort([async_result(A), async_result(B)]),
+    ?assertEqual([{0, 0}, {0, 2}], Results),
+    {4, Got} = fetch(C1, Topic, 0, 0),
+    ?assertEqual([0, 1, 2, 3], [maps:get(offset, R) || R <- Got]),
+    ?assertEqual([<<"a0">>, <<"a1">>, <<"b0">>, <<"b1">>],
+                 lists:sort([maps:get(value, R) || R <- Got])),
+    ok.
+
+concurrent_produce_and_shared_queue_append_keep_offsets_distinct(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.shared-queue-produce">>,
+    Batch = iolist_to_binary(kafka_codec:encode_record_batch(
+                              0, records(0, [<<"kafka">>]))),
+    Msg = #broker_message{message_id = <<"shared">>,
+                          tenant_id = broker_security:default_tenant(),
+                          destination = <<"kafka/", Topic/binary>>,
+                          partition_id = 0,
+                          payload = <<"shared">>,
+                          payload_encoding = raw,
+                          headers = #{},
+                          proto_meta = #{},
+                          persistence = durable,
+                          reliability = fsync,
+                          created_at = 1,
+                          expires_at = undefined,
+                          event = undefined},
+    Writer = writer_pid(0),
+    ok = sys:suspend(Writer),
+    A = async(fun() -> produce_batch(C, Topic, 0, Batch) end),
+    B = async(fun() -> broker_queue:append(0, Msg, fsync) end),
+    timer:sleep(100),
+    ok = sys:resume(Writer),
+    {0, KafkaBase} = async_result(A),
+    {ok, _Physical} = async_result(B),
+    ?assert(lists:member(KafkaBase, [0, 1])),
+    {2, Got} = fetch(C, Topic, 0, 0),
+    ?assertEqual([0, 1], [maps:get(offset, R) || R <- Got]),
+    ?assertEqual([<<"kafka">>, <<"shared">>],
+                 lists:sort([maps:get(value, R) || R <- Got])),
+    ok.
+
+failed_batch_does_not_append_a_prefix(Config) ->
+    ok = application:set_env(broker_event, policy, validate_if_present),
+    C = connect(Config),
+    Topic = <<"ct.failed-policy-batch">>,
+    Records = [#{offset => 0, timestamp => 1000, key => undefined,
+                 value => <<"accepted-prefix">>, headers => []},
+               #{offset => 1, timestamp => 1001, key => undefined,
+                 value => <<"invalid-event">>,
+                 headers => [{<<"ce-specversion">>, <<"9.0">>}]}],
+    {87, _} = produce_batch(C, Topic, 0,
+                           iolist_to_binary(kafka_codec:encode_record_batch(
+                                             0, records(0, Records)))),
+    {0, []} = fetch(C, Topic, 0, 0),
+    {0, 0} = produce_one(C, Topic, 0, undefined, <<"after-failure">>),
+    ok.
+
+produce_limit_failure_does_not_append_a_prefix(Config) ->
+    ok = application:set_env(broker_security, limits,
+                             #{max_message_bytes => 4, max_connections => infinity}),
+    C = connect(Config),
+    Topic = <<"ct.failed-limit-batch">>,
+    Records = [#{offset => 0, timestamp => 1000, key => undefined,
+                 value => <<"ok">>, headers => []},
+               #{offset => 1, timestamp => 1001, key => undefined,
+                 value => <<"too-large">>, headers => []}],
+    {2, _} = produce_batch(C, Topic, 0,
+                          iolist_to_binary(kafka_codec:encode_record_batch(
+                                            0, records(0, Records)))),
+    {0, []} = fetch(C, Topic, 0, 0),
+    {0, 0} = produce_one(C, Topic, 0, undefined, <<"next">>),
     ok.
 
 list_offsets_earliest_latest(Config) ->
@@ -984,6 +1075,14 @@ seed_message(Destination, Tenant, Payload) ->
 message_id() ->
     integer_to_binary(erlang:unique_integer([positive, monotonic])).
 
+writer_pid(PartitionId) ->
+    case [Pid || {{wal_writer, Id}, Pid, worker, _Mods}
+                     <- supervisor:which_children(broker_storage_wal_sup),
+                 Id =:= PartitionId, is_pid(Pid)] of
+        [Pid] -> Pid;
+        Other -> ct:fail({no_single_writer, PartitionId, Other})
+    end.
+
 async(Fun) ->
     Parent = self(),
     Ref = make_ref(),
@@ -1123,6 +1222,16 @@ recv_through(S, Corr, Acc) ->
     end.
 
 %%%_* Requests -------------------------------------------------------------
+
+records(BaseOffset, Items) ->
+    lists:zipwith(
+      fun(N, Item) ->
+              Record = case Item of
+                           #{}=Map -> Map;
+                           Value -> #{key => undefined, value => Value, headers => []}
+                       end,
+              Record#{offset => BaseOffset + N - 1, timestamp => 1000 + N - 1}
+      end, lists:seq(1, length(Items)), Items).
 
 produce_one(C, Topic, Partition, Key, Value) ->
     Records = [#{offset => 0, timestamp => erlang:system_time(millisecond),

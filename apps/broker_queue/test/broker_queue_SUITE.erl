@@ -35,6 +35,10 @@ all() ->
      create_partition_is_the_only_entry_that_makes_boot_succeed,
      create_partition_refuses_an_id_outside_the_configured_range,
      append_returns_a_dense_offset_and_the_record_is_readable,
+     append_batch_returns_contiguous_offsets_and_notifies_once,
+     append_batch_prevalidates_every_message_before_writing,
+     append_batch_is_forwarded_to_the_partition_owner,
+     append_batch_replication_failure_keeps_the_local_records_unannounced,
      append_to_an_unknown_partition_is_refused,
      the_data_path_does_not_pass_through_the_partition_worker,
      eight_concurrent_callers_pay_for_one_fsync,
@@ -58,7 +62,9 @@ init_per_suite(Config) ->
     %% `_ =' on purpose: CT runs every suite in one node, and an earlier suite
     %% may have loaded the app already.
     _ = application:load(broker_queue),
+    _ = application:load(broker_router),
     ok = application:set_env(broker_queue, partitions, ?N),
+    ok = application:set_env(broker_router, partitions, ?N),
     Config.
 
 end_per_suite(_Config) ->
@@ -81,6 +87,7 @@ init_per_testcase(Case, Config) ->
 
 end_per_testcase(_Case, _Config) ->
     stop_all(),
+    ok = application:set_env(broker_security, limits, #{}),
     ok.
 
 %% A writer child outlives its testcase by design, and the memory store is a
@@ -98,6 +105,8 @@ stop_all() ->
     %% the whole suite in one node.
     _ = persistent_term:erase({broker_queue, router}),
     _ = persistent_term:erase({broker_queue, forward_timeout_ms}),
+    _ = persistent_term:erase({broker_queue, replicator}),
+    _ = persistent_term:erase({broker_queue, append_guard}),
     _ = persistent_term:erase({broker_subscription, owner}),
     cleanup_writers(),
     ok = application:set_env(broker_storage, backend, broker_storage_wal).
@@ -180,6 +189,72 @@ append_returns_a_dense_offset_and_the_record_is_readable(_Config) ->
     [<<"p1">>, <<"p2">>, <<"p3">>] = [M#broker_message.payload || M <- [M1, M2, M3]],
     %% The neighbour partition is untouched: appends are per partition.
     {ok, [], 1} = broker_queue:read_from(1, 1, 10),
+    ok.
+
+append_batch_returns_contiguous_offsets_and_notifies_once(_Config) ->
+    ok = start_with_partitions(),
+    ok = broker_queue:subscribe(0, self()),
+    {ok, [1, 2, 3]} = broker_queue:append_batch(
+                       0, [msg(0, <<"a">>), msg(0, <<"b">>), msg(0, <<"c">>)],
+                       fsync),
+    {ok, Page, 4} = broker_queue:read_from(0, 1, 10),
+    [1, 2, 3] = [Offset || {Offset, _Msg} <- Page],
+    receive {new_messages, 0, 1, 3} -> ok
+    after 1000 -> ct:fail(no_batch_notification)
+    end,
+    receive {new_messages, 0, _, _} -> ct:fail(duplicate_batch_notification)
+    after 100 -> ok
+    end,
+    ok.
+
+append_batch_prevalidates_every_message_before_writing(_Config) ->
+    ok = start_with_partitions(),
+    ok = application:set_env(broker_security, limits,
+                             #{max_message_bytes => 4}),
+    {error, {limit_exceeded, message_bytes, 5, 4}} =
+        broker_queue:append_batch(0, [msg(0, <<"a">>), msg(0, <<"large">>)],
+                                  fsync),
+    {ok, 0, 1} = broker_queue:watermarks(0),
+    {ok, [], 1} = broker_queue:read_from(0, 1, 10),
+    {ok, [1]} = broker_queue:append_batch(0, [msg(0, <<"next">>)], fsync),
+    ok.
+
+append_batch_is_forwarded_to_the_partition_owner(_Config) ->
+    ok = start_with_partitions(),
+    ok = persistent_term:put({broker_queue, router},
+                             fun(_Op, 0, _Args) ->
+                                     case get('$broker_queue_forwarded') of
+                                         true -> local;
+                                         undefined -> {forward, node()}
+                                     end
+                             end),
+    {ok, [1, 2]} = broker_queue:append_batch(
+                    0, [msg(0, <<"a">>), msg(0, <<"b">>)], fsync),
+    {ok, [{1, _}, {2, _}], 3} = broker_queue:read_from(0, 1, 10),
+    ok.
+
+append_batch_replication_failure_keeps_the_local_records_unannounced(_Config) ->
+    ok = start_with_partitions(),
+    ok = broker_queue:subscribe(0, self()),
+    Parent = self(),
+    ok = persistent_term:put({broker_queue, replicator},
+                             fun(0, Msg) ->
+                                     Parent ! {replicated, Msg#broker_message.payload},
+                                     case Msg#broker_message.payload of
+                                         <<"a">> -> ok;
+                                         <<"b">> -> {error, replication_failed}
+                                     end
+                             end),
+    {error, replication_failed} =
+        broker_queue:append_batch(0, [msg(0, <<"a">>), msg(0, <<"b">>)],
+                                  replicated_commit),
+    receive {replicated, <<"a">>} -> ok after 1000 -> ct:fail(no_first_replica) end,
+    receive {replicated, <<"b">>} -> ok after 1000 -> ct:fail(no_second_replica) end,
+    {ok, 0, 3} = broker_queue:watermarks(0),
+    {ok, [{1, _}, {2, _}], 3} = broker_queue:read_from(0, 1, 10),
+    receive {new_messages, 0, _, _} -> ct:fail(failed_batch_was_announced)
+    after 100 -> ok
+    end,
     ok.
 
 append_to_an_unknown_partition_is_refused(_Config) ->
@@ -268,6 +343,9 @@ an_unsupported_sync_mode_is_refused_without_consuming_an_offset(_Config) ->
     ok = start_with_partitions(),
     {error, {unsupported_sync_mode, replicated_commit}} =
         broker_queue:append(0, msg(0, <<"x">>), replicated_commit),
+    {error, {unsupported_sync_mode, replicated_commit}} =
+        broker_queue:append_batch(0, [msg(0, <<"a">>), msg(0, <<"b">>)],
+                                  replicated_commit),
     %% §11.4: the rejection costs the caller nothing, so the next append still
     %% gets offset 1 rather than leaving a hole behind a refused write.
     {ok, 1} = broker_queue:append(0, msg(0, <<"a">>), fsync),
