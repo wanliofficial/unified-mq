@@ -388,6 +388,12 @@ guarded_queue_declare_serializes_backend_creation([{topo_pid, Topo} | _]) ->
     wait_topo_call(Topo, fun({delete_queue, Q, <<"t0">>}) -> Q =:= Queue;
                           (_) -> false
                        end),
+    ?assert(ets:member(amqp_topo_tab, {queue, Queue})),
+    receive
+        {delete_result, Result} -> error({delete_ran_during_declare, Result})
+    after 0 ->
+        ok
+    end,
     Topo ! continue_declare,
     receive {declare_result, {ok, Queue, 0, 0}} -> ok end,
     receive {delete_result, ok} -> ok end,

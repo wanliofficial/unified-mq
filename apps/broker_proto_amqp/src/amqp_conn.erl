@@ -28,6 +28,9 @@
 -export([start_link/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
+-ifdef(TEST).
+-export([purge_with_generation_for_test/3, get_with_generation_for_test/4]).
+-endif.
 
 -include_lib("broker_core/include/broker_message.hrl").
 -include_lib("broker_router/include/broker_router.hrl").
@@ -498,31 +501,7 @@ handle_channel_method(Channel, 50, 30, Args, St) ->
         {error, Reason} ->
             queue_operation_error(Channel, 50, 30, Queue, Reason, St);
         {ok, Generation} ->
-            case acl_allowed(subscribe, queue_filter(Queue), St) of
-                false ->
-                    broker_metrics:inc(authz_failures),
-                    logger:warning("amqp purge not authorized queue=~p "
-                                   "principal=~p", [Queue, St#st.principal]),
-                    channel_error(Channel, 403, <<"ACCESS_REFUSED">>, 50, 30, St);
-                true ->
-                    Purge = fun() ->
-                                    case broker_subscription:ensure_queue(
-                                           Queue, St#st.tenant) of
-                                        {ok, Ref} ->
-                                            broker_subscription:purge_ready(
-                                              Ref, queue_filter(Queue));
-                                        {error, _} = Error -> Error
-                                    end
-                            end,
-                    case amqp_topo:queue_operation(Queue, St#st.tenant, self(),
-                                                   Generation, Purge) of
-                        {ok, Count} ->
-                            {noreply, reply_ok(Channel, 50, 31, NoWait,
-                                               <<Count:32>>, St)};
-                        {error, Reason} ->
-                            queue_operation_error(Channel, 50, 30, Queue, Reason, St)
-                    end
-            end
+            queue_purge(Channel, Queue, NoWait, Generation, St)
     end;
 handle_channel_method(Channel, 50, 40, Args, St) ->
     %% queue.delete
@@ -1212,6 +1191,32 @@ props_of(#broker_message{proto_meta = Meta} = Msg) ->
         _ -> headers_to_props(Msg#broker_message.headers)
     end.
 
+queue_purge(Channel, Queue, NoWait, Generation, St) ->
+    case acl_allowed(subscribe, queue_filter(Queue), St) of
+        false ->
+            broker_metrics:inc(authz_failures),
+            logger:warning("amqp purge not authorized queue=~p "
+                           "principal=~p", [Queue, St#st.principal]),
+            channel_error(Channel, 403, <<"ACCESS_REFUSED">>, 50, 30, St);
+        true ->
+            Purge = fun() ->
+                            case broker_subscription:ensure_queue(Queue, St#st.tenant) of
+                                {ok, Ref} ->
+                                    broker_subscription:purge_ready(
+                                      Ref, queue_filter(Queue));
+                                {error, _} = Error -> Error
+                            end
+                    end,
+            case amqp_topo:queue_operation(Queue, St#st.tenant, self(),
+                                           Generation, Purge) of
+                {ok, Count} ->
+                    {noreply, reply_ok(Channel, 50, 31, NoWait,
+                                       <<Count:32>>, St)};
+                {error, Reason} ->
+                    queue_operation_error(Channel, 50, 30, Queue, Reason, St)
+            end
+    end.
+
 %% RQ-09 (unblocked by RQ-01): claim one ready message off the queue. The
 %% membership is queue-owned and retained; do not call leave here, because one
 %% connection can have active consumers of the same queue on other channels.
@@ -1582,6 +1587,20 @@ cancel_queue_consumers(Queue, St) ->
                    (_Tag, _Consumer, ChAcc) -> ChAcc
                 end, Acc, Consumers)
       end, St, St#st.channels).
+
+-ifdef(TEST).
+purge_with_generation_for_test(Queue, Generation, Tenant) ->
+    St = #st{client_id = <<"ct.stale-purge">>, tenant = Tenant,
+              channels = #{1 => #ch{}}},
+    {noreply, _} = queue_purge(1, Queue, false, Generation, St),
+    ok.
+
+get_with_generation_for_test(Queue, Generation, Tenant, ClientId) ->
+    St = #st{client_id = ClientId, tenant = Tenant,
+              channels = #{1 => #ch{}}},
+    _ = basic_get(1, Queue, true, Generation, St),
+    ok.
+-endif.
 
 ensure_client(#st{client_id = undefined} = St) ->
     ClientId = <<"amqp-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,

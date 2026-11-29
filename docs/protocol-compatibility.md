@@ -436,7 +436,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 | 层 | 用例 |
 |---|---|
 | AMQP 帧/字段表（`amqp_codec_SUITE`） | 15 例（S5 时点 14 例；S6 追加 `properties_roundtrip_with_ce_headers`；2026-11-17 全类型字段表改造后全绿）：帧往返、半帧、错误帧尾、方法、shortstr/longstr、bits LSB-first、重复 bit、字段表、嵌套表、空表、content header |
-| AMQP 连接/通道（`amqp_conn_SUITE`） | **82 例（当前）**：S5 时点 14 例 + S7 凭据三例；2026-11-17 整改追加 14 例；S12-B 追加连接计数与准入闸门三例；随后补齐 backlog/basic.get/cancel/跨通道 claim/通道关闭重投与 ACL 发布订阅；2026-11-29 追加持久化 purge、队列租户隔离、删除/重建代际 fencing、`basic.get-ok` 严格线格式与故障回滚，以及 headers 路由、heartbeat 协商、缺失 exchange 404、recover requeue、拓扑标志、全局消费者生命周期、通道错误后禁止复活与 cancel 释放后端成员等回归，合计 82 |
+| AMQP 连接/通道（`amqp_conn_SUITE`） | **84 例（当前）**：S5 时点 14 例 + S7 凭据三例；2026-11-17 整改追加 14 例；S12-B 追加连接计数与准入闸门三例；随后补齐 backlog/basic.get/cancel/跨通道 claim/通道关闭重投与 ACL 发布订阅；2026-11-29 追加持久化 purge、队列租户隔离、删除/重建代际 fencing、`basic.get-ok` 严格线格式与故障回滚，以及 headers 路由、heartbeat 协商、缺失 exchange 404、recover requeue、拓扑标志、全局消费者生命周期、通道错误后禁止复活、cancel 释放后端成员与 purge/get handler 代际 fencing 等回归，合计 84 |
 | AMQP 拓扑/消费者注册表（`amqp_topo_SUITE`） | **41 例（当前）**：exchange/queue 声明与绑定、四类 exchange 路由、租户隔离、durable/exclusive/auto-delete/internal 等价性、if-unused/if-empty、全局消费者计数、exclusive consume、auto-delete、连接清理、原子 guarded 删除、删除通知 registration fencing、消费注册代际校验，以及队列 incarnation、独占 owner 复核、声明/后端创建串行化与失败回滚 |
 | 真实第三方客户端（`amqp_compat.py` + `amqp091-go`） | 17/17 PASS（见上；新增拓扑/生命周期 3 例待本次远端验证后更新） |
 

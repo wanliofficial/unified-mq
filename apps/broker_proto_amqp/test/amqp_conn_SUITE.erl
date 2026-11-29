@@ -72,6 +72,8 @@ all() ->
      queue_purge_empty_missing_and_no_wait,
      queue_purge_isolated_in_a_shared_partition,
      queue_purge_survives_departure_and_broker_restart,
+     queue_purge_handler_fences_a_recreated_queue,
+     basic_get_handler_fences_a_recreated_queue,
      basic_get_acks_only_its_cross_destination_scan,
      backlog_published_before_consume_is_delivered,
      start_declares_implemented_capabilities,
@@ -719,6 +721,48 @@ queue_purge_survives_departure_and_broker_restart(Config) ->
     {2, 1, _, C13} = recv_frame(C12b),
     {3, 1, <<"fresh">>, C14} = recv_frame(C13),
     close(ack(C14, 1, Tag)),
+    ok.
+
+queue_purge_handler_fences_a_recreated_queue(Config) ->
+    Queue = <<"ct.purge.stale-handler">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    {ok, #{generation := OldGeneration}} = amqp_topo:queue_info(Queue),
+    C2 = queue_delete(C1, 1, Queue),
+    {_, C3} = declare_queue(C2, 1, Queue),
+    C4 = publish(C3, 1, <<>>, Queue, <<"fresh">>),
+    C5 = wait_ready_count(C4, 1, Queue, 1, 100),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    Filter = queue_filter(Queue),
+    ?assertEqual({ok, 1}, broker_subscription:ready_count(Ref, Filter)),
+    ok = amqp_conn:purge_with_generation_for_test(Queue, OldGeneration, <<"t0">>),
+    ?assertEqual({ok, 1}, broker_subscription:ready_count(Ref, Filter)),
+    {ok, #{generation := NewGeneration}} = amqp_topo:queue_info(Queue),
+    ok = amqp_conn:purge_with_generation_for_test(Queue, NewGeneration, <<"t0">>),
+    ?assertEqual({ok, 0}, broker_subscription:ready_count(Ref, Filter)),
+    close(C5),
+    ok.
+
+basic_get_handler_fences_a_recreated_queue(Config) ->
+    Queue = <<"ct.get.stale-handler">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    {ok, #{generation := OldGeneration}} = amqp_topo:queue_info(Queue),
+    C2 = queue_delete(C1, 1, Queue),
+    {_, C3} = declare_queue(C2, 1, Queue),
+    C4 = publish(C3, 1, <<>>, Queue, <<"fresh">>),
+    C5 = wait_ready_count(C4, 1, Queue, 1, 100),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    Filter = queue_filter(Queue),
+    ?assertEqual({ok, 1}, broker_subscription:ready_count(Ref, Filter)),
+    ok = amqp_conn:get_with_generation_for_test(
+           Queue, OldGeneration, <<"t0">>, <<"ct.stale-get">>),
+    ?assertEqual({ok, 1}, broker_subscription:ready_count(Ref, Filter)),
+    {ok, #{generation := NewGeneration}} = amqp_topo:queue_info(Queue),
+    ok = amqp_conn:get_with_generation_for_test(
+           Queue, NewGeneration, <<"t0">>, <<"ct.current-get">>),
+    ?assertEqual({ok, 0}, broker_subscription:ready_count(Ref, Filter)),
+    close(C5),
     ok.
 
 basic_get_acks_only_its_cross_destination_scan(Config) ->
