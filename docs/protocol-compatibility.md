@@ -401,9 +401,9 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 
 - 握手：协议头 `AMQP 0 0 9 1` → `connection.start`（0/9 + server-properties + `PLAIN` + `en_US`）→ `start-ok` → `tune`（channel-max 2047、frame-max 131072、heartbeat 由服务端配置，默认 60）→ `tune-ok` → `open` → `open-ok`；`connection.close` → `close-ok`。heartbeat 按 0-9-1 规则协商：双方都提案 0 才关闭，双方均非零时取较小值，单方为 0 时采用非零值。
 - 通道：`channel.open`/`open-ok`、`channel.close`/`close-ok`（服务端错误以 `channel.close` 回复并关闭该通道，不影响连接）。
-- 交换机：`exchange.declare`/`delete`，类型 `direct` / `fanout` / `topic` / `headers`；声明等价性包含 durable/auto-delete/internal 标志，`delete(if-unused=true)` 在仍有绑定时返回 406；headers 按绑定参数 `x-match=all|any`（缺省 all）匹配消息 `headers` 字段，支持同 queue/routing-key 的多组绑定参数与精确 unbind；非法 `x-match` 返回通道 406。
+- 交换机：`exchange.declare`/`delete`，类型 `direct` / `fanout` / `topic` / `headers`；声明等价性包含 durable/auto-delete/internal 标志，`delete(if-unused=true)` 在仍有绑定时返回 406；headers 按绑定参数 `x-match=all|any`（缺省 all）匹配消息 `headers` 字段，支持同 queue/routing-key 的多组绑定参数与精确 unbind；非法 `x-match` 返回通道 406。auto-delete exchange 仅在曾有绑定且最后一次绑定被成功移除（unbind 或最后一个绑定队列删除）后删除；从未绑定、unbind 未命中或仍有其他绑定/参数集时保留。
 - 队列：`queue.declare`（含服务端生成名 `amq.gen-*`；`passive` 声明不存在队列返回 404）、`bind`/`unbind`、`purge`、`delete`。声明等价性包含 durable/exclusive/auto-delete；exclusive queue 属创建连接所有，连接退出即删除；auto-delete queue 在曾有消费者且最后一个全局消费者退出后删除；消费者注册表跨连接计数，exclusive consume 互斥，`queue.delete` 向其他连接发送 `basic.cancel`；`delete` 支持 if-unused/if-empty。队列拓扑记录声明者租户；跨租户 redeclare/access/delete 分别返回 tenant conflict / 403，发布 fanout 在落盘前预判全部目标队列，任一越权即整条拒绝。`queue.purge` 通过队列自有 cursor 持久化删除 ready 消息，保留未 ack 投递与 delivery-tag，不重排逻辑 offset；成功回复前 cursor 状态已落盘。
-- 发布/消费：`basic.publish`（方法 + content header + body 分帧；不存在的 exchange 在方法阶段返回通道 404；`mandatory` 不可路由时回 **`basic.return` 312 NO_ROUTE** + 原内容，`immediate` 回通道 540）、`basic.qos`（prefetch 限流）、`basic.consume`/`cancel`、`basic.deliver`、`basic.ack`/`nack`/`reject`（`requeue` 走 `release`，重新投递且 **redelivered=1**）、`basic.recover`（`requeue=true` 重投本通道全部未 ack 投递并置 redelivered=1；`false` 保留未 ack 状态）。
+- 发布/消费：`basic.publish`（方法 + content header + body 分帧；不存在的 exchange 在方法阶段返回通道 404；`mandatory` 不可路由时回 **`basic.return` 312 NO_ROUTE** + 原内容，`immediate` 回通道 540）、`basic.qos`（prefetch 限流）、`basic.consume`/`cancel`、`basic.deliver`、`basic.ack`/`nack`/`reject`（`requeue` 走 `release`，重新投递且 **redelivered=1**）、`basic.recover`（`requeue=true` 重投本通道全部未 ack 投递并置 redelivered=1；`false` 保留未 ack 状态）。`no-local=true` 按连接级 publisher 身份抑制本连接发布的消息，跨通道一致；被抑制的 offset 只对当前 claimant 排除、不占 claim 配额且不推进共享水位，其他连接仍可消费，`basic.get` 不受 no-local 限制。
 - publisher confirm（2026-11-17 整改）：`confirm.select` 回 `select-ok`；此后每条发布在 fsync 成功后回 `basic.ack`（tag 从 1 递增）、入库失败回 `basic.nack`；unroutable 的 mandatory 消息先 return 再 ack。
 - 事务：`tx.select/commit/rollback` **明确拒绝**（通道 540 NOT_IMPLEMENTED），不再静默丢弃（静默忽略 = 假装成功，违反 §4.2 对未实现方法的处理）。
 - basic properties（2026-11-17 整改）：发布侧全量属性（`content-type`、`content-encoding`、`delivery-mode`、`priority`、`correlation-id`、`reply-to`、`expiration`、`message-id`、`timestamp`、`type`、`user-id`、`app-id`、`headers`）经 `proto_meta` 的 `amqp_props` 保留，投递时原样写回 content header（RPC 的最低条件）。字段表支持全部 0-9-1 类型 `t b B s u I i l f d D S x A T F V`；未知类型字节按帧错误关闭连接（503），不再错位解析。
@@ -415,7 +415,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 **能力矩阵行**（追加进 §2 末尾）：
 
 ```
-| AMQP | 部分支持 | AMQP 0-9-1 子集：connection/channel 握手、`start-ok` 的 SASL/PLAIN 凭据（走统一身份表）+ capabilities 宣告、direct/fanout/topic/headers exchange 与 durable/internal/auto-delete 标志等价性、exchange if-unused、queue declare/bind/unbind/purge/delete 与 durable/exclusive/auto-delete 标志、跨连接消费者计数、consume exclusive、queue if-unused/if-empty 与删除取消通知、basic.qos/consume/cancel/publish/deliver/ack/nack/reject/recover/basic.get、**publisher confirm**、**mandatory→basic.return**、**basic properties 全量往返**、字段表全类型、prefetch 限流、多通道隔离、协议错误可见（540/503/406/404）、**ACL 与队列租户隔离**：发布在落盘前预判全部绑定队列，订阅/get/purge/delete 按声明者租户与 ACL 判定；purge 持久化队列 cursor 并保留在途投递 | 事务显式 540 拒绝（不假装支持）；exchange auto-delete 生命周期与 no-local consumer 尚未实现；拓扑瞬态（重启不保留 exchange/queue/binding）；`queue.delete` 不删除底层 WAL 记录（RQ-12）；redelivered 位连接内跟踪（跨连接不携带）；心跳按 0-9-1 规则协商，双方均为 0 时关闭检测；未配 `require_auth` 时匿名连接按部署默认租户运行 | apps/broker_proto_amqp/test/、test/protocol-compatibility/amqp/ |
+| AMQP | 部分支持 | AMQP 0-9-1 子集：connection/channel 握手、`start-ok` 的 SASL/PLAIN 凭据（走统一身份表）+ capabilities 宣告、direct/fanout/topic/headers exchange 与 durable/internal/auto-delete 生命周期、exchange if-unused、queue declare/bind/unbind/purge/delete 与 durable/exclusive/auto-delete 标志、跨连接消费者计数、consume exclusive、queue if-unused/if-empty 与删除取消通知、basic.qos/consume/cancel/publish/deliver/ack/nack/reject/recover/basic.get、**publisher confirm**、**mandatory→basic.return**、**basic properties 全量往返**、**no-local**、字段表全类型、prefetch 限流、多通道隔离、协议错误可见（540/503/406/404）、**ACL 与队列租户隔离**：发布在落盘前预判全部绑定队列，订阅/get/purge/delete 按声明者租户与 ACL 判定；purge 持久化队列 cursor 并保留在途投递 | 事务显式 540 拒绝（不假装支持）；拓扑瞬态（重启不保留 exchange/queue/binding）；`queue.delete` 不删除底层 WAL 记录（RQ-12）；redelivered 位连接内跟踪（跨连接不携带）；心跳按 0-9-1 规则协商，双方均为 0 时关闭检测；未配 `require_auth` 时匿名连接按部署默认租户运行 | apps/broker_proto_amqp/test/、test/protocol-compatibility/amqp/ |
 ```
 
 **已知限制（协议对端可观察，不是内部 TODO）**：
@@ -423,7 +423,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 1. **拓扑瞬态**：exchange/queue/binding 存在 `amqp_topo` 的 ETS 中，broker 重启即丢失；消息体本身仍 fsync 到 `broker_queue`。v1 不承诺 durable queue 的元数据恢复（重启后 exchange/queue 需重新声明）。
 2. **`queue.delete` 不删除底层 WAL 记录**（RQ-12）：删除会清理队列 cursor 与拓扑；同名队列重建后从 `earliest` 开始，旧记录仍可能被读取，需对新 cursor 执行 purge。
 3. **事务显式拒绝**：`tx.select/commit/rollback` 回通道 540 NOT_IMPLEMENTED——不静默忽略（那等于假装成功）。
-4. **拓扑与消费者标志仍有缺口**：queue auto-delete、internal exchange、exclusive queue、consume exclusive、if-unused/if-empty 与跨连接消费者计数已实现；exchange auto-delete 生命周期与 no-local consumer 尚未实现。
+4. **no-local 的持久化 publisher 身份不跨连接复用**：连接级 publisher 引用随消息元数据落盘，因此重启后同连接不可能存在；普通消费者与 `basic.get` 不受抑制。exchange auto-delete 已按最后绑定移除实现，但拓扑本身仍是瞬态结构（见限制 1）。
 5. **redelivered 位连接内跟踪**：nack(requeue)/recover/消费者掉线释放后的重投，本连接内 redelivered=1；换连接消费时无法携带（需要队列级投递计数，随 RQ-01/RQ-02 里程碑落地）。
 
 **真实第三方客户端证据**（Gate S5「真实第三方客户端集成测试，无自编客户端互测」）：
@@ -436,9 +436,9 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 | 层 | 用例 |
 |---|---|
 | AMQP 帧/字段表（`amqp_codec_SUITE`） | 15 例（S5 时点 14 例；S6 追加 `properties_roundtrip_with_ce_headers`；2026-11-17 全类型字段表改造后全绿）：帧往返、半帧、错误帧尾、方法、shortstr/longstr、bits LSB-first、重复 bit、字段表、嵌套表、空表、content header |
-| AMQP 连接/通道（`amqp_conn_SUITE`） | **84 例（当前）**：S5 时点 14 例 + S7 凭据三例；2026-11-17 整改追加 14 例；S12-B 追加连接计数与准入闸门三例；随后补齐 backlog/basic.get/cancel/跨通道 claim/通道关闭重投与 ACL 发布订阅；2026-11-29 追加持久化 purge、队列租户隔离、删除/重建代际 fencing、`basic.get-ok` 严格线格式与故障回滚，以及 headers 路由、heartbeat 协商、缺失 exchange 404、recover requeue、拓扑标志、全局消费者生命周期、通道错误后禁止复活、cancel 释放后端成员与 purge/get handler 代际 fencing 等回归，合计 84 |
-| AMQP 拓扑/消费者注册表（`amqp_topo_SUITE`） | **41 例（当前）**：exchange/queue 声明与绑定、四类 exchange 路由、租户隔离、durable/exclusive/auto-delete/internal 等价性、if-unused/if-empty、全局消费者计数、exclusive consume、auto-delete、连接清理、原子 guarded 删除、删除通知 registration fencing、消费注册代际校验，以及队列 incarnation、独占 owner 复核、声明/后端创建串行化与失败回滚 |
-| 真实第三方客户端（`amqp_compat.py` + `amqp091-go`） | 17/17 PASS（见上；新增拓扑/生命周期 3 例待本次远端验证后更新） |
+| AMQP 连接/通道（`amqp_conn_SUITE`） | **87 例（当前）**：S5 时点 14 例 + S7 凭据三例；2026-11-17 整改追加 14 例；S12-B 追加连接计数与准入闸门三例；随后补齐 backlog/basic.get/cancel/跨通道 claim/通道关闭重投与 ACL 发布订阅；2026-11-29 追加持久化 purge、队列租户隔离、删除/重建代际 fencing、`basic.get-ok` 严格线格式与故障回滚，以及 headers 路由、heartbeat 协商、缺失 exchange 404、recover requeue、拓扑标志、全局消费者生命周期、通道错误后禁止复活、cancel 释放后端成员、purge/get handler 代际 fencing、no-local 跨通道/跨连接与 basic.get 例外等回归，合计 87 |
+| AMQP 拓扑/消费者注册表（`amqp_topo_SUITE`） | **44 例（当前）**：exchange/queue 声明与绑定、四类 exchange 路由、租户隔离、durable/exclusive/auto-delete/internal 等价性、if-unused/if-empty、全局消费者计数、exclusive consume、auto-delete、连接清理、原子 guarded 删除、删除通知 registration fencing、消费注册代际校验、exchange auto-delete 最终解绑/剩余参数集/最后绑定队列删除，以及队列 incarnation、独占 owner 复核、声明/后端创建串行化与失败回滚 |
+| 真实第三方客户端（`amqp_compat.py` + `amqp091-go`） | 17/17 PASS（见上；另有拓扑/生命周期 3 例与 exchange auto-delete、no-local 2 例待本次远端验证后更新） |
 
 **实现期修复**（测试暴露的真实缺陷，已修）：
 
@@ -453,6 +453,7 @@ MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）�
 9. **`queue.purge` 不持久化**：旧实现仅 settle 内存 cursor，重启后 ready 消息复活。现按队列自有 cursor 记录逻辑 ACK 空洞，落盘后才回复；扫描/预检失败不改状态，非 RA 本地写失败回滚整个 cursor 快照，RA 模式保留已提交分区的进度。
 10. **队列跨租户与删除后旧代投递**：拓扑改为记录声明者租户并在发布前预判全部目标；consumer/delivery-tag 绑定队列 generation，删除/重建后旧代不能重新加入或确认新队列记录。
 11. **队列声明与并发生命周期竞态**：queue 声明/删除/purge/get-join 在 `amqp_topo` 串行器内复核存在性、incarnation、租户与独占 owner；声明与后端建组原子提交且只回滚本次新建拓扑，basic.get 同步校验后端 generation。通道因发布错误关闭后禁止重建，未打开的非零通道不再处理方法；`basic.cancel` 仅在无本地消费者和在途 delivery 引用时释放后端共享订阅成员。
+12. **no-local 与混合消费者投递**：发布消息写入连接级 publisher 标识；共享 claim 增加 claimant-local offset 排除，抑制消息归还共享池且不占配额/水位，其他连接仍可领取。投递携带实际选中的 consumer tag 与其 `no_ack`，避免同通道多个消费者混用确认模式；`basic.get` 不应用 no-local。exchange auto-delete 只在真实绑定移除后触发，避免从未绑定或 unbind 未命中时误删。
 
 ---
 

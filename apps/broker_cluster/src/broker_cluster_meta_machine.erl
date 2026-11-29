@@ -77,9 +77,15 @@ apply(#{index := Index}, Command, #{partitions := Ps} = State) ->
         {shared_claim, Sub, P, ClientId, Max, High, Blocked, PerConsumerMax} ->
             shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
                          undefined, State);
-        {shared_claim, Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, Gen} ->
+        {shared_claim, Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, Gen}
+          when is_integer(Gen) ->
             shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
-                         Gen, State);
+                         Gen, #{}, State);
+        {shared_claim, Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
+         Excluded, Gen} when is_map(Excluded),
+                             (Gen =:= undefined orelse is_integer(Gen)) ->
+            shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
+                         Gen, Excluded, State);
         {shared_ack, Sub, P, Offset, ClientId} ->
             shared_ack(Sub, P, Offset, ClientId, undefined, State);
         {shared_ack, Sub, P, Offset, ClientId, Gen} ->
@@ -218,11 +224,16 @@ replicas_of(P, Ps) ->
 %% scoped mutation, so a delayed command cannot repopulate a recreated queue.
 
 shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, Gen, State) ->
+    shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
+                 Gen, #{}, State).
+
+shared_claim(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, Gen,
+             Excluded, State) ->
     case shared_guard(Sub, Gen, State) of
         ok ->
             case scoped_consumer(Sub, ClientId, Gen, State) of
                 true -> shared_claim_row(Sub, P, ClientId, Max, High, Blocked,
-                                         PerConsumerMax, State);
+                                         PerConsumerMax, Excluded, State);
                 false -> {State, {error, {stale_consumer, Sub, ClientId}}, []}
             end;
         Error -> {State, Error, []}
@@ -236,7 +247,8 @@ scoped_consumer(Sub, ClientId, Gen, State) ->
         _ -> false
     end.
 
-shared_claim_row(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, State) ->
+shared_claim_row(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax,
+                 Excluded, State) ->
     As = maps:get(shared_assignments, State, #{}),
     Key = {Sub, P},
     %% No stored row yet: this is the first claim for this {Sub,P}. Seed an
@@ -246,7 +258,8 @@ shared_claim_row(Sub, P, ClientId, Max, High, Blocked, PerConsumerMax, State) ->
     %% offset past the log tail. `High' bounds the scan; it does not seed low.
     Row = maps:get(Key, As, broker_cursor:new_shared(1)),
     Window = application:get_env(broker_subscription, shared_state_max, 4096),
-    case broker_cursor:claim(Row, Max, High, ClientId, Window, Blocked, PerConsumerMax) of
+    case broker_cursor:claim(Row, Max, High, ClientId, Window, Blocked,
+                             PerConsumerMax, Excluded) of
         {ok, [], _} ->
             {State, {ok, []}, []};
         {ok, quota_hit, _} ->

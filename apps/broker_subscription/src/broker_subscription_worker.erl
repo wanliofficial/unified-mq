@@ -63,7 +63,7 @@
 
 -export([start_link/0,
          subscribe/3, subscribe/4, join/5, join/6, join/7, unsubscribe/2,
-         leave/2, ack/4, ack/5, claim/4, claim/5, release/4, release/5,
+         leave/2, ack/4, ack/5, claim/4, claim/5, claim/6, release/4, release/5,
          retry/4,
          ensure_queue/2, join_queue/3, delete_queue/2, queue_ref/2,
          generation/1,
@@ -152,8 +152,12 @@ claim(SubRef, PartitionId, Max, Consumer) ->
     gen_server:call(?MODULE, {claim, SubRef, PartitionId, Max, Consumer}).
 
 claim(SubRef, PartitionId, Max, Consumer, Generation) when is_integer(Generation) ->
-    gen_server:call(?MODULE, {claim, SubRef, PartitionId, Max, Consumer,
-                              Generation}).
+    claim(SubRef, PartitionId, Max, Consumer, Generation, #{}).
+
+claim(SubRef, PartitionId, Max, Consumer, Generation, Excluded)
+  when is_integer(Generation), is_map(Excluded) ->
+    gen_server:call(?MODULE,
+           {claim, SubRef, PartitionId, Max, Consumer, Generation, Excluded}).
 
 %% ADR-019 §19.5: the caller read back the page and some claimed offsets were not
 %% readable yet (the storage `High' watermark is a reservation, not a read
@@ -723,9 +727,10 @@ handle_call({ack, SubRef, PartitionId, Offset, Consumer}, _From, State) ->
     end;
 
 handle_call({claim, SubRef = {_Kind, _, _}, PartitionId, Max, Consumer,
-             Generation}, _From, State) when is_integer(Generation) ->
+             Generation, Excluded}, _From, State)
+  when is_integer(Generation), is_map(Excluded) ->
     case claim_member(SubRef, Consumer, Generation) of
-        true -> claim_current(SubRef, PartitionId, Max, Consumer, State);
+        true -> claim_current(SubRef, PartitionId, Max, Consumer, Excluded, State);
         false -> {reply, {error, {stale_consumer, SubRef, Consumer}}, State}
     end;
 handle_call({claim, SubRef = {_Kind, _, _}, PartitionId, Max, Consumer}, _From, State) ->
@@ -733,7 +738,7 @@ handle_call({claim, SubRef = {_Kind, _, _}, PartitionId, Max, Consumer}, _From, 
         [{_, #{queue_owned := true}}] ->
             {reply, {error, {generation_required, SubRef}}, State};
         _ ->
-            claim_current(SubRef, PartitionId, Max, Consumer, State)
+            claim_current(SubRef, PartitionId, Max, Consumer, #{}, State)
     end;
 
 handle_call({release, SubRef = {_Kind, _, _}, PartitionId, Offsets, Consumer,
@@ -844,7 +849,7 @@ consumers_of(SubRef) ->
         _ -> []
     end.
 
-claim_current(SubRef, PartitionId, Max, Consumer, State) ->
+claim_current(SubRef, PartitionId, Max, Consumer, Excluded, State) ->
     case ets:lookup(?CURSORS, {SubRef, PartitionId}) of
         [] ->
             {reply, {error, {no_cursor_for_partition, SubRef, PartitionId}}, State};
@@ -854,9 +859,11 @@ claim_current(SubRef, PartitionId, Max, Consumer, State) ->
             #{shared_state_max := Limit} = State,
             case cluster_flag() of
                 false ->
-                    claim_local(SubRef, PartitionId, Max, Consumer, Row, Limit, State);
+                    claim_local(SubRef, PartitionId, Max, Consumer, Excluded,
+                                Row, Limit, State);
                 true ->
-                    claim_via_ra(SubRef, PartitionId, Max, Consumer, Row, Limit, State)
+                    claim_via_ra(SubRef, PartitionId, Max, Consumer, Excluded,
+                                 Row, Limit, State)
             end
     end.
 
@@ -1122,13 +1129,13 @@ purge_partition(SubRef, P, Ready, Other, State) ->
 %% the decision through the ra metadata group and mirrors the committed row back.
 
 %% Flag off (default): the pre-MQ-15 worker-local grab-next-free claim, verbatim.
-claim_local(SubRef, PartitionId, Max, Consumer, Row, Limit, State) ->
+claim_local(SubRef, PartitionId, Max, Consumer, Excluded, Row, Limit, State) ->
     case broker_queue:watermarks(PartitionId) of
         {ok, _Committed, High} ->
             Blocked = broker_cursor:blocked(Row, now_ms(), High),
             PerConsumerMax = shared_per_consumer_quota(SubRef, Limit),
             case broker_cursor:claim(Row, Max, High, Consumer, Limit,
-                                     Blocked, PerConsumerMax) of
+                                     Blocked, PerConsumerMax, Excluded) of
                 {ok, [], _Row1} ->
                     %% The tail: not an error, and not a claim either.
                     {reply, {ok, []}, State};
@@ -1155,13 +1162,13 @@ claim_local(SubRef, PartitionId, Max, Consumer, Row, Limit, State) ->
 %% `?CURSORS' row becomes a read-only mirror of the committed table; the `Blocked'
 %% set is computed from that mirror as in the local path (it carries the global
 %% `assigned' after the previous `update_shared_mirror').
-claim_via_ra(SubRef, PartitionId, Max, Consumer, Row, Limit, State) ->
+claim_via_ra(SubRef, PartitionId, Max, Consumer, Excluded, Row, Limit, State) ->
     case broker_queue:watermarks(PartitionId) of
         {ok, _Committed, High} ->
             Blocked = broker_cursor:blocked(Row, now_ms(), High),
             PerConsumerMax = shared_per_consumer_quota(SubRef, Limit),
             case shared_claim(SubRef, PartitionId, Consumer,
-                              Max, High, Blocked, PerConsumerMax) of
+                              Max, High, Blocked, PerConsumerMax, Excluded) of
                 {ok, Offsets} when is_list(Offsets) ->
                     update_shared_mirror(SubRef, PartitionId),
                     broker_metrics:inc(shared_claims),
@@ -1787,12 +1794,15 @@ claim_member(SubRef, Consumer, Generation) ->
         _ -> false
     end.
 
-shared_claim(SubRef, P, ClientId, Max, High, Blocked, PerConsumerMax) ->
+shared_claim(SubRef, P, ClientId, Max, High, Blocked, PerConsumerMax, Excluded) ->
     case queue_generation(SubRef) of
-        undefined -> broker_cluster:shared_claim(SubRef, P, ClientId, Max, High,
-                                                 Blocked, PerConsumerMax);
-        Gen -> broker_cluster:shared_claim(SubRef, P, ClientId, Max, High,
-                                           Blocked, PerConsumerMax, Gen)
+        undefined ->
+            broker_cluster:shared_claim(SubRef, P, ClientId, Max, High,
+                                        Blocked, PerConsumerMax, Excluded,
+                                        undefined);
+        Gen ->
+            broker_cluster:shared_claim(SubRef, P, ClientId, Max, High,
+                                        Blocked, PerConsumerMax, Excluded, Gen)
     end.
 
 shared_ack(SubRef, P, Offset, ClientId) ->

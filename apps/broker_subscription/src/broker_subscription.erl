@@ -45,7 +45,7 @@
 -export([subscribe/3, subscribe/4, join/5, join/6, join/7, unsubscribe/2, leave/2,
          ensure_queue/2, join_queue/3, delete_queue/2, queue_ref/2,
          purge_ready/2, ready_count/2,
-         ack/4, ack/5, claim/4, claim/5, release/4, release/5, retry/4,
+         ack/4, ack/5, claim/4, claim/5, claim/6, release/4, release/5, retry/4,
          inflight/2, attach/3, detach/2, dispatch/2, dispatch_qos0/1]).
 -export([subscriptions/1, cursor/2, session/1, role/2, generation/1]).
 
@@ -220,6 +220,10 @@ claim(SubRef, PartitionId, Max, Consumer) ->
 claim(SubRef, PartitionId, Max, Consumer, Generation) ->
     broker_subscription_worker:claim(SubRef, PartitionId, Max, Consumer,
                                      Generation).
+
+claim(SubRef, PartitionId, Max, Consumer, Generation, Excluded) ->
+    broker_subscription_worker:claim(SubRef, PartitionId, Max, Consumer,
+                                     Generation, Excluded).
 
 %% @doc Hand claimed offsets back to the pool (ADR-019 §19.5). The pull loop
 %% calls this when the page it read does not contain everything the claim named

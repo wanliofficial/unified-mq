@@ -61,6 +61,8 @@ func main() {
 		{"amqp-topology-flags", topologyFlags},
 		{"amqp-exclusive-topology", exclusiveTopology},
 		{"amqp-delete-cancels-consumer", queueDeleteCancelsConsumer},
+		{"amqp-exchange-auto-delete", exchangeAutoDelete},
+		{"amqp-no-local", noLocal},
 	}
 	pass, fail := 0, 0
 	for _, c := range cases {
@@ -996,6 +998,95 @@ func queueDeleteCancelsConsumer() (string, error) {
 		return "", err
 	}
 	return `{"basic_cancel":true,"consumer_channel":"open"}`, nil
+}
+
+func exchangeAutoDelete() (string, error) {
+	return withConn(func(conn *amqp.Connection, ch *amqp.Channel) (string, error) {
+		const exchange = "compat.auto.exchange"
+		const queue = "compat.auto.queue"
+		if err := ch.ExchangeDeclare(exchange, "direct", false, true, false, false, nil); err != nil {
+			return "", fmt.Errorf("declare auto-delete exchange: %w", err)
+		}
+		defer ch.QueueDelete(queue, false, false, false)
+		if err := declareQueue(ch, queue); err != nil {
+			return "", fmt.Errorf("queue: %w", err)
+		}
+		if err := ch.QueueBind(queue, "key", exchange, false, nil); err != nil {
+			return "", fmt.Errorf("bind: %w", err)
+		}
+		if err := ch.QueueUnbind(queue, "key", exchange, nil); err != nil {
+			return "", fmt.Errorf("unbind: %w", err)
+		}
+		check, err := conn.Channel()
+		if err != nil {
+			return "", err
+		}
+		defer check.Close()
+		if err := check.ExchangeDeclarePassive(exchange, "direct", false, true, false, false, nil); err == nil {
+			return "", errors.New("auto-delete exchange survived its final unbind")
+		} else {
+			var ae *amqp.Error
+			if !errors.As(err, &ae) || ae.Code != 404 {
+				return "", fmt.Errorf("passive declare: %w", err)
+			}
+		}
+		return `{"final_unbind":"deleted","passive":"404"}`, nil
+	})
+}
+
+func noLocal() (string, error) {
+	selfConn, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer selfConn.Close()
+	otherConn, err := dial()
+	if err != nil {
+		return "", err
+	}
+	defer otherConn.Close()
+	selfCh, err := selfConn.Channel()
+	if err != nil {
+		return "", err
+	}
+	defer selfCh.Close()
+	otherCh, err := otherConn.Channel()
+	if err != nil {
+		return "", err
+	}
+	defer otherCh.Close()
+	const queue = "compat.no.local"
+	defer selfCh.QueueDelete(queue, false, false, false)
+	if err := declareQueue(selfCh, queue); err != nil {
+		return "", fmt.Errorf("queue: %w", err)
+	}
+	selfMsgs, err := selfCh.Consume(queue, "self", true, false, true, false, nil)
+	if err != nil {
+		return "", fmt.Errorf("no-local consume: %w", err)
+	}
+	otherMsgs, err := otherCh.Consume(queue, "other", false, false, false, false, nil)
+	if err != nil {
+		return "", fmt.Errorf("other consume: %w", err)
+	}
+	for _, body := range []string{"own-1", "own-2"} {
+		if err := publish(selfCh, "", queue, body); err != nil {
+			return "", fmt.Errorf("publish %s: %w", body, err)
+		}
+		delivery, err := recvOne(otherMsgs, 5*time.Second)
+		if err != nil {
+			return "", fmt.Errorf("receive %s: %w", body, err)
+		}
+		if string(delivery.Body) != body || delivery.Redelivered {
+			return "", fmt.Errorf("delivery body=%q redelivered=%v", delivery.Body, delivery.Redelivered)
+		}
+		if err := delivery.Ack(false); err != nil {
+			return "", fmt.Errorf("ack %s: %w", body, err)
+		}
+		if err := expectNoDelivery(selfMsgs, 150*time.Millisecond, body); err != nil {
+			return "", err
+		}
+	}
+	return `{"same_connection":"suppressed","other_connection":"delivered","redelivered":false}`, nil
 }
 
 func waitQueueAbsent(conn *amqp.Connection, name string) error {

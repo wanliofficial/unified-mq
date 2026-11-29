@@ -68,6 +68,8 @@
     buffer = <<>> :: binary(),
     phase = start :: start | tune | open | ready,
     client_id :: binary() | undefined,
+    publisher = undefined :: term(),
+    no_local_excluded = #{} :: #{{non_neg_integer(), term(), non_neg_integer(), binary()} => map()},
     tenant = <<"t0">> :: binary(),
     principal = undefined :: binary() | undefined,
     frame_max = ?FRAME_MAX :: pos_integer(),
@@ -154,7 +156,8 @@ handle_info({amqp_queue_deleted, Channel, Tag, Registration}, St) ->
                        registration := Registration}} ->
                     Ch1 = Ch#ch{consumers = maps:remove(Tag, Ch#ch.consumers)},
                     Args = <<(amqp_codec:encode_shortstr(Tag))/binary, 0:8>>,
-                    St1 = St#st{channels = (St#st.channels)#{Channel => Ch1},
+                    St0 = clear_no_local(Channel, Tag, St),
+                    St1 = St0#st{channels = (St0#st.channels)#{Channel => Ch1},
                                 deleted_refs = (St#st.deleted_refs)#{Queue => Generation}},
                     {noreply, send_method(Channel, 60, 31, Args, St1)};
                 error ->
@@ -586,7 +589,8 @@ handle_channel_method(Channel, 60, 30, Args, St) ->
             %% Do not unconditionally call `broker_subscription:leave/2': the
             %% group is keyed by (queue, client), so other consumer tags and
             %% in-flight deliveries on this connection can still need the SubRef.
-            St1 = put_ch(Channel, Ch#ch{consumers = Consumers}, St),
+            St1 = clear_no_local(Channel, Tag,
+                                 put_ch(Channel, Ch#ch{consumers = Consumers}, St)),
             ok = amqp_topo:unregister_consumer(self(), Channel, Tag),
             maybe_leave_subscription(Ref, St1),
             {noreply, reply_ok(Channel, 60, 31, NoWait, amqp_codec:encode_shortstr(Tag), St1)};
@@ -886,7 +890,8 @@ publish_to_queue(Channel, Queue, Exchange, RK, Body, Headers, Props, St) ->
     Destination = queue_filter(Queue),
     Meta0 = #{<<"amqp">> => #{<<"exchange">> => Exchange,
                               <<"routing_key">> => RK,
-                              <<"queue">> => Queue}},
+                              <<"queue">> => Queue,
+                              <<"publisher">> => St#st.publisher}},
     %% RQ-03: the full basic-property map travels in `proto_meta', so a
     %% consumer reads back what the publisher sent (RPC needs this).
     Meta = case Props of
@@ -996,7 +1001,16 @@ consumer_current(Ref, Generation) ->
 
 retire_consumer(Channel, Tag, St) ->
     Ch = ch(Channel, St),
-    put_ch(Channel, Ch#ch{consumers = maps:remove(Tag, Ch#ch.consumers)}, St).
+    clear_no_local(Channel, Tag,
+                   put_ch(Channel, Ch#ch{consumers = maps:remove(Tag, Ch#ch.consumers)}, St)).
+
+clear_no_local(Channel, Tag, St) ->
+    Remaining = maps:filter(
+                  fun(Key, _) ->
+                          not (element(1, Key) =:= Channel andalso
+                               element(4, Key) =:= Tag)
+                  end, St#st.no_local_excluded),
+    St#st{no_local_excluded = Remaining}.
 
 %% basic.get must not re-join a replacement queue through a stale consumer on
 %% any channel. Retire every stale registration for this queue; a live one may
@@ -1041,22 +1055,24 @@ pull_consumer(Channel, Tag, #{ref := Ref, no_ack := NoAck, queue := Queue} = Con
               fun(P, Acc) ->
                       case room(Channel, NoAck, Acc) of
                           0 -> Acc;
-                          Max -> pull_partition(Channel, Ref, Queue, NoAck, Max, P,
-                                                Generation, Acc)
+                          Max -> pull_partition(Channel, Tag, Ref, Queue, Consumer,
+                                                Max, P, Generation, Acc)
                       end
               end, St, broker_queue:partition_ids());
         false ->
-            %% The queue was deleted/recreated elsewhere. Never let this old
-            %% registration join or claim through the replacement generation.
             retire_consumer(Channel, Tag, St)
     end.
 
 %% Legacy non-queue subscriptions have no generation and keep their original
 %% API. The worker still rejects generationless claims for queue-owned refs.
-subscription_claim(Ref, P, Max, Client, undefined) ->
+subscription_claim(Ref, P, Max, Client, Generation) ->
+    subscription_claim(Ref, P, Max, Client, Generation, #{}).
+
+subscription_claim(Ref, P, Max, Client, undefined, _Excluded) ->
     broker_subscription:claim(Ref, P, Max, Client);
-subscription_claim(Ref, P, Max, Client, Generation) when is_integer(Generation) ->
-    broker_subscription:claim(Ref, P, Max, Client, Generation).
+subscription_claim(Ref, P, Max, Client, Generation, Excluded)
+  when is_integer(Generation) ->
+    broker_subscription:claim(Ref, P, Max, Client, Generation, Excluded).
 
 subscription_ack(Ref, P, O, Client, undefined) ->
     broker_subscription:ack(Ref, P, O, Client);
@@ -1079,10 +1095,11 @@ room(_Channel, true, _St) ->
         N -> max(0, N - maps:size(Ch#ch.deliveries))
     end.
 
-pull_partition(Channel, Ref, Queue, NoAck, Max, P, Generation, St) ->
-    try subscription_claim(Ref, P, Max, St#st.client_id, Generation) of
+pull_partition(Channel, Tag, Ref, Queue, Consumer, Max, P, Generation, St) ->
+    {St0, Excluded} = claim_exclusions(Channel, Ref, P, Tag, Consumer, St),
+    try subscription_claim(Ref, P, Max, St0#st.client_id, Generation, Excluded) of
         {ok, []} ->
-            St;
+            St0;
         {ok, Offsets} ->
             {Read, Missing} = read_offsets(P, Offsets),
             Expected = queue_filter(Queue),
@@ -1091,23 +1108,19 @@ pull_partition(Channel, Ref, Queue, NoAck, Max, P, Generation, St) ->
                             case Msg#broker_message.destination =:= Expected andalso
                                  Msg#broker_message.tenant_id =:= St#st.tenant of
                                 true ->
-                                    deliver(Channel, Ref, Queue, NoAck, P, O, Msg,
+                                    deliver(Channel, Tag, Ref, Consumer, P, O, Msg,
                                             Generation, Acc);
                                 false ->
-                                    %% Another AMQP queue's message landed in the
-                                    %% same partition. A shared cursor scans the
-                                    %% whole partition, so consume the offset for
-                                    %% this group without delivering it.
                                     _ = try
                                         subscription_ack(Ref, P, O,
-                                                         St#st.client_id,
+                                                         Acc#st.client_id,
                                                          Generation)
                                     catch
                                         _:_ -> ok
                                     end,
                                     Acc
                             end
-                    end, St, Read),
+                    end, St0, Read),
             case Missing of
                 [] -> ok;
                 _ -> _ = try
@@ -1119,9 +1132,19 @@ pull_partition(Channel, Ref, Queue, NoAck, Max, P, Generation, St) ->
             end,
             St1;
         _ ->
-            St
+            St0
     catch
-        _:_ -> St
+        _:_ -> St0
+    end.
+
+claim_exclusions(Channel, Ref, P, Tag, #{no_local := NoLocal}, St) ->
+    Key = {Channel, Ref, P, Tag},
+    case NoLocal of
+        true ->
+            {St, maps:get(Key, St#st.no_local_excluded, #{})};
+        false ->
+            {St#st{no_local_excluded = maps:remove(Key, St#st.no_local_excluded)},
+             #{}}
     end.
 
 %% Ascending offset order, both lists: the claim comes back sorted, and the
@@ -1140,25 +1163,24 @@ read_offsets(P, Offsets) ->
                         end, {[], []}, lists:sort(Offsets)),
     {lists:reverse(Read), lists:reverse(Missing)}.
 
-deliver(Channel, Ref, _Queue, NoAck, P, O, Msg, Generation, St) ->
-    Ch = ch(Channel, St),
-    Tag = Ch#ch.next_tag,
-    Consumers = [T || {T, #{ref := R} = C} <- maps:to_list(Ch#ch.consumers),
-                      R =:= Ref,
-                      maps:get(generation, C, undefined) =:= Generation],
-    case Consumers of
-        [] ->
+deliver(Channel, ConsumerTag, Ref, #{no_ack := NoAck, no_local := NoLocal},
+        P, O, Msg, Generation, St) ->
+    case NoLocal andalso published_here(Msg, St) of
+        true ->
             _ = try
                 subscription_release(Ref, P, [O], St#st.client_id, Generation)
             catch
                 _:_ -> ok
             end,
-            mark_redelivered(P, O, St);
-        [ConsumerTag | _] ->
+            Key = {Channel, Ref, P, ConsumerTag},
+            Excluded = maps:get(Key, St#st.no_local_excluded, #{}),
+            St#st{no_local_excluded =
+                       (St#st.no_local_excluded)#{Key => Excluded#{O => true}}};
+        false ->
+            Ch = ch(Channel, St),
+            Tag = Ch#ch.next_tag,
             #{<<"amqp">> := #{<<"exchange">> := Exchange,
                               <<"routing_key">> := RK}} = Msg#broker_message.proto_meta,
-            %% RQ-11: a position this connection already delivered once and
-            %% released unacked is redelivered=1; first delivery stays 0.
             Redelivered = maps:is_key({P, O}, St#st.redelivered),
             DeliverArgs = <<(amqp_codec:encode_shortstr(ConsumerTag))/binary,
                             Tag:64, (bitval(Redelivered)):8,
@@ -1182,6 +1204,13 @@ deliver(Channel, Ref, _Queue, NoAck, P, O, Msg, Generation, St) ->
                     put_ch(Channel, Ch1, St2)
             end
     end.
+
+published_here(#broker_message{proto_meta = Meta}, #st{publisher = Publisher})
+  when Publisher =/= undefined ->
+    AMQP = maps:get(<<"amqp">>, Meta, #{}),
+    maps:get(<<"publisher">>, AMQP, undefined) =:= Publisher;
+published_here(_Msg, _St) ->
+    false.
 
 %% RQ-03: a message published over AMQP carries its original basic properties
 %% in `proto_meta'; anything else falls back to the header map.
@@ -1527,7 +1556,10 @@ put_ch(Channel, Ch, St) ->
     St#st{channels = (St#st.channels)#{Channel => Ch}}.
 
 drop_channel(Channel, St) ->
-    St#st{channels = maps:remove(Channel, St#st.channels)}.
+    Remaining = maps:filter(fun(Key, _) -> element(1, Key) =/= Channel end,
+                            St#st.no_local_excluded),
+    St#st{channels = maps:remove(Channel, St#st.channels),
+          no_local_excluded = Remaining}.
 
 %% @doc Retire one channel: return the messages it never acked to the pool, then
 %% forget its consumer registrations. A channel nobody will ack is a dead
@@ -1579,8 +1611,9 @@ cancel_queue_consumers(Queue, St) ->
                 fun(Tag, #{queue := Q, generation := Generation}, ChAcc) when Q =:= Queue ->
                         Args = <<(amqp_codec:encode_shortstr(Tag))/binary, 0:8>>,
                         Ch1 = ch(Channel, ChAcc),
-                        ChAcc1 = ChAcc#st{deleted_refs =
-                                              (ChAcc#st.deleted_refs)#{Q => Generation}},
+                        ChAcc1 = clear_no_local(Channel, Tag,
+                                                ChAcc#st{deleted_refs =
+                                                             (ChAcc#st.deleted_refs)#{Q => Generation}}),
                         put_ch(Channel, Ch1#ch{consumers = maps:remove(Tag,
                                                                         Consumers)},
                                send_method(Channel, 60, 31, Args, ChAcc1));
@@ -1605,7 +1638,7 @@ get_with_generation_for_test(Queue, Generation, Tenant, ClientId) ->
 ensure_client(#st{client_id = undefined} = St) ->
     ClientId = <<"amqp-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
     {ok, _Prev} = broker_subscription:attach(ClientId, self(), false),
-    St#st{client_id = ClientId};
+    St#st{client_id = ClientId, publisher = make_ref()};
 ensure_client(St) ->
     St.
 

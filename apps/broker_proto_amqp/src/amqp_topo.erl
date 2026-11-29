@@ -257,7 +257,12 @@ handle_call({unbind, Exchange, Queue, RK, Args}, _From, St) ->
         [{_, Bindings}] ->
             Remaining = lists:delete(Args, Bindings),
             case Remaining of
-                [] -> ets:delete(?TAB, Key);
+                [] ->
+                    ets:delete(?TAB, Key),
+                    case Remaining =/= Bindings of
+                        true -> maybe_auto_delete_exchanges([Exchange]);
+                        false -> ok
+                    end;
                 _ -> true = ets:insert(?TAB, {Key, Remaining})
             end;
         [] -> ok
@@ -493,11 +498,26 @@ existing_tenant(Name) ->
 exchange_in_use(Name) ->
     [] =/= [K || {{binding, E, _, _}, _} = K <- ets:tab2list(?TAB), E =:= Name].
 
+maybe_auto_delete_exchanges(Names) ->
+    lists:foreach(
+      fun(Name) ->
+              case ets:lookup(?TAB, {exchange, Name}) of
+                  [{_, #{auto_delete := true}}] ->
+                      case exchange_in_use(Name) of
+                          false -> ets:delete(?TAB, {exchange, Name});
+                          true -> ok
+                      end;
+                  _ -> ok
+              end
+      end, lists:usort(Names)).
+
 remove_queue(Name, Notify) ->
     Consumers = queue_consumers_local(Name),
+    Exchanges = [E || {{binding, E, Q, _}, _} <- ets:tab2list(?TAB), Q =:= Name],
     _ = ets:delete(?TAB, {queue, Name}),
     _ = [ets:delete(?TAB, Key) || {{binding, _, Q, _} = Key, _}
                                      <- ets:tab2list(?TAB), Q =:= Name],
+    maybe_auto_delete_exchanges(Exchanges),
     lists:foreach(
       fun(#{owner := Owner, channel := Channel, tag := Tag,
             registration := Registration}) ->

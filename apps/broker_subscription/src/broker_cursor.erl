@@ -23,7 +23,7 @@
 
 -export([new_plain/2, new_shared/1,
          advance_plain/2, ack_shared/3, grow/2,
-         claim/5, claim/6, claim/7, release/2, release_offset/2, rollback/3, settle/2,
+         claim/5, claim/6, claim/7, claim/8, release/2, release_offset/2, rollback/3, settle/2,
          retry/5, attempts/2, backoff/3, due/3, blocked/3,
          ready_count/2, purge_ready/4,
          retries/1, pause/2,
@@ -117,7 +117,7 @@ claim(Row, _Max, _High, _Consumer, Limit, _Blocked) when Limit =< 0 ->
     {ok, [], Row};
 claim(Row, Max, High, Consumer, Limit, Blocked) ->
     %% Legacy 6-arity entry point: no per-consumer cap (MQ-11 disabled).
-    do_claim(Row, Max, High, Consumer, Limit, Blocked, 0).
+    claim(Row, Max, High, Consumer, Limit, Blocked, 0, #{}).
 
 %% @doc How many offsets in `Assigned' are held by `Consumer'. The `assigned'
 %% map is `Offset => Consumer', so this is a linear scan of the live entries --
@@ -145,16 +145,16 @@ count_consumer(Assigned, Consumer) ->
             map(), non_neg_integer()) ->
           {ok, [offset()], row()} | {ok, quota_hit, row()} | {error, overflow}.
 claim(Row, Max, High, Consumer, Limit, Blocked, PerConsumerMax) ->
-    do_claim(Row, Max, High, Consumer, Limit, Blocked, PerConsumerMax).
+    claim(Row, Max, High, Consumer, Limit, Blocked, PerConsumerMax, #{}).
 
-do_claim(Row, Max, _High, _Consumer, _Limit, _Blocked, _PerConsumerMax)
+claim(Row, Max, _High, _Consumer, _Limit, _Blocked, _PerConsumerMax, _Excluded)
   when Max =< 0 ->
     {ok, [], Row};
-do_claim(Row, _Max, _High, _Consumer, Limit, _Blocked, _PerConsumerMax)
+claim(Row, _Max, _High, _Consumer, Limit, _Blocked, _PerConsumerMax, _Excluded)
   when Limit =< 0 ->
     {ok, [], Row};
-do_claim(#{kind := shared, low := Low} = Row, Max, High, Consumer, Limit,
-         Blocked, PerConsumerMax) ->
+claim(#{kind := shared, low := Low} = Row, Max, High, Consumer, Limit,
+      Blocked, PerConsumerMax, Excluded) ->
     Acked = maps:get(acked, Row, #{}),
     Assigned = maps:get(assigned, Row, #{}),
     Retries = maps:get(retries, Row, #{}),
@@ -166,34 +166,30 @@ do_claim(#{kind := shared, low := Low} = Row, Max, High, Consumer, Limit,
                 end,
     if
         GroupRoom =< 0 ->
-            %% The window as a whole is exhausted: every consumer is blocked.
             {error, overflow};
         QuotaRoom =< 0 ->
-            %% This consumer hit its own share but the group still has room.
-            %% The worker counts it as a quota hit (not a window full).
             {ok, quota_hit, Row};
         true ->
             Take = erlang:min(Max, erlang:min(GroupRoom, QuotaRoom)),
             {Offsets, New} = scan(Low, Take, High, Acked, Assigned, Blocked,
-                                  Consumer, []),
+                                  Excluded, Consumer, []),
             {ok, lists:reverse(Offsets), Row#{assigned := New}}
     end.
 
-scan(_Next, 0, _High, _Acked, Assigned, _Blocked, _Consumer, Acc) ->
+scan(_Next, 0, _High, _Acked, Assigned, _Blocked, _Excluded, _Consumer, Acc) ->
     {Acc, Assigned};
-scan(Next, _Left, High, _Acked, Assigned, _Blocked, _Consumer, Acc)
+scan(Next, _Left, High, _Acked, Assigned, _Blocked, _Excluded, _Consumer, Acc)
   when Next >= High ->
-    %% The tail. Handing out an offset the log does not have yet would create an
-    %% assignment that can never be acked, pinning `low' forever (ADR-019 §19.1).
     {Acc, Assigned};
-scan(Next, Left, High, Acked, Assigned, Blocked, Consumer, Acc) ->
+scan(Next, Left, High, Acked, Assigned, Blocked, Excluded, Consumer, Acc) ->
     case maps:is_key(Next, Acked) orelse maps:is_key(Next, Assigned)
-        orelse maps:is_key(Next, Blocked) of
+        orelse maps:is_key(Next, Blocked) orelse maps:is_key(Next, Excluded) of
         true ->
-            scan(Next + 1, Left, High, Acked, Assigned, Blocked, Consumer, Acc);
+            scan(Next + 1, Left, High, Acked, Assigned, Blocked, Excluded,
+                 Consumer, Acc);
         false ->
             scan(Next + 1, Left - 1, High, Acked, Assigned#{Next => Consumer},
-                 Blocked, Consumer, [Next | Acc])
+                 Blocked, Excluded, Consumer, [Next | Acc])
     end.
 
 %% @doc Turn one ack into either a move of the contiguous prefix or a buffered

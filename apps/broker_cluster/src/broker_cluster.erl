@@ -13,7 +13,8 @@
 -export([assign/4, migrate/4, finish_migration/2, remove/1, claim/3,
          set_session_partition_count/1]).
 %% MQ-15: shared assignment ra commands (the cross-node allocation truth).
--export([shared_claim/7, shared_claim/8, shared_ack/4, shared_ack/5,
+-export([shared_claim/7, shared_claim/8, shared_claim/9,
+         shared_ack/4, shared_ack/5,
          shared_release/3, shared_release/4, shared_release_node/1,
          shared_reclaim/5, shared_reclaim/6, shared_join/3, shared_join/4,
          shared_leave/2, shared_leave/3, shared_leave_many/2,
@@ -103,6 +104,13 @@ shared_claim(Sub, Partition, ClientId, Max, High, Blocked, PerConsumerMax, Gen)
   when is_integer(Partition), is_integer(Gen) ->
     command({shared_claim, Sub, Partition, ClientId, Max, High, Blocked,
              PerConsumerMax, Gen}).
+
+shared_claim(Sub, Partition, ClientId, Max, High, Blocked, PerConsumerMax,
+             Excluded, Gen)
+  when is_integer(Partition), is_map(Excluded),
+       (Gen =:= undefined orelse is_integer(Gen)) ->
+    command({shared_claim, Sub, Partition, ClientId, Max, High, Blocked,
+             PerConsumerMax, Excluded, Gen}).
 
 -spec shared_ack(term(), non_neg_integer(), offset(), binary()) ->
           {ok, non_neg_integer()} | {error, term()}.

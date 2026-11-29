@@ -58,6 +58,7 @@ all() ->
      the_memory_backend_works_through_the_same_api,
      %% ADR-019 §19.1/§19.2: the pure row algebra, no application booted.
      shared_claim_is_disjoint_across_members,
+     shared_claim_exclusions_are_claimant_local,
      claim_does_not_move_low,
      ack_out_of_order_does_not_promote_low,
      filling_the_hole_promotes_low_once,
@@ -661,6 +662,19 @@ shared_claim_is_disjoint_across_members(_Config) ->
     %% D-4: the two pages do not intersect -- the whole point of claiming in the
     %% worker instead of letting every member read from `min(cursor)'.
     [] = [O || O <- A, lists:member(O, B)],
+    ok.
+
+shared_claim_exclusions_are_claimant_local(_Config) ->
+    Row0 = broker_cursor:new_shared(1),
+    {ok, [2, 4, 5], Row1} =
+        broker_cursor:claim(Row0, 3, 6, <<"a">>, 4096,
+                            #{}, 0, #{1 => true, 3 => true}),
+    {ok, [1, 3], Row2} =
+        broker_cursor:claim(Row1, 2, 6, <<"b">>, 4096),
+    1 = broker_cursor:next_read(Row2),
+    0 = broker_cursor:committed(Row2),
+    #{assigned := Assigned} = Row2,
+    false = maps:is_key(6, Assigned),
     ok.
 
 claim_does_not_move_low(_Config) ->

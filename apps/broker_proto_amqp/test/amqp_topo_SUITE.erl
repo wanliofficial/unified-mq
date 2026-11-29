@@ -45,6 +45,9 @@ all() ->
      consumer_registration_rechecks_the_queue_tenant,
      exchange_flags_are_part_of_equivalence,
      exchange_delete_if_unused_requires_no_bindings,
+     auto_delete_exchange_is_removed_after_its_final_unbind,
+     auto_delete_exchange_survives_remaining_binding_arguments,
+     auto_delete_exchange_is_removed_after_its_last_queue_is_deleted,
      queue_flags_are_part_of_equivalence,
      exclusive_queue_is_owned_by_its_connection,
      consumer_registry_counts_across_connections,
@@ -482,6 +485,43 @@ exchange_delete_if_unused_requires_no_bindings(_Config) ->
     ok = amqp_topo:unbind(<<"unused">>, <<"q">>, <<>>, #{}),
     ok = amqp_topo:delete_exchange(<<"unused">>, true),
     ?assertEqual({error, no_exchange}, amqp_topo:exchange_type(<<"unused">>)).
+
+auto_delete_exchange_is_removed_after_its_final_unbind(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"auto.unbind">>, <<"direct">>, false, true, false),
+    {ok, _} = amqp_topo:declare_queue(<<"auto.q">>, false, false),
+    ok = amqp_topo:bind(<<"auto.unbind">>, <<"auto.q">>, <<"key">>, #{}),
+    ok = amqp_topo:unbind(<<"auto.unbind">>, <<"auto.q">>, <<"missing">>, #{}),
+    ?assertEqual({ok, direct}, amqp_topo:exchange_type(<<"auto.unbind">>)),
+    ok = amqp_topo:unbind(<<"auto.unbind">>, <<"auto.q">>, <<"key">>, #{}),
+    ?assertEqual({error, no_exchange}, amqp_topo:exchange_type(<<"auto.unbind">>)),
+    ok = amqp_topo:unbind(<<"auto.unbind">>, <<"auto.q">>, <<"key">>, #{}),
+    ok = amqp_topo:declare_exchange(<<"never.bound">>, <<"direct">>, false, true, false),
+    {ok, _} = amqp_topo:declare_queue(<<"never.q">>, false, false),
+    ok = amqp_topo:unbind(<<"never.bound">>, <<"never.q">>, <<"key">>, #{}),
+    ?assertEqual({ok, direct}, amqp_topo:exchange_type(<<"never.bound">>)).
+
+auto_delete_exchange_survives_remaining_binding_arguments(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"auto.headers">>, <<"headers">>, false, true, false),
+    {ok, _} = amqp_topo:declare_queue(<<"headers.q">>, false, false),
+    First = #{<<"x-match">> => <<"all">>, <<"a">> => <<"1">>},
+    Second = #{<<"x-match">> => <<"all">>, <<"a">> => <<"2">>},
+    ok = amqp_topo:bind(<<"auto.headers">>, <<"headers.q">>, <<>>, First),
+    ok = amqp_topo:bind(<<"auto.headers">>, <<"headers.q">>, <<>>, Second),
+    ok = amqp_topo:unbind(<<"auto.headers">>, <<"headers.q">>, <<>>, First),
+    ?assertEqual({ok, headers}, amqp_topo:exchange_type(<<"auto.headers">>)),
+    ok = amqp_topo:unbind(<<"auto.headers">>, <<"headers.q">>, <<>>, Second),
+    ?assertEqual({error, no_exchange}, amqp_topo:exchange_type(<<"auto.headers">>)).
+
+auto_delete_exchange_is_removed_after_its_last_queue_is_deleted(_Config) ->
+    ok = amqp_topo:declare_exchange(<<"auto.queues">>, <<"direct">>, false, true, false),
+    {ok, _} = amqp_topo:declare_queue(<<"last.q1">>, false, false),
+    {ok, _} = amqp_topo:declare_queue(<<"last.q2">>, false, false),
+    ok = amqp_topo:bind(<<"auto.queues">>, <<"last.q1">>, <<"key">>, #{}),
+    ok = amqp_topo:bind(<<"auto.queues">>, <<"last.q2">>, <<"key">>, #{}),
+    ok = amqp_topo:delete_queue(<<"last.q1">>),
+    ?assertEqual({ok, direct}, amqp_topo:exchange_type(<<"auto.queues">>)),
+    ok = amqp_topo:delete_queue(<<"last.q2">>),
+    ?assertEqual({error, no_exchange}, amqp_topo:exchange_type(<<"auto.queues">>)).
 
 queue_flags_are_part_of_equivalence(_Config) ->
     {ok, _} = amqp_topo:declare_queue(<<"flagged.q">>, true, true, true, <<"t0">>),

@@ -73,6 +73,9 @@ all() ->
      queue_purge_isolated_in_a_shared_partition,
      queue_purge_survives_departure_and_broker_restart,
      queue_purge_handler_fences_a_recreated_queue,
+     no_local_suppresses_same_connection_across_channels,
+     no_local_suppresses_same_connection_but_not_other_connections,
+     basic_get_is_not_subject_to_no_local,
      basic_get_handler_fences_a_recreated_queue,
      basic_get_acks_only_its_cross_destination_scan,
      backlog_published_before_consume_is_delivered,
@@ -722,6 +725,83 @@ queue_purge_survives_departure_and_broker_restart(Config) ->
     {3, 1, <<"fresh">>, C14} = recv_frame(C13),
     close(ack(C14, 1, Tag)),
     ok.
+
+no_local_suppresses_same_connection_across_channels(Config) ->
+    Queue = <<"ct.no-local.same-connection">>,
+    Exchange = <<"ct.no-local.direct">>,
+    C0 = connect(Config),
+    try
+        C1 = open_channel(C0, 1),
+        {_, C2} = declare_queue(C1, 1, Queue),
+        C3 = declare_exchange(C2, 1, Exchange, <<"direct">>),
+        C4 = bind(C3, 1, Queue, Exchange, <<"key">>),
+        {_, C5} = consume_no_local(C4, 1, Queue, <<"first">>, true, false),
+        C6 = open_channel(C5, 2),
+        {_, C7} = consume_no_local(C6, 2, Queue, <<"second">>, true, false),
+        C8 = publish(C7, 1, Exchange, <<"key">>, <<"own">>),
+        C9 = wait_ready_count(C8, 1, Queue, 1, 100),
+        C10 = wait_ready_count(C9, 2, Queue, 1, 100),
+        ?assertEqual(timeout, recv_frame(C10, 150)),
+        C11 = open_channel(C10, 3),
+        {_, C12} = consume_no_local(C11, 3, Queue, <<"ordinary">>, false, true),
+        C13 = publish(C12, 1, Exchange, <<"key">>, <<"later">>),
+        {#{consumer_tag := <<"ordinary">>, redelivered := false,
+           body := <<"own">>}, C14} = recv_deliver(C13),
+        {#{consumer_tag := <<"ordinary">>, redelivered := false,
+           body := <<"later">>}, C15} = recv_deliver(C14),
+        ?assertEqual(timeout, recv_frame(C15, 150))
+    after
+        close(C0)
+    end.
+
+no_local_suppresses_same_connection_but_not_other_connections(Config) ->
+    Queue = <<"ct.no-local.cross-connection">>,
+    C0 = connect(Config),
+    try
+        C1 = open_channel(C0, 1),
+        {_, C2} = declare_queue(C1, 1, Queue),
+        {_, C3} = consume_no_local(C2, 1, Queue, <<"self">>, true, true),
+        D0 = open_channel(connect(Config), 1),
+        try
+            {_, D1} = consume(D0, 1, Queue, <<"other">>, false),
+            C4 = publish(C3, 1, <<>>, Queue, <<"own">>),
+            ?assertEqual(timeout, recv_frame(C4, 150)),
+            {#{consumer_tag := <<"other">>, redelivered := false,
+               body := <<"own">>}, D2} = recv_deliver(D1),
+            D3 = ack(D2, 1, 1),
+            ?assertEqual(timeout, recv_frame(C4, 150)),
+            C5 = publish(C4, 1, <<>>, Queue, <<"cross">>),
+            {#{consumer_tag := <<"other">>, redelivered := false,
+               body := <<"cross">>}, D4} = recv_deliver(D3),
+            _ = ack(D4, 1, 2),
+            ?assertEqual(timeout, recv_frame(C5, 150))
+        after
+            close(D0)
+        end
+    after
+        close(C0)
+    end.
+
+basic_get_is_not_subject_to_no_local(Config) ->
+    Queue = <<"ct.no-local.basic-get">>,
+    C0 = connect(Config),
+    try
+        C1 = open_channel(C0, 1),
+        {_, C2} = declare_queue(C1, 1, Queue),
+        {_, C3} = consume_no_local(C2, 1, Queue, <<"self">>, true, true),
+        C4 = publish(C3, 1, <<>>, Queue, <<"own">>),
+        C5 = wait_ready_count(C4, 1, Queue, 1, 100),
+        {1, 60, 71, Args, C6} = basic_get(C5, 1, Queue),
+        {_DTag, Rest} = amqp_codec:get_shortstr(Args),
+        <<Redelivered:8, _/binary>> = Rest,
+        ?assertEqual(0, Redelivered),
+        {2, 1, Header, C7} = recv_frame(C6),
+        {60, _Weight, BodySize, _Props} =
+            amqp_codec:decode_content_header(Header),
+        {<<"own">>, _C8} = recv_body(C7, 1, BodySize)
+    after
+        close(C0)
+    end.
 
 queue_purge_handler_fences_a_recreated_queue(Config) ->
     Queue = <<"ct.purge.stale-handler">>,
@@ -2076,6 +2156,16 @@ consume(C, Ch, Queue, Tag, NoAck) ->
     Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
              (amqp_codec:encode_shortstr(Tag))/binary,
              (amqp_codec:encode_bits([false, NoAck, false, false]))/binary,
+             (amqp_codec:encode_table(#{}))/binary>>,
+    C1 = send_method(C, Ch, 60, 20, Args),
+    {Ch, 60, 21, Reply, C2} = recv_method(C1),
+    {Tag2, _} = amqp_codec:get_shortstr(Reply),
+    {Tag2, C2}.
+
+consume_no_local(C, Ch, Queue, Tag, NoLocal, NoAck) ->
+    Args = <<0:16, (amqp_codec:encode_shortstr(Queue))/binary,
+             (amqp_codec:encode_shortstr(Tag))/binary,
+             (amqp_codec:encode_bits([NoLocal, NoAck, false, false]))/binary,
              (amqp_codec:encode_table(#{}))/binary>>,
     C1 = send_method(C, Ch, 60, 20, Args),
     {Ch, 60, 21, Reply, C2} = recv_method(C1),
