@@ -1187,7 +1187,7 @@ get_scan(Channel, Ref, Queue, NoAck, [P | Ps], Generation, St0) ->
                             M#broker_message.destination =:= Expected andalso
                             M#broker_message.tenant_id =:= St0#st.tenant] of
                 [{O, Msg} | _] ->
-                    get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg,
+                    get_deliver(Channel, Ref, NoAck, P, O, Msg,
                                 Generation, St0);
                 [] ->
                     %% This claim named another destination in the shared
@@ -1208,15 +1208,14 @@ get_scan(Channel, Ref, Queue, NoAck, [P | Ps], Generation, St0) ->
         _:_ -> get_scan(Channel, Ref, Queue, NoAck, Ps, Generation, St0)
     end.
 
-get_deliver(Channel, Ref, Queue, NoAck, P, O, Msg, Generation, St0) ->
+get_deliver(Channel, Ref, NoAck, P, O, Msg, Generation, St0) ->
     Ch = ch(Channel, St0),
     Tag = Ch#ch.next_tag,
     #{<<"amqp">> := #{<<"exchange">> := Exchange,
                       <<"routing_key">> := RK}} = Msg#broker_message.proto_meta,
     Redelivered = maps:is_key({P, O}, St0#st.redelivered),
     %% message-count 0: the ready count is not tracked per queue yet.
-    GetOkArgs = <<(amqp_codec:encode_shortstr(Queue))/binary,
-                  Tag:64, (bitval(Redelivered)):8,
+    GetOkArgs = <<Tag:64, (bitval(Redelivered)):8,
                   (amqp_codec:encode_shortstr(Exchange))/binary,
                   (amqp_codec:encode_shortstr(RK))/binary, 0:32>>,
     St1 = send_method(Channel, 60, 71, GetOkArgs, St0),

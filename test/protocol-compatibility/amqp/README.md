@@ -26,7 +26,7 @@ init_per_testcase` exactly: same env, same ephemeral binding, same
 export PATH="/home/wanli/Development/otp-29.1.2/bin:$PATH"
 export PATH="/home/wanli/Development/go1.26.10/bin:$PATH"
 
-# whole suite (starts one broker, runs all 14 cases)
+# whole suite (starts one broker, runs all 15 cases)
 python3 test/protocol-compatibility/amqp/amqp_compat.py --all
 
 # one case
@@ -55,6 +55,7 @@ from a clean data dir so a previous run cannot leak into a case.
 | `amqp-nack-requeue` | `nack(requeue=true)` puts the message back and it is redelivered |
 | `amqp-unbind` | delivery stops after `queue.unbind` |
 | `amqp-queue-delete` | `queue.delete` removes the queue; a later passive declare fails |
+| `amqp-backlog-before-consume` | 100 messages published before any consumer joins are delivered in order |
 | `amqp-purge-counts` | purge returns the ready count, preserves held delivery tags, supports no-wait/empty purge, and exposes fresh post-purge messages |
 | `amqp-passive-missing` | passive declare of a missing exchange/queue closes the channel with 404 |
 | `amqp-prefetch-qos` | `basic.qos(1)` allows one unacked delivery at a time |
