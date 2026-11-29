@@ -34,6 +34,12 @@ all() ->
      delete_queue_if_unused_checks_tenant_before_consumers,
      guarded_queue_delete_serializes_consumer_registration,
      guarded_queue_delete_preserves_topology_on_backend_failure,
+     guarded_queue_delete_rejects_a_stale_incarnation,
+     guarded_queue_delete_rechecks_exclusive_ownership,
+     guarded_queue_operation_fences_purge_across_recreation,
+     guarded_queue_operation_fences_get_join_across_recreation,
+     guarded_queue_declare_serializes_backend_creation,
+     guarded_queue_declare_rolls_back_only_its_own_queue,
      queue_delete_notification_carries_the_registration,
      consumer_info_tracks_the_current_registration,
      consumer_registration_rechecks_the_queue_tenant,
@@ -268,9 +274,10 @@ delete_queue_if_unused_checks_tenant_before_consumers(_Config) ->
     ok = amqp_topo:unregister_consumer(self(), 1, <<"ctag">>),
     ok = amqp_topo:delete_queue(<<"guarded">>, <<"t0">>, true).
 
-guarded_queue_delete_serializes_consumer_registration(_Config) ->
+guarded_queue_delete_serializes_consumer_registration([{topo_pid, Topo} | _]) ->
     Queue = <<"guarded.atomic">>,
     {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    {ok, #{generation := Generation}} = amqp_topo:queue_info(Queue),
     Parent = self(),
     _Deleter = spawn(fun() ->
                              Delete = fun() ->
@@ -279,20 +286,21 @@ guarded_queue_delete_serializes_consumer_registration(_Config) ->
                                      end,
                              Parent ! {delete_result,
                                        amqp_topo:delete_queue_guarded(
-                                         Queue, <<"t0">>, true, Delete)}
+                                         Queue, <<"t0">>, self(), Generation, true, Delete)}
                      end),
-    receive {delete_started, Topo} -> ok end,
-    _Registrar = spawn(fun() ->
-                             Parent ! {register_result,
-                                       amqp_topo:register_consumer(
-                                         Queue, self(), 1, <<"ctag">>, false,
-                                         <<"t0">>, 1)}
-                     end),
-    receive
-        {register_result, Result} -> error({registration_was_not_serialized, Result})
-    after 50 ->
-        ok
-    end,
+    receive {delete_started, TopoFromCallback} -> ?assertEqual(Topo, TopoFromCallback) end,
+    Registrar = spawn(fun() ->
+                              Parent ! {register_result,
+                                        amqp_topo:register_consumer(
+                                          Queue, self(), 1, <<"ctag">>, false,
+                                          <<"t0">>, 1)}
+                      end),
+    wait_topo_call(Topo, fun
+                              ({register_consumer, Q, Pid, 1, <<"ctag">>, false,
+                                <<"t0">>, 1}) ->
+                                  Q =:= Queue andalso Pid =:= Registrar;
+                              (_) -> false
+                          end),
     Topo ! continue_delete,
     receive {delete_result, ok} -> ok end,
     receive {register_result, {error, no_queue}} -> ok end,
@@ -301,16 +309,104 @@ guarded_queue_delete_serializes_consumer_registration(_Config) ->
 guarded_queue_delete_preserves_topology_on_backend_failure(_Config) ->
     Queue = <<"guarded.failed">>,
     {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    {ok, #{generation := Generation}} = amqp_topo:queue_info(Queue),
     ?assertEqual({error, backend_busy},
                  amqp_topo:delete_queue_guarded(
-                   Queue, <<"t0">>, false, fun() -> {error, backend_busy} end)),
+                   Queue, <<"t0">>, self(), Generation, false,
+                   fun() -> {error, backend_busy} end)),
     ?assertEqual({error, {delete_crashed, error, backend_crash}},
                  amqp_topo:delete_queue_guarded(
-                   Queue, <<"t0">>, false,
+                   Queue, <<"t0">>, self(), Generation, false,
                    fun() -> erlang:error(backend_crash) end)),
     ?assert(amqp_topo:queue_exists(Queue)),
-    ok = amqp_topo:delete_queue_guarded(Queue, <<"t0">>, false, fun() -> ok end),
+    ok = amqp_topo:delete_queue_guarded(Queue, <<"t0">>, self(), Generation,
+                                        false, fun() -> ok end),
     ?assertNot(amqp_topo:queue_exists(Queue)).
+
+guarded_queue_delete_rejects_a_stale_incarnation([{topo_pid, Topo} | _]) ->
+    Queue = <<"guarded.stale-delete">>,
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    {ok, #{generation := OldGeneration}} = amqp_topo:queue_info(Queue),
+    ok = sys:suspend(Topo),
+    DeleteRef = enqueue_topo_call(Topo, {delete_queue, Queue, <<"t0">>}),
+    DeclareRef = enqueue_topo_call(Topo, {declare_queue, Queue, true, false,
+                                          false, <<"t0">>, self()}),
+    StaleRef = enqueue_topo_call(Topo, {delete_queue_guarded, Queue, <<"t0">>,
+                                        self(), OldGeneration, false,
+                                        fun() -> erlang:error(stale_delete_ran) end}),
+    ok = sys:resume(Topo),
+    ?assertEqual(ok, await_topo_reply(DeleteRef)),
+    ?assertEqual({ok, Queue}, await_topo_reply(DeclareRef)),
+    ?assertEqual({error, stale_queue}, await_topo_reply(StaleRef)),
+    {ok, #{generation := NewGeneration}} = amqp_topo:queue_info(Queue),
+    ?assertNotEqual(OldGeneration, NewGeneration),
+    ?assert(amqp_topo:queue_exists(Queue)),
+    ok = amqp_topo:delete_queue_guarded(Queue, <<"t0">>, self(), NewGeneration,
+                                        false, fun() -> ok end).
+
+guarded_queue_delete_rechecks_exclusive_ownership([{topo_pid, Topo} | _]) ->
+    Queue = <<"guarded.exclusive-delete">>,
+    Owner = self(),
+    Other = spawn(fun() -> receive stop -> ok end end),
+    {ok, _} = amqp_topo:declare_queue(Queue, false, true, false, <<"t0">>, Owner),
+    {ok, #{generation := Generation}} = amqp_topo:queue_info(Queue),
+    ok = sys:suspend(Topo),
+    [{_, Info}] = ets:lookup(amqp_topo_tab, {queue, Queue}),
+    true = ets:insert(amqp_topo_tab, {{queue, Queue}, Info#{owner => Other}}),
+    StaleRef = enqueue_topo_call(Topo, {delete_queue_guarded, Queue, <<"t0">>,
+                                        Owner, Generation, false,
+                                        fun() -> erlang:error(foreign_delete_ran) end}),
+    ok = sys:resume(Topo),
+    ?assertEqual({error, exclusive_queue}, await_topo_reply(StaleRef)),
+    ?assert(amqp_topo:queue_exists(Queue)),
+    ok = amqp_topo:delete_queue(Queue, <<"t0">>),
+    Other ! stop.
+
+guarded_queue_operation_fences_purge_across_recreation([{topo_pid, Topo} | _]) ->
+    assert_stale_operation_fenced(Topo, <<"guarded.stale-purge">>, purge).
+
+guarded_queue_operation_fences_get_join_across_recreation([{topo_pid, Topo} | _]) ->
+    assert_stale_operation_fenced(Topo, <<"guarded.stale-get">>, get_join).
+
+guarded_queue_declare_serializes_backend_creation([{topo_pid, Topo} | _]) ->
+    Queue = <<"guarded.declare-atomic">>,
+    Parent = self(),
+    _Declarer = spawn(fun() ->
+                              Backend = fun(_Queue) ->
+                                                Parent ! {backend_started, self()},
+                                                receive continue_declare -> {ok, 0} end
+                                        end,
+                              Parent ! {declare_result,
+                                        amqp_topo:declare_queue_guarded(
+                                          Queue, true, false, false, <<"t0">>, self(),
+                                          false, Backend)}
+                      end),
+    receive {backend_started, TopoFromCallback} -> ?assertEqual(Topo, TopoFromCallback) end,
+    _Deleter = spawn(fun() ->
+                             Parent ! {delete_result, amqp_topo:delete_queue(Queue, <<"t0">>)}
+                     end),
+    wait_topo_call(Topo, fun({delete_queue, Q, <<"t0">>}) -> Q =:= Queue;
+                          (_) -> false
+                       end),
+    Topo ! continue_declare,
+    receive {declare_result, {ok, Queue, 0, 0}} -> ok end,
+    receive {delete_result, ok} -> ok end,
+    ?assertNot(amqp_topo:queue_exists(Queue)).
+
+guarded_queue_declare_rolls_back_only_its_own_queue(_Config) ->
+    NewQueue = <<"guarded.declare-new">>,
+    ExistingQueue = <<"guarded.declare-existing">>,
+    ?assertEqual({error, backend_busy},
+                 amqp_topo:declare_queue_guarded(
+                   NewQueue, true, false, false, <<"t0">>, self(), false,
+                   fun(_Queue) -> {error, backend_busy} end)),
+    ?assertNot(amqp_topo:queue_exists(NewQueue)),
+    {ok, _} = amqp_topo:declare_queue(ExistingQueue, true, false, <<"t0">>),
+    ?assertEqual({error, backend_busy},
+                 amqp_topo:declare_queue_guarded(
+                   ExistingQueue, true, false, false, <<"t0">>, self(), false,
+                   fun(_Queue) -> {error, backend_busy} end)),
+    ?assert(amqp_topo:queue_exists(ExistingQueue)).
 
 queue_delete_notification_carries_the_registration(_Config) ->
     Queue = <<"guarded.notification">>,
@@ -443,3 +539,63 @@ auto_delete_queue_is_removed_with_its_last_consumer(_Config) ->
                                      <<"t0">>, 1),
     ok = amqp_topo:unregister_consumer(self(), 1, <<"a">>),
     ?assertNot(amqp_topo:queue_exists(<<"auto.q">>)).
+
+assert_stale_operation_fenced(Topo, Queue, Label) ->
+    Parent = self(),
+    {ok, _} = amqp_topo:declare_queue(Queue, true, false, <<"t0">>),
+    {ok, #{generation := OldGeneration}} = amqp_topo:queue_info(Queue),
+    ok = sys:suspend(Topo),
+    DeleteRef = enqueue_topo_call(Topo, {delete_queue, Queue, <<"t0">>}),
+    DeclareRef = enqueue_topo_call(Topo, {declare_queue, Queue, true, false,
+                                          false, <<"t0">>, self()}),
+    StaleRef = enqueue_topo_call(
+                 Topo, {queue_operation, Queue, <<"t0">>, self(), OldGeneration,
+                        fun() ->
+                                Parent ! {stale_backend_ran, Label},
+                                ok
+                        end}),
+    ok = sys:resume(Topo),
+    ?assertEqual(ok, await_topo_reply(DeleteRef)),
+    ?assertEqual({ok, Queue}, await_topo_reply(DeclareRef)),
+    ?assertEqual({error, stale_queue}, await_topo_reply(StaleRef)),
+    receive
+        {stale_backend_ran, Label} -> error({stale_backend_ran, Label})
+    after 0 ->
+        ok
+    end,
+    {ok, #{generation := NewGeneration}} = amqp_topo:queue_info(Queue),
+    ?assertNotEqual(OldGeneration, NewGeneration),
+    ?assertEqual(ok, amqp_topo:queue_operation(
+                       Queue, <<"t0">>, self(), NewGeneration, fun() -> ok end)),
+    ?assert(amqp_topo:queue_exists(Queue)),
+    ok = amqp_topo:delete_queue(Queue, <<"t0">>).
+
+enqueue_topo_call(Topo, Request) ->
+    Ref = make_ref(),
+    Topo ! {'$gen_call', {self(), Ref}, Request},
+    Ref.
+
+await_topo_reply(Ref) ->
+    receive
+        {Ref, Reply} -> Reply
+    after 1000 ->
+        error({missing_topo_reply, Ref})
+    end.
+
+wait_topo_call(Topo, Matcher) ->
+    wait_topo_call(Topo, Matcher, 1000).
+
+wait_topo_call(Topo, _Matcher, Left) when Left =< 0 ->
+    error({missing_topo_call, Topo, process_info(Topo, messages)});
+wait_topo_call(Topo, Matcher, Left) ->
+    case process_info(Topo, messages) of
+        {messages, Messages} ->
+            case lists:any(fun({'$gen_call', _, Request}) -> Matcher(Request);
+                              (_) -> false
+                           end, Messages) of
+                true -> ok;
+                false -> timer:sleep(1), wait_topo_call(Topo, Matcher, Left - 1)
+            end;
+        undefined ->
+            error({topo_stopped, Topo})
+    end.

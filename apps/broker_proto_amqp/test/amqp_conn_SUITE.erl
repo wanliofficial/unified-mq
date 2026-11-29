@@ -61,6 +61,7 @@ all() ->
      cancel_unknown_consumer_tag_is_404,
      cancel_keeps_inflight_deliveries_ackable,
      cancel_does_not_steal_another_channels_claims,
+     cancel_releases_an_unused_backend_membership,
      channel_close_requeues_unacked_deliveries,
      channel_close_preserves_another_channels_membership,
      recover_without_quorum_keeps_the_delivery_tag,
@@ -986,6 +987,24 @@ cancel_does_not_steal_another_channels_claims(Config) ->
     close(C11),
     ok.
 
+cancel_releases_an_unused_backend_membership(Config) ->
+    Queue = <<"ct.cancel.membership">>,
+    C0 = open_channel(connect(Config), 1),
+    {_, C1} = declare_queue(C0, 1, Queue),
+    {_, C2} = consume(C1, 1, Queue, <<"one">>, true),
+    R0 = open_channel(connect(Config), 1),
+    {_, R1} = consume(R0, 1, Queue, <<"two">>, true),
+    Ref = broker_subscription:queue_ref(Queue, <<"t0">>),
+    MemberCount = fun() ->
+                          length(ets:match_object(broker_subscription_members,
+                                                  {{'_', Ref}}))
+                  end,
+    ?assertEqual(2, MemberCount()),
+    _ = cancel(C2, 1, <<"one">>),
+    ?assertEqual(1, MemberCount()),
+    close(R1),
+    ok.
+
 %% §1.5.2.5: closing a channel requeues its unacked deliveries. The old build
 %% just forgot the channel map, leaving the claims with a tag nothing could ever
 %% ack and pinning the group's `low' until the whole connection died.
@@ -1487,7 +1506,8 @@ queue_delete_cancels_consumers_before_recreation(Config) ->
     ?assertEqual(<<"old">>, maps:get(body, Delivery)),
     C5 = ack(C4, 1, maps:get(delivery_tag, Delivery)),
     {_, R2} = consume(R1, 1, Queue, <<"remote-consumer">>, true),
-    C6 = queue_delete(C5, 2, Queue),
+    C5b = open_channel(C5, 2),
+    C6 = queue_delete(C5b, 2, Queue),
     {1, 60, 31, _, C7} = recv_method(C6),
     {1, 60, 31, _, R3} = recv_method(R2),
     C8 = open_channel(C7, 3),
@@ -1547,11 +1567,15 @@ default_exchange_delete_is_refused(Config) ->
 
 internal_exchange_refuses_direct_publish(Config) ->
     C0 = open_channel(connect(Config), 1),
-    C1 = declare_exchange_flags(C0, 1, <<"ct.internal.ex">>, <<"fanout">>,
+    C1 = confirm_select(C0, 1),
+    C2 = declare_exchange_flags(C1, 1, <<"ct.internal.ex">>, <<"fanout">>,
                                 false, false, true),
-    C2 = publish(C1, 1, <<"ct.internal.ex">>, <<>>, <<"body">>),
-    {1, 20, 40, Args, _} = recv_method(C2),
+    C3 = publish(C2, 1, <<"ct.internal.ex">>, <<>>, <<"body">>),
+    {1, 20, 40, Args, C4} = recv_method(C3),
     <<403:16, _/binary>> = Args,
+    C5 = send_method(C4, 1, 60, 10, <<0:32, 1:16, 0:8>>),
+    ?assertEqual(timeout, recv_frame(C5, 500)),
+    close(C5),
     ok.
 
 exclusive_queue_refuses_another_connection(Config) ->
@@ -1595,7 +1619,8 @@ queue_declare_counts_consumers_across_connections(Config) ->
     {_, C1} = declare_queue(C0, 1, Queue),
     R0 = open_channel(connect(Config), 1),
     {_, R1} = consume(R0, 1, Queue, <<"remote">>, true),
-    {Queue, Count, C2} = queue_declare_counts(C1, 2, Queue),
+    C1b = open_channel(C1, 2),
+    {Queue, Count, C2} = queue_declare_counts(C1b, 2, Queue),
     ?assertEqual(1, Count),
     close(R1),
     close(C2),
@@ -1650,7 +1675,8 @@ queue_delete_notifies_another_connection(Config) ->
     {_, C1} = declare_queue(C0, 1, Queue),
     R0 = open_channel(connect(Config), 1),
     {_, R1} = consume(R0, 1, Queue, <<"remote-tag">>, true),
-    C2 = queue_delete(C1, 2, Queue),
+    C1b = open_channel(C1, 2),
+    C2 = queue_delete(C1b, 2, Queue),
     {1, 60, 31, RemoteArgs, R2} = recv_method(R1),
     {RemoteTag, _} = amqp_codec:get_shortstr(RemoteArgs),
     ?assertEqual(<<"remote-tag">>, RemoteTag),
