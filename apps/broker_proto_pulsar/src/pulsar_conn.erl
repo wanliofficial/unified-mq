@@ -41,11 +41,12 @@
 -record(st, {ref :: term(),
              transport :: module() | undefined,
              socket :: term() | undefined,
+             connected = false :: boolean(),
              client_version = <<>> :: binary(),
              tenant = ?TENANT :: binary(),
              principal = undefined :: binary() | undefined,
              producers = #{} :: #{integer() => binary()},
-             consumers = #{} :: #{{integer(), integer()} => binary()},
+             consumers = #{} :: #{{integer(), integer()} => {binary(), binary()}},
              port = 0 :: inet:port_number(),
              %% S12-B (ADR-032 D7): whether this connection holds a row in
              %% `connections_current'. Metrics may be off, in which case nothing was
@@ -69,7 +70,8 @@ terminate(_Reason, #st{consumers = Consumers, counted = Counted} = St) ->
     ok = broker_admission:release(St#st.admission),
     maps:foreach(fun({Topic, Sub}, ConsumerId) ->
                          _ = try
-                             pulsar_subscriptions:close_consumer(Topic, Sub, ConsumerId)
+                             pulsar_subscriptions:close_consumer(
+                               St#st.tenant, Topic, Sub, ConsumerId)
                          catch
                              _:_ -> ok
                          end
@@ -105,11 +107,13 @@ handle_info({tcp_error, Socket, Reason}, #st{socket = Socket} = St) ->
     {stop, {socket_error, Reason}, St};
 handle_info({ssl_error, Socket, Reason}, #st{socket = Socket} = St) ->
     {stop, {socket_error, Reason}, St};
-handle_info({pulsar_deliver, ConsumerId, EntryId, Msg}, St) ->
-    case find_consumer(ConsumerId, St) of
-        error ->
+handle_info({pulsar_deliver, ConsumerId, Topic, Sub, Registration, EntryId, Msg}, St) ->
+    %% Authorization and cursor mutation are one registry-side decision. A
+    %% second check here could drop an already-reserved record after revocation.
+    case find_delivery_consumer(ConsumerId, Topic, Sub, Registration, St) of
+        false ->
             {noreply, St};
-        {ok, _Topic, _Sub} ->
+        true ->
             {Command, Payload} =
                 pulsar_codec:encode_message(ConsumerId, EntryId,
                                             Msg#broker_message.payload),
@@ -128,7 +132,13 @@ code_change(_OldVsn, St, _Extra) ->
 on_frame(Frame, St) ->
     case pulsar_codec:decode_frame(Frame) of
         {ok, Command, Tail} ->
-            case dispatch(Command, Tail, St) of
+            Result = case Command of
+                         #{type := connect} -> dispatch(Command, Tail, St);
+                         _ when St#st.connected =:= false ->
+                             require_connect(Command, St);
+                         _ -> dispatch(Command, Tail, St)
+                     end,
+            case Result of
                 {noreply, St1} -> rearm(St1);
                 Other -> Other
             end;
@@ -142,9 +152,15 @@ rearm(St) ->
         {error, Reason} -> {stop, {socket_error, Reason}, St}
     end.
 
+require_connect(Command, St) ->
+    RequestId = maps:get(request_id, Command, 0),
+    send_error(RequestId, ?ERROR_AUTHENTICATION, <<"CONNECT required">>, St).
+
 set_active(#st{transport = T, socket = S}) ->
     T:setopts(S, [{active, once}]).
 
+dispatch(#{type := connect}, _Tail, #st{connected = true} = St) ->
+    send_error(0, ?ERROR_AUTHENTICATION, <<"already connected">>, St);
 dispatch(#{type := connect} = Cmd, _Tail, St) ->
     %% S12-B (ADR-032 D7): CONNECT is Pulsar's first frame, so it is the first
     %% point a refusal can be encoded for a client that is listening for one.
@@ -160,14 +176,28 @@ dispatch(#{type := connect} = Cmd, _Tail, St) ->
             {stop, normal, St1}
     end;
 dispatch(#{type := partitioned_metadata} = Cmd, _Tail, St) ->
-    Response = pulsar_codec:encode_partitioned_metadata_response(
-                 maps:get(request_id, Cmd), 0),
-    send(Response, St);
+    case consume_allowed(maps:get(topic, Cmd), St) of
+        true ->
+            Response = pulsar_codec:encode_partitioned_metadata_response(
+                         maps:get(request_id, Cmd), 0),
+            send(Response, St);
+        false ->
+            deny_consume(maps:get(topic, Cmd), St),
+            send_error(maps:get(request_id, Cmd), ?ERROR_AUTHORIZATION,
+                       <<"authorization failed">>, St)
+    end;
 dispatch(#{type := lookup} = Cmd, _Tail, St) ->
-    Url = broker_url(St),
-    Response = pulsar_codec:encode_lookup_response(
-                 maps:get(request_id, Cmd), Url, true),
-    send(Response, St);
+    case consume_allowed(maps:get(topic, Cmd), St) of
+        true ->
+            Url = broker_url(St),
+            Response = pulsar_codec:encode_lookup_response(
+                         maps:get(request_id, Cmd), Url, true),
+            send(Response, St);
+        false ->
+            deny_consume(maps:get(topic, Cmd), St),
+            send_error(maps:get(request_id, Cmd), ?ERROR_AUTHORIZATION,
+                       <<"authorization failed">>, St)
+    end;
 dispatch(#{type := producer} = Cmd, _Tail, St) ->
     Topic = maps:get(topic, Cmd),
     ProducerId = maps:get(producer_id, Cmd),
@@ -186,41 +216,69 @@ dispatch(#{type := subscribe} = Cmd, _Tail, St) ->
     Sub = maps:get(subscription, Cmd),
     ConsumerId = maps:get(consumer_id, Cmd),
     RequestId = maps:get(request_id, Cmd),
-    case pulsar_subscriptions:subscribe(Topic, Sub, maps:get(sub_type, Cmd),
-                                        ConsumerId, self(),
-                                        maps:get(durable, Cmd),
-                                        maps:get(initial_position, Cmd)) of
-        ok ->
-            Consumers = maps:put({ConsumerId, RequestId}, {Topic, Sub},
-                                 St#st.consumers),
-            send(pulsar_codec:encode_success(RequestId),
-                 St#st{consumers = Consumers});
-        {error, Code} ->
-            send_error(RequestId, Code, <<"subscribe rejected">>, St)
+    case find_consumer(ConsumerId, St) of
+        {ok, _, _} ->
+            send_error(RequestId, ?ERROR_CONSUMER_BUSY,
+                       <<"consumer id already in use">>, St);
+        error ->
+            case consume_allowed(Topic, St) of
+                false ->
+                    deny_consume(Topic, St),
+                    send_error(RequestId, ?ERROR_AUTHORIZATION,
+                               <<"authorization failed">>, St);
+                true ->
+                    Authorize = fun() -> consume_allowed(Topic, St) end,
+                    case pulsar_subscriptions:subscribe(
+                           St#st.tenant, Topic, Sub, maps:get(sub_type, Cmd),
+                           ConsumerId, self(), maps:get(durable, Cmd),
+                           maps:get(initial_position, Cmd), Authorize) of
+                        {ok, Registration} ->
+                            Consumers = maps:put({ConsumerId, RequestId},
+                                                 {Topic, Sub, Registration},
+                                                 St#st.consumers),
+                            send(pulsar_codec:encode_success(RequestId),
+                                 St#st{consumers = Consumers});
+                        {error, Code} ->
+                            send_error(RequestId, Code, <<"subscribe rejected">>, St)
+                    end
+            end
     end;
 dispatch(#{type := flow} = Cmd, _Tail, St) ->
     ConsumerId = maps:get(consumer_id, Cmd),
     case find_consumer(ConsumerId, St) of
         {ok, Topic, Sub} ->
-            ok = pulsar_subscriptions:flow(Topic, Sub, ConsumerId,
-                                           maps:get(permits, Cmd));
+            case consume_allowed(Topic, St) of
+                true ->
+                    case pulsar_subscriptions:flow(St#st.tenant, Topic, Sub,
+                                                   ConsumerId, maps:get(permits, Cmd)) of
+                        ok -> ok;
+                        {error, 4} -> deny_consume(Topic, St)
+                    end;
+                false ->
+                    deny_consume(Topic, St)
+            end;
         error ->
             ok
     end,
     {noreply, St};
 dispatch(#{type := ack} = Cmd, _Tail, St) ->
     ConsumerId = maps:get(consumer_id, Cmd),
+    RequestId = maps:get(request_id, Cmd, 0),
     Offsets = [EntryId || {_Ledger, EntryId} <- maps:get(message_ids, Cmd)],
     case find_consumer(ConsumerId, St) of
         {ok, Topic, Sub} ->
-            _ = pulsar_subscriptions:ack(Topic, Sub, ConsumerId,
-                                         maps:get(ack_type, Cmd), Offsets);
+            case pulsar_subscriptions:ack(St#st.tenant, Topic, Sub, ConsumerId,
+                                          maps:get(ack_type, Cmd), Offsets) of
+                ok when RequestId =:= 0 ->
+                    {noreply, St};
+                ok ->
+                    send(pulsar_codec:encode_ack_response(ConsumerId, RequestId), St);
+                {error, Code} ->
+                    send_error(RequestId, Code, <<"ack rejected">>, St)
+            end;
         error ->
-            ok
-    end,
-    case maps:get(request_id, Cmd, 0) of
-        0 -> {noreply, St};
-        RequestId -> send(pulsar_codec:encode_ack_response(ConsumerId, RequestId), St)
+            send_error(RequestId, ?ERROR_CONSUMER_NOT_FOUND,
+                       <<"unknown consumer">>, St)
     end;
 dispatch(#{type := close_producer} = Cmd, _Tail, St) ->
     ProducerId = maps:get(producer_id, Cmd),
@@ -244,7 +302,13 @@ dispatch(#{type := pong}, _Tail, St) ->
 dispatch(#{type := get_last_message_id} = Cmd, _Tail, St) ->
     ConsumerId = maps:get(consumer_id, Cmd),
     EntryId = case find_consumer(ConsumerId, St) of
-                  {ok, Topic, _Sub} -> last_entry_id(destination(Topic));
+                  {ok, Topic, _Sub} ->
+                      case consume_allowed(Topic, St) of
+                          true -> last_entry_id(destination(Topic), St#st.tenant);
+                          false ->
+                              deny_consume(Topic, St),
+                              -1
+                      end;
                   error -> -1
               end,
     Response = pulsar_codec:encode_last_message_id_response(
@@ -255,11 +319,25 @@ dispatch(#{type := seek} = Cmd, _Tail, St) ->
     {_Ledger, EntryId} = maps:get(message_id, Cmd),
     case find_consumer(ConsumerId, St) of
         {ok, Topic, Sub} ->
-            _ = pulsar_subscriptions:seek(Topic, Sub, ConsumerId, EntryId);
+            case consume_allowed(Topic, St) of
+                true ->
+                    case pulsar_subscriptions:seek(St#st.tenant, Topic, Sub,
+                                                   ConsumerId, EntryId) of
+                        ok ->
+                            send(pulsar_codec:encode_success(maps:get(request_id, Cmd)), St);
+                        {error, 4} ->
+                            deny_consume(Topic, St),
+                            send_error(maps:get(request_id, Cmd), ?ERROR_AUTHORIZATION,
+                                       <<"authorization failed">>, St)
+                    end;
+                false ->
+                    deny_consume(Topic, St),
+                    send_error(maps:get(request_id, Cmd), ?ERROR_AUTHORIZATION,
+                               <<"authorization failed">>, St)
+            end;
         error ->
-            ok
-    end,
-    send(pulsar_codec:encode_success(maps:get(request_id, Cmd)), St);
+            send(pulsar_codec:encode_success(maps:get(request_id, Cmd)), St)
+    end;
 dispatch(#{type := {unknown, Type}}, _Tail, St) ->
     {stop, {unsupported_command, Type}, St};
 dispatch(_Other, _Tail, St) ->
@@ -273,7 +351,8 @@ dispatch(_Other, _Tail, St) ->
 do_connect(Cmd, St) ->
     case authenticate(Cmd) of
         {ok, Identity} ->
-            St1 = St#st{client_version = maps:get(client_version, Cmd, <<>>),
+            St1 = St#st{connected = true,
+                        client_version = maps:get(client_version, Cmd, <<>>),
                         tenant = maps:get(tenant_id, Identity),
                         principal = maps:get(principal, Identity)},
             send(pulsar_codec:encode_connected(?SERVER_VERSION, ?PROTOCOL_VERSION), St1);
@@ -365,6 +444,18 @@ acl_publish_allowed(Topic, #st{principal = Principal, tenant = Tenant}) ->
       Principal,
       #{action => publish, tenant_id => Tenant,
         destination => destination(Topic)}) =:= allow.
+
+consume_allowed(Topic, #st{principal = Principal, tenant = Tenant}) ->
+    broker_security:authorize(
+      Principal,
+      #{action => subscribe, tenant_id => Tenant,
+        destination => destination(Topic)}) =:= allow.
+
+deny_consume(Topic, St) ->
+    broker_metrics:inc(authz_failures),
+    logger:warning("pulsar consume not authorized topic=~p principal=~p",
+                   [Topic, St#st.principal]),
+    ok.
 
 %% A SEND with num_messages > 1 carries a batch: each entry is
 %% [metadata_size][SingleMessageMetadata][payload].
@@ -502,14 +593,24 @@ finish({error, _}) -> {error, unauthenticated}.
 
 find_consumer(ConsumerId, #st{consumers = Consumers}) ->
     case [V || {{Id, _Req}, V} <- maps:to_list(Consumers), Id =:= ConsumerId] of
-        [{Topic, Sub} | _] -> {ok, Topic, Sub};
+        [{Topic, Sub, _Registration} | _] -> {ok, Topic, Sub};
         [] -> error
+    end.
+
+find_delivery_consumer(ConsumerId, Topic, Sub, Registration,
+                       #st{consumers = Consumers}) ->
+    case [true || {{Id, _Req}, {T, S, R}} <- maps:to_list(Consumers),
+                   Id =:= ConsumerId, T =:= Topic, S =:= Sub,
+                   R =:= Registration] of
+        [true] -> true;
+        [] -> false
     end.
 
 close_consumer(ConsumerId, RequestId, St) ->
     case find_consumer(ConsumerId, St) of
         {ok, Topic, Sub} ->
-            _ = pulsar_subscriptions:close_consumer(Topic, Sub, ConsumerId),
+            _ = pulsar_subscriptions:close_consumer(St#st.tenant, Topic, Sub,
+                                                    ConsumerId),
             Consumers = maps:filter(fun({Id, _Req}, _V) -> Id =/= ConsumerId end,
                                     St#st.consumers),
             send(pulsar_codec:encode_success(RequestId),
@@ -547,10 +648,37 @@ message_id() ->
 topic_count(Destination) ->
     count_page(0, high_watermark(), Destination, 0).
 
-last_entry_id(Destination) ->
-    case topic_count(Destination) of
-        0 -> -1;
-        N -> N - 1
+last_entry_id(Destination, Tenant) ->
+    case count_last_page(0, high_watermark(), Destination, Tenant, 0, -1) of
+        -1 -> -1;
+        Last -> Last
+    end.
+
+%% Return the last destination-wide B belonging to Tenant. Unlike Produce's
+%% base receipt, this is a tenant-filtered last-id query, never count - 1.
+count_last_page(From, High, _Destination, _Tenant, _Index, Last) when From >= High ->
+    Last;
+count_last_page(From, High, Destination, Tenant, Index, Last) ->
+    try broker_queue:read_from(?PARTITION, From, 128) of
+        {ok, [], _Next} ->
+            Last;
+        {ok, Page, Next} ->
+            {Index1, Last1} =
+                lists:foldl(
+                  fun({_Abs, #broker_message{destination = D, tenant_id = T}},
+                      {I, L}) when D =:= Destination ->
+                          case T =:= Tenant of
+                              true -> {I + 1, I};
+                              false -> {I + 1, L}
+                          end;
+                     (_, Acc) -> Acc
+                  end, {Index, Last}, Page),
+            From1 = case Next > From of true -> Next; false -> From + length(Page) end,
+            count_last_page(From1, High, Destination, Tenant, Index1, Last1);
+        {error, _} ->
+            Last
+    catch
+        _:_ -> Last
     end.
 
 high_watermark() ->
