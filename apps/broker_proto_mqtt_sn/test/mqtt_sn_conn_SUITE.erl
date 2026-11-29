@@ -54,6 +54,7 @@ all() ->
      sleep_drops_qos0_but_delivers_qos1_after_wake,
      sleep_cap_denies_the_second_sleeper,
      sleep_expires_the_session_if_the_client_never_wakes,
+     sleep_asleep_gauge_tracks_the_census,
      qos_minus1_publishes_without_a_connection,
      stateless_publish_is_refused_under_deny,
      keepalive_timeout_ends_the_session,
@@ -807,6 +808,42 @@ sleep_expires_the_session_if_the_client_never_wakes(Config) ->
     send(S, Port, #{type => pingreq, client_id => <<"sn-exp-sub">>}),
     #{type := disconnect, duration := 0} = expect(S, disconnect),
     close(S).
+
+%% The node keeps a live census of sleeping sessions in the `mqtt_sn_asleep'
+%% gauge: +1 when a sleep is granted, -1 when the session wakes (PINGREQ) and
+%% -1 again when a sleeping session expires without ever waking (stop normal).
+%% gauge_add/2 answers the new value, so the census is directly readable. The
+%% sleep cases above observe the wire behaviour (DISCONNECT echo, backlog
+%% delivery, refusal) but never the gauge; a regression that dropped the +1 on
+%% grant, or the -1 on wake, would silently desync the census the operator reads.
+%% This case walks the gauge across a full sleep -> wake cycle and asserts it
+%% returns to its starting value.
+sleep_asleep_gauge_tracks_the_census(Config) ->
+    Port = ?config(port, Config),
+    S = open(),
+    P = open(),
+    connect(S, Port, <<"sn-gauge-sub">>, #{duration => 30}),
+    connect(P, Port, <<"sn-gauge-pub">>),
+    _ = subscribe(S, Port, <<"sn/gauge/t">>, 1),
+    _ = register_topic(P, Port, <<"sn/gauge/t">>),
+    Base = gauge_asleep(),
+    %% Ask to sleep: the census counts this session up.
+    send(S, Port, #{type => disconnect, duration => 30}),
+    #{type := disconnect, duration := 30} = expect(S, disconnect),
+    timer:sleep(200),
+    ?assertEqual(Base + 1, gauge_asleep()),
+    %% Wake it: the census counts it back down.
+    send(S, Port, #{type => pingreq, client_id => <<"sn-gauge-sub">>}),
+    #{type := pingresp} = expect(S, pingresp),
+    timer:sleep(200),
+    Base = gauge_asleep(),
+    close(S),
+    close(P).
+
+gauge_asleep() ->
+    case broker_metrics:gauge_add(mqtt_sn_asleep, 0) of
+        N when is_integer(N) -> N
+    end.
 
 qos_minus1_publishes_without_a_connection(Config) ->
     Port = ?config(port, Config),
