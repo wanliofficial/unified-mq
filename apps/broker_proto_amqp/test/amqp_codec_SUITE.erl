@@ -25,6 +25,7 @@ all() ->
      empty_table,
      content_header_roundtrip,
      properties_roundtrip_with_ce_headers,
+     properties_roundtrip_covers_every_field,
      frame_over_max_is_refused_not_buffered,
      decimal_roundtrips].
 
@@ -158,4 +159,35 @@ properties_roundtrip_with_ce_headers(_Config) ->
     ?assertEqual(0, maps:get(priority, Decoded)),
     %% No properties at all is still the compact form.
     <<60:16, 0:16, 0:64, 0:16>> = amqp_codec:encode_content_header(0, #{}),
+    ok.
+
+%% `properties/0' lists 14 basic-properties, each with its own flag bit and
+%% wire type (shortstr/table/octet/longlong).  Only 4 of them were round-trip
+%% tested (content_type, headers, delivery_mode, priority); the other 10 --
+%% including the AMQP correlation_id/reply_to/expiration and the CloudEvents
+%% message_id/timestamp/type -- were never exercised.  A wrong flag bit, a
+%% swapped wire type, or a property that silently falls out of the fold would
+%% only surface on a real client that used it.  Round-trip all 14 at once so
+%% every flag bit and every `encode_prop'/'decode_prop' arm is covered.
+properties_roundtrip_covers_every_field(_Config) ->
+    Props = #{content_type => <<"application/json">>,
+              content_encoding => <<"utf-8">>,
+              headers => #{<<"x-custom">> => <<"v">>},
+              delivery_mode => 2,
+              priority => 7,
+              correlation_id => <<"corr-42">>,
+              reply_to => <<"reply.queue">>,
+              expiration => <<"60000">>,
+              message_id => <<"msg-1">>,
+              timestamp => 1700000000,
+              type => <<"report">>,
+              user_id => <<"guest">>,
+              app_id => <<"unified-mq">>,
+              cluster_id => <<"cluster-a">>},
+    Bin = amqp_codec:encode_content_header(42, Props),
+    {60, 0, 42, PropsBin} = amqp_codec:decode_content_header(Bin),
+    {Decoded, <<>>} = amqp_codec:decode_properties(PropsBin),
+    %% Every field survives the wire, and the decoded map carries exactly the
+    %% 14 fields we set -- no dropped property, no stray key.
+    ?assertEqual(Props, Decoded),
     ok.
