@@ -26,6 +26,7 @@ all() ->
      invalid_policy_is_rejected,
      non_message_input_is_rejected,
      cloud_event_record_matches_readme_3_1,
+     to_map_drops_undefined_and_keeps_extensions,
      structured_roundtrip_preserves_extensions,
      missing_required_attributes_rejected,
      wrong_core_types_rejected,
@@ -139,6 +140,44 @@ cloud_event_record_matches_readme_3_1(_Config) ->
     #{} = Event#cloud_event.extensions,
     undefined = Event#cloud_event.data,
     undefined = Event#cloud_event.data_base64,
+    ok.
+
+%% `broker_event_codec:to_map/1' is the record → map adapter that lets a
+%% `#cloud_event{}' be handed to the map-based `#broker_message{}.event' slot
+%% (ADR-009 §9.1).  It was exported but never exercised: a regression in the
+%% `undefined' filter would smuggle absent optional fields into the event view
+%% as the atom `undefined', and dropping the identity clause for maps would
+%% silently re-shape an event that was already a map.  Both are invisible until
+%% a consumer reads the field.  Pin the two shapes it must produce.
+to_map_drops_undefined_and_keeps_extensions(_Config) ->
+    %% A record with only the required attributes set: the four required fields
+    %% plus `extensions' survive; every optional field that is `undefined' is
+    %% absent (not present-as-`undefined'), so `maps:is_key' tells the truth.
+    Minimal = #cloud_event{id = <<"e1">>, source = <<"/s3">>,
+                           type = <<"demo">>},
+    MinimalMap = broker_event_codec:to_map(Minimal),
+    #{specversion := <<"1.0">>, id := <<"e1">>, source := <<"/s3">>,
+      type := <<"demo">>, extensions := #{}} = MinimalMap,
+    false = maps:is_key(subject, MinimalMap),
+    false = maps:is_key(time, MinimalMap),
+    false = maps:is_key(data, MinimalMap),
+    false = maps:is_key(data_base64, MinimalMap),
+    %% A fully-populated record keeps every field it set, including a non-empty
+    %% `extensions' table and the binary `data' body.
+    Full = #cloud_event{id = <<"e2">>, source = <<"/s3">>, type = <<"demo">>,
+                        subject = <<"s">>, time = <<"2026-11-30T00:00:00Z">>,
+                        datacontenttype = <<"application/json">>,
+                        dataschema = <<"https://example/schema">>,
+                        extensions = #{<<"k">> => <<"v">>},
+                        data = <<"body">>},
+    FullMap = broker_event_codec:to_map(Full),
+    #{subject := <<"s">>, datacontenttype := <<"application/json">>,
+      dataschema := <<"https://example/schema">>,
+      extensions := #{<<"k">> := <<"v">>}, data := <<"body">>} = FullMap,
+    %% A map input is the identity: an event already shaped as a map must come
+    %% back unchanged, not re-derived from a record.
+    AsMap = #{id => <<"e3">>, custom => 42},
+    AsMap = broker_event_codec:to_map(AsMap),
     ok.
 
 %%%_* Structured codec -------------------------------------------------------
