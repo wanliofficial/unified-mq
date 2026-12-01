@@ -23,6 +23,7 @@ all() ->
      agent_card_registration_is_serialized,
      push_config_crud_and_tenant_isolation,
      version_bump_broadcasts,
+     config_bump_wrapper_increments_and_broadcasts,
      reconcile_notices_a_direct_table_write,
      outbox_stays_pending_without_a_publisher,
      outbox_publishes_and_marks_rows,
@@ -206,6 +207,31 @@ version_bump_broadcasts(_Config) ->
     after 100 ->
         ok
     end.
+
+config_bump_wrapper_increments_and_broadcasts(_Config) ->
+    %% `broker_meta_config:bump/1' is the local wrapper for the version bump.
+    %% `broker_meta:bump_version/1' (tested above) reaches the gen_server with
+    %% the same `{bump, Changed}' message but *bypasses* this exported wrapper,
+    %% so the wrapper itself had no direct caller and no test: a mutation that
+    %% dropped `Changed' or skipped the bump would pass unnoticed.
+    {ok, Ref} = broker_meta_config:subscribe(),
+    {ok, 1} = broker_meta_config:bump(tenant_added),
+    receive
+        {broker_config, 1, tenant_added} -> ok
+    after 1000 ->
+        ct:fail(no_notification)
+    end,
+    %% The cached version and the persisted row agree with the bump.
+    ?assertEqual(1, broker_meta_config:cached_version()),
+    ?assertEqual(1, broker_meta:version()),
+    %% A second bump advances the version and preserves the new payload.
+    {ok, 2} = broker_meta_config:bump(other),
+    receive
+        {broker_config, 2, other} -> ok
+    after 1000 ->
+        ct:fail(no_second_notification)
+    end,
+    ok = broker_meta_config:unsubscribe(Ref).
 
 reconcile_notices_a_direct_table_write(_Config) ->
     {ok, Ref} = broker_meta_config:subscribe(),
