@@ -43,6 +43,7 @@ all() ->
      single_metadata_preserves_ordering_key,
      single_metadata_preserves_base64_partition_key_flag,
      last_message_id_response_wire_fields,
+     message_id_wire_structure,
      empty_payload_section_is_rejected,
      lookup_response_is_direct,
      non_payload_command_rejects_trailing_bytes].
@@ -516,6 +517,25 @@ last_message_id_response_wire_fields(_Config) ->
                    message_id => 7}, Decoded),
     Frame = iolist_to_binary(pulsar_codec:encode_last_message_id_response(44, 7)),
     ?assertEqual(Decoded, element(2, pulsar_codec:decode_frame(Frame))),
+    ok.
+
+message_id_wire_structure(_Config) ->
+    %% `pulsar_codec:message_id/1' builds the wire bytes for a MessageId:
+    %% ledgerId=1 (single-ledger broker), the caller-supplied entryId, and
+    %% partition=-1 (unpartitioned).  The broker stamps producer-name and
+    %% sequence-id into this structure on every send-receipt, so a wrong field
+    %% number or value would silently mislabel every message on the wire.
+    %% The encoder uses varints with field tags; the decoder in
+    %% `last_message_id_response_wire_fields' proves the wire layout is
+    %% `[tag1][varint(1)][tag2][varint(EntryId)][tag3][varint(-1)]'.
+    Expected = enc_fields([varint(1, 1), varint(2, 0), varint(3, -1)]),
+    Actual = iolist_to_binary(pulsar_codec:message_id(0)),
+    ?assertEqual(Expected, Actual),
+    %% A non-zero entryId produces different bytes.
+    Expected42 = enc_fields([varint(1, 1), varint(2, 42), varint(3, -1)]),
+    Actual42 = iolist_to_binary(pulsar_codec:message_id(42)),
+    ?assertEqual(Expected42, Actual42),
+    ?assertNotEqual(Actual, Actual42),
     ok.
 
 empty_payload_section_is_rejected(_Config) ->
