@@ -9,6 +9,8 @@
 
 -compile([export_all, nowarn_export_all]).
 
+-include_lib("stdlib/include/assert.hrl").
+
 all() ->
     [disabled_by_default,
      disabled_is_always_valid,
@@ -21,7 +23,8 @@ all() ->
      transport_is_ssl_when_enabled,
      listener_opts_build_a_working_ssl_listener,
      reload_is_a_noop_when_disabled,
-     redacted_config_never_contains_key_material].
+     redacted_config_never_contains_key_material,
+     common_name_extracts_the_subject_cn].
 
 -define(DIR, "tls_test").
 
@@ -149,6 +152,18 @@ redacted_config_never_contains_key_material(Config) ->
     Cert = proplists:get_value(certfile, Config),
     true = maps:get(certfile, Map) =:= Cert,
     ok.
+
+%% @doc S11-D: the subject Common Name of a DER-encoded peer certificate is the
+%% identity key mTLS maps to the `users' table. The fixture is self-signed with
+%% `-subj /CN=localhost'.
+common_name_extracts_the_subject_cn(Config) ->
+    Cert = proplists:get_value(certfile, Config),
+    {ok, Pem} = file:read_file(Cert),
+    [{'Certificate', Der, _} | _] = public_key:pem_decode(Pem),
+    ?assertEqual(<<"localhost">>, broker_security_tls:common_name(Der)),
+    %% Garbage and non-binary input must never crash the handshake path.
+    ?assertEqual(undefined, broker_security_tls:common_name(<<"not a cert">>)),
+    ?assertEqual(undefined, broker_security_tls:common_name(undefined)).
 
 %%%_* Helpers -------------------------------------------------------------
 

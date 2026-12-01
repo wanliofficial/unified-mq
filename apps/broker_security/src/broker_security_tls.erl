@@ -21,8 +21,10 @@
 %% behaviour and is documented in `docs/operations.md'.
 -module(broker_security_tls).
 
+-include_lib("public_key/include/public_key.hrl").
+
 -export([enabled/0, config/0, listener_opts/0, transport/0, validate/0,
-         reload/0, redacted_config/0]).
+         reload/0, redacted_config/0, common_name/1]).
 
 -export_type([config/0]).
 
@@ -138,3 +140,32 @@ redacted_config() ->
       verify => maps:get(verify, Cfg),
       fail_if_no_peer_cert => maps:get(fail_if_no_peer_cert, Cfg),
       versions => maps:get(versions, Cfg)}.
+
+-define(OID_CN, {2, 5, 4, 3}).
+
+%% @doc Subject Common Name of a DER-encoded X.509 certificate, or `undefined'
+%% when the certificate cannot be parsed or carries no CN. mTLS (S11-D) uses the
+%% verified client cert's CN as the `users' key -- the same key PSK uses -- so the
+%% ACL and tenant story stay identical across credential modes. Decoding never
+%% throws on bad input: a handshake must not crash on a malformed peer cert.
+-spec common_name(binary()) -> binary() | undefined.
+common_name(Der) when is_binary(Der) ->
+    try
+        #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{subject = Subject}} =
+            public_key:pkix_decode_cert(Der, otp),
+        {rdnSequence, RDNs} = Subject,
+        case [ATV#'AttributeTypeAndValue'.value || RDN <- RDNs, ATV <- RDN,
+                   ATV#'AttributeTypeAndValue'.type =:= ?OID_CN] of
+            [Value | _] -> cn_value(Value);
+            [] -> undefined
+        end
+    catch
+        _:_ -> undefined
+    end;
+common_name(_) ->
+    undefined.
+
+cn_value({_Type, V}) -> cn_value(V);
+cn_value(V) when is_binary(V) -> V;
+cn_value(V) when is_list(V) -> list_to_binary(V);
+cn_value(_) -> undefined.
