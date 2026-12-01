@@ -210,7 +210,7 @@ ADR-030 §D1 把 CoAP 定为 S11 唯一进入实现评审的协议。`s11-coap.m
    - 为什么：容量是「表」的属性，acceptor 看不到表；把判定放在 acceptor 会需要跨进程同步，而 `{dtls_abandoned}` 这条补丁正是「只记不释放」的必然结果（规格复审 B1）。表从 S11-B 的五张扩到六张（+`principal_sessions`），姿态不变。
    - 留痕：`coap_listener.erl` 的 `admit_session/4`、`drop_session/2`、`dtls_abandoned` 分支；`coap_dtls_SUITE` 的 `dtls_session_cap` / `dtls_per_principal_cap` / `dtls_abandoned_releases_slot` / `dtls_close_cleans_up`。
 
-- **对照结论**：D2（Observe 归订阅层）、D3（CON 通知是 datagram 级重传、不是 QoS 1）、D4（filter 即 destination）、D6（metrics 不扩容、有界簿记）在 S11-C 继续成立；D5（DTLS）**按 PSK-only 交付**，证书/mTLS 是已决非目标；D7（Block1、无 Block2）不变。**D5 的「DTLS」不再是「未做」**；libcoap 真实客户端证据当时单列推迟，**已由下一节补齐**。**冻结文本未改**，本节只追加落地事实。
+- **对照结论**：D2（Observe 归订阅层）、D3（CON 通知是 datagram 级重传、不是 QoS 1）、D4（filter 即 destination）、D6（metrics 不扩容、有界簿记）在 S11-C 继续成立；D5（DTLS）**按 PSK-only 交付**，证书/mTLS 是已决非目标；D7（Block1、无 Block2）不变。**D5 的「DTLS」不再是「未做」**；libcoap 真实客户端证据当时单列推迟，**已由下一节补齐**。**冻结文本未改**，本节只追加落地事实。 **（2026-12-01 更新：证书/mTLS 已由 S11-D 交付，见本节末「落地记录」；OSCORE 仍为非目标。）**
 
 ### S11-C 互操作证据补充（2026-11-16）
 
@@ -247,3 +247,21 @@ ADR-030 §D1 把 CoAP 定为 S11 唯一进入实现评审的协议。`s11-coap.m
    - 留痕：`coap_dtls_SUITE` 的 `unknown_identity_is_refused`；`libcoap_compat.py` 的 `coaps-wrong-psk` / `coaps-unknown-identity`。
 
 - **对照结论（补充）**：D1（自写编解码）被证据反向确认——`coap_codec` 从未充当客户端，全部互通结论来自本仓库控制的实现之外。D5 的 PSK-only 姿态在真实客户端上成立。**D7 的两条 Block1 语义按 RFC 7959 校正，Block2 仍未做**，且已作为限制写进能力矩阵。「libcoap 证据单列推迟」这一状态**结束**。**冻结文本未改**，本节只追加落地事实。
+
+### 落地记录：S11-D coaps 证书 / mTLS（2026-12-01）
+
+S11-C 按 PSK-only、cert-free 交付时，把「证书/mTLS」写成了「已决非目标」（见上文
+「落地偏差」第 1 条）。本阶段（S11-D）推翻该非目标，把 ADR-031 D5 / R-T2 原本的
+P0 意图补回：
+
+- `coaps` 复用 `broker_security_tls` 的**同一份**服务器证书与 CA 材料（与 MQTT/WSS
+  同一 `tls` 块，D5/R-T2 §52），由 `init_dtls/1` 自动分叉：配了证书 → cert/mTLS，
+  否则有 `users` → 现有 PSK；`broker_security.coaps.credential_mode`（默认 `auto`）
+  可显式钉死 `psk` / `cert`。
+- 身份映射：已验证客户端证书的 **subject CN** 作为 username 查同一张 `users` 表
+  （与 PSK identity 同键），`tenant` 仍由 `broker_security:tenant_id/1` 推出。
+  **不新建凭据存储、不引入 KMS**（守 D5/R-T2 §53）。
+- 校验力度沿用既有 `verify` / `fail_if_no_peer_cert`：`verify_peer` 即 mTLS；
+  `verify_none` 为「仅服务器认证/加密」，此时无客户端身份、`principal = undefined`、
+  ACL 无法拒绝（与明文 UDP 同口径，如实声明）；不默认自签（守 §52）。
+- **OSCORE（RFC 8613）仍是非目标**，作为紧随其后的独立 spec，不在 S11-D 内。
