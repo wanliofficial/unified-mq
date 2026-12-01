@@ -210,7 +210,7 @@ ADR-030 §D1 把 CoAP 定为 S11 唯一进入实现评审的协议。`s11-coap.m
    - 为什么：容量是「表」的属性，acceptor 看不到表；把判定放在 acceptor 会需要跨进程同步，而 `{dtls_abandoned}` 这条补丁正是「只记不释放」的必然结果（规格复审 B1）。表从 S11-B 的五张扩到六张（+`principal_sessions`），姿态不变。
    - 留痕：`coap_listener.erl` 的 `admit_session/4`、`drop_session/2`、`dtls_abandoned` 分支；`coap_dtls_SUITE` 的 `dtls_session_cap` / `dtls_per_principal_cap` / `dtls_abandoned_releases_slot` / `dtls_close_cleans_up`。
 
-- **对照结论**：D2（Observe 归订阅层）、D3（CON 通知是 datagram 级重传、不是 QoS 1）、D4（filter 即 destination）、D6（metrics 不扩容、有界簿记）在 S11-C 继续成立；D5（DTLS）**按 PSK-only 交付**，证书/mTLS 是已决非目标；D7（Block1、无 Block2）不变。**D5 的「DTLS」不再是「未做」**；libcoap 真实客户端证据当时单列推迟，**已由下一节补齐**。**冻结文本未改**，本节只追加落地事实。 **（2026-12-01 更新：证书/mTLS 已由 S11-D 交付，见本节末「落地记录」；OSCORE 仍为非目标。）**
+- **对照结论**：D2（Observe 归订阅层）、D3（CON 通知是 datagram 级重传、不是 QoS 1）、D4（filter 即 destination）、D6（metrics 不扩容、有界簿记）在 S11-C 继续成立；D5（DTLS）**按 PSK-only 交付**，证书/mTLS 是已决非目标；D7（Block1、无 Block2）不变。**D5 的「DTLS」不再是「未做」**；libcoap 真实客户端证据当时单列推迟，**已由下一节补齐**。**冻结文本未改**，本节只追加落地事实。 **（2026-12-01 更新：证书/mTLS 已由 S11-D 交付，见本节末「落地记录」；OSCORE 已由 S11-E 交付，见文末「落地记录：S11-E」。）**
 
 ### S11-C 互操作证据补充（2026-11-16）
 
@@ -270,3 +270,16 @@ P0 意图补回：
   用 **libcoap v4.3.5 `coap-client`** 打真实 mTLS 监听器 **7/7 PASS**（含未知 CN /
   无证书 / 异 CA 三个负例，均以服务端 `unknown_principal` 日志为断言）。D1（自写编解码）
   因此继续被反向确认——`coap_codec` 从未在客户端一侧参与这些结论。
+
+### 落地记录：S11-E OSCORE（2026-12-01）
+
+S11-C / S11-D 把 OSCORE（RFC 8613）冻结为「紧随其后的独立 spec」。本阶段交付该 spec：
+
+- 端到端保护与 DTLS **正交**：可单独跑在明文 UDP 上（`oscore => required`），也可与
+  PSK/证书叠加；身份仍落回 `users` 表，`require_auth` 因此可以只列 `<<"coap">>`
+  （每个 UDP listener 都是 `oscore => required` 时）。
+- 决策与代价见 [`ADR-037`](037-coap-oscore.md)：响应复用请求 nonce（broker 不持有发送
+  序列号）、单一 `coap_oscore_store` 进程、`durable` 重放窗口是默认、`memory` 是显式弱化。
+- **仍不做**：OSCORE 与 Observe / Block-wise 叠加、组 OSCORE、附录 B.1.2 Echo 恢复、
+  OSCORE over TCP。`required` 部署因此没有通知能力，大于单数据报的表示无法分块读取。
+- 本节只追加落地事实，**冻结文本未改**。
