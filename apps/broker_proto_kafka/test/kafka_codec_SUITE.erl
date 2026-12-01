@@ -15,6 +15,7 @@ all() ->
      string_bytes_array_roundtrip,
      nullable_bytes_roundtrip,
      compact_values_roundtrip,
+     bool_roundtrip,
      crc32c_known_vector,
      record_batch_roundtrip,
      record_batch_multiple_records,
@@ -88,6 +89,16 @@ compact_values_roundtrip(_Config) ->
     {[<<"x">>, <<"yz">>], <<>>} =
         kafka_codec:get_compact_array(fun kafka_codec:get_compact_string/1, A),
     {#{}, <<>>} = kafka_codec:get_tagged_fields(kafka_codec:tagged_fields(#{})),
+    ok.
+
+bool_roundtrip(_Config) ->
+    %% Kafka booleans are a single byte: 0=false, 1=true.  The encoder and
+    %% decoder must agree on the wire representation, and the decoder must
+    %% handle the byte being followed by other data (it returns the rest).
+    ?assertEqual({true, <<>>}, kafka_codec:get_bool(kafka_codec:bool(true))),
+    ?assertEqual({false, <<>>}, kafka_codec:get_bool(kafka_codec:bool(false))),
+    ?assertEqual({true, <<"tail">>}, kafka_codec:get_bool(<<1, "tail">>)),
+    ?assertEqual({false, <<"tail">>}, kafka_codec:get_bool(<<0, "tail">>)),
     ok.
 
 crc32c_known_vector(_Config) ->
