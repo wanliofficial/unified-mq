@@ -110,7 +110,7 @@
 盘点时容易误判为缺口，实际是显式边界：
 
 - **CloudEvents 官方 Binding 逐字实现** —— S7 裁定**不立项**（MQTT 5 要求去前缀、Kafka 用 `ce_`、NATS 需 percent-encoding、WS 需子协议、AMQP 仅 1.0、Pulsar 无规范），见 `docs/roadmap.md:351-353`。
-- **CoAP** —— 证书/mTLS、OSCORE、over TCP/WebSocket、Observe 跨节点与崩溃恢复、Observe 通知分块（服务端 Block2 响应已于 11-20 交付）。
+- **CoAP** —— ~~证书/mTLS~~（**2026-12-01 S11-D 已交付**：`coaps` 复用 `broker_security_tls` 证书、证书 subject CN → `users` 表、`verify`/`fail_if_no_peer_cert` 沿用）、OSCORE（下一个独立 spec）、over TCP/WebSocket、Observe 跨节点与崩溃恢复、Observe 通知分块（服务端 Block2 响应已于 11-20 交付）。
 - **WebRTC / ICE** —— 媒体面、TURN over TCP/TLS/DTLS/5349、ICE-lite、Trickle、多人房间、速率限制闸门（`docs/security.md` §12.2/§12.3）。
 - **A2A / MCP / ACP** —— 18 条（SSE pending-bytes 闸门、ACP v2、JWT/JWKS/KMS 等，`docs/security.md` §12.1）。
 - **传输层** —— MQTT-SN Forwarder Encapsulation / 串口桥；QUIC 0-RTT / 多流 / 连接迁移；WS `permessage-deflate`。

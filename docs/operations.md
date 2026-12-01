@@ -29,14 +29,14 @@
 | WebRTC 信令 (WSS) | **无（默认不监听）** | WebSocket（明文可 TLS，wss） | `broker_proto_webrtc`（S10-A/B）。示例部署端口 8084，`listeners => []` 是出厂值。连接层（子协议 `webrtc.v1`、认证窗口、保活、帧上限）+ 房间注册表 + 五类事件 + `to` 进程直投 + 房间隔离/ACL；**媒体面不做**。见 §1.6 |
 | STUN / TURN | **无（默认不监听）** | STUN/TURN over **UDP**（无 TLS、无 DTLS） | `broker_ice`（S10-C）。出厂 `enabled => false`，**零 socket**；开了之后是 `3478/UDP`（STUN Binding + TURN）+ relay 段 `49152-65535/UDP`（可配窄区间）。TURN over TCP / 5349/TLS 与 DTLS **不做**（ADR-029 §D2）。见 §1.7 |
 | CoAP（明文 UDP） | **无（默认不监听）** | **UDP**（无 TLS；CON 去重 + Block1） | `broker_proto_coap`（S11-A/B）。出厂 `enabled => false` **零 socket**；开了之后 `5683/UDP`。明文方向没有 TLS 路径（见下行 coaps）。见 §1.8 |
-| CoAP over DTLS（coaps） | **无（默认不监听）** | **DTLS 1.2 / PSK**（cert-free） | `broker_proto_coap`（S11-C，同一 app）。listener 用 `transport => dtls` 逐个开启，建议端口 5684。**无证书 / 无 mTLS / 无 OSCORE**；PSK 由 `users` 表派生、realm 绑定。见 §1.8 |
+| CoAP over DTLS（coaps） | **无（默认不监听）** | **DTLS 1.2，PSK 或证书/mTLS（S11-D 起可选）** | `broker_proto_coap`（S11-C/D，同一 app）。listener 用 `transport => dtls` 逐个开启，建议端口 5684。配了证书走 mTLS、否则 PSK，`broker_security.coaps.credential_mode` 可覆盖；**无 OSCORE**。见 §1.8 |
 | 管理 API | 8090 | HTTP | `broker_admin`，默认只绑 `127.0.0.1` |
 
 TLS 由 `broker_security.tls.enabled` 一个开关统一控制，所有协议 listener 共用同一份证书配置同时切换（含 S10-A 起的 WebRTC 信令 listener）。见 `docs/security.md` §9。两个例外是 MQTT-SN（UDP 无 TLS，见下）与 MQTT over QUIC（只读证书，开关不是开关）。
 
 **例外是 MQTT-SN**：它的 payload 走 **UDP**，TLS 在这里不适用（需要 DTLS）。`broker_security.tls.enabled` **不影响 1884**，1884 永远是明文 UDP，DTLS 列为后续待办（`docs/security.md` §12 第 8 条）。**它不再是唯一**「明文且没有 TLS 路径」的端口——CoAP 的明文 UDP listener（5683）同样如此（见下一段）。
 
-**CoAP 是 UDP，但两个方向都有**：明文 UDP listener（默认 5683）与 `coaps`（DTLS 1.2 / PSK，默认建议 5684）由**同一个** `broker_proto_coap` 提供。明文 UDP 这条和 MQTT-SN 一样没有 TLS 路径，但 CoAP 整体不算「只有明文」——它另有 DTLS 方向。DTLS 是 cert-free PSK-only，不读 `broker_security.tls` 的证书，PSK 由 `users` 表派生、realm 绑定（见 §1.8）。**请求方向支持 Block1 分块，响应方向不支持 Block2，故单个响应上限约 1 KB**（见 §1.8）。
+**CoAP 是 UDP，但两个方向都有**：明文 UDP listener（默认 5683）与 `coaps`（DTLS 1.2，默认建议 5684）由**同一个** `broker_proto_coap` 提供。明文 UDP 这条和 MQTT-SN 一样没有 TLS 路径，但 CoAP 整体不算「只有明文」——它另有 DTLS 方向。`coaps` 自 S11-D 起支持**证书 / mTLS**：`broker_security.tls` 配了服务器证书就走 cert 模式（复用同一份证书与 CA，客户端证书 subject CN 查 `users` 表），否则走 PSK（由 `users` 表派生、realm 绑定），`broker_security.coaps.credential_mode => auto|psk|cert` 可显式覆盖（见 §1.8）。**请求方向支持 Block1 分块，响应方向不支持 Block2，故单个响应上限约 1 KB**（见 §1.8）。
 
 **QUIC 是另一个方向的例外**：它**没有明文模式**，握手本身就是 TLS 1.3，所以 `broker_security.tls.enabled` 对它不是「开关」而是「证书来源」——关掉这个开关不会让 14567 变明文，只会让 listener 找不到证书而**拒绝启动**（`{quic_requires_tls, Key}`，只影响这一个 app）。
 
@@ -509,7 +509,7 @@ const pc = new RTCPeerConnection({
 
 **日志（S10-D D.4，生命周期）**：`turn_allocation` 发两条 `?LOG_INFO`——`allocated`（`client` 5-tuple + `relay_port` + `username`）与 `released`（同上 + 粗粒度 `reason`：`normal`/`shutdown`/`abnormal`）。**永不记 key / 口令**（key 只在进程状态里）。排查 allocation 为何消失看 `released` 的 `reason`；排查建立速率看 `allocated` 的频率。`turn_auth` 仍是零 `logger` 调用（认证失败照旧纯状态转移）。
 
-### 1.8 CoAP / coaps（UDP 5683 明文 · 5684 DTLS-PSK，默认关闭，S11-A/B/C）
+### 1.8 CoAP / coaps（UDP 5683 明文 · 5684 DTLS：PSK 或证书/mTLS，默认关闭，S11-A/B/C/D）
 
 `broker_proto_coap` 是 CoAP（RFC 7252）的 UDP 前端，同一 app 提供两个方向：**明文 UDP**（S11-A，5683）与 **`coaps`（DTLS 1.2 / PSK，S11-C，建议 5684）**。资源路径**就是** `broker_router` 的 destination，没有第二套命名空间；`/.well-known/core` 由 retain / router / event 自动汇聚。出厂 `enabled => false` **零 socket**，装配进 release 但 `listeners => []` 时不开任何端口。
 
@@ -520,7 +520,7 @@ const pc = new RTCPeerConnection({
   {enabled, false},
   %% 明文 UDP listener；coaps listener 见下。port => 0 由内核分配。
   {listeners, [#{port => 5683},                          %% 明文
-                #{port => 5684, transport => dtls}]},     %% coaps：DTLS-PSK
+                #{port => 5684, transport => dtls}]},     %% coaps：DTLS（PSK 或证书/mTLS）
   {max_message_bytes, 65535},
   {dedup_window_ms, 247000},                              %% RFC 7252 §4.8.2 EXCHANGE_LIFETIME
   {max_dedup_entries, 4096},
@@ -546,7 +546,7 @@ const pc = new RTCPeerConnection({
 - **两个方向由 listener spec 决定**：`listeners` 里一条 spec 就是一个 socket，`transport => dtls` 的走 DTLS、其余走明文 UDP。想只开明文、只开 coaps、或都开都行；**默认 `[]` 一个都不开**。
 - **`coaps` 的 PSK 来自 `users` 表，realm 绑定**：`broker_security:psk_for_identity/1` 对 identity 查 `users` 的 `password`，派生 `SHA-256("unifiedmq-coaps-psk" ‖0‖ identity ‖0‖ realm ‖0‖ password)`（域分隔，含 0 分隔符防拼接歧义）。**realm 取自 `broker_security.coaps.realm`（默认 `<<"unifiedmq">>`，与 `broker_security.tls` 那份证书配置完全无关）**；realm 一旦上线不要改——改了等于让所有客户端手里的 PSK 失效（realm 是 key 的一部分）。
 - **`require_auth` 对两个方向分别校验**（`broker_proto_coap_app:guard/0`）：`coap`（明文）**不可能携带凭据**，出现在 `require_auth` 里直接启动失败 `{error, {require_auth_unsupported, coap}}`；`coaps` 要求认证时，**所有** enabled listener 必须都是 DTLS，否则 `{error, {require_auth_needs_dtls, coaps}}`。想强制认证就只开 coaps、并把 `coaps` 放进 `broker_security.require_auth`。
-- **PSK-only，没有证书 / 没有 mTLS**：DTLS 不加载任何证书，服务端从不证明自己；`ssl:listen` 强制 `{mode, binary}`。cert-based DTLS、OSCORE、CoAP over TCP/WebSocket **均不做**（ADR-031 非目标，见 `docs/security.md` §12.6）。
+- **PSK 或证书/mTLS 二选一（按配置自动分叉，S11-D）**：`broker_security.tls` 配了服务器证书（`enabled => true` + `certfile` + `keyfile`）时 `coaps` 走 cert/mTLS——复用与 MQTT/WSS **同一份**证书与 CA，客户端证书 subject CN 作为 username 查 `users` 表（`principal = CN`、`tenant = tenant_id(CN)`），`verify_peer` + `fail_if_no_peer_cert` 控制是否强制 mTLS；否则（`tls` 未启用 / 无证书）走现有 PSK。`broker_security.coaps.credential_mode => auto | psk | cert`（默认 `auto`）可显式钉死模式——例如 MQTT 开 TLS 但想 `coaps` 留 PSK 就设 `psk`。`verify_none` 为加密-only（无客户端身份、`principal = undefined`、ACL 无法拒绝，与明文 UDP 同口径）。**不默认自签**：生产走既有 CA 链。OSCORE、CoAP over TCP/WebSocket **仍不做**（ADR-031 非目标；OSCORE 单列后续 spec，见 `docs/security.md` §12.6）。
 - **Block1 与 Block2 均已支持（2026-11-20 更新）**：请求方向按 RFC 7959 分块重组（流键优先 `Request-Tag`、缺省 token；`2.31` 回**收到的**块号）。**响应方向支持 Block2 分块**：GET 带 `block2:{Num,_,ReqSize}` 时按客户端请求的块大小切片回送，末块 `More=false`；块大小完全由客户端 `ReqSize` 决定。**不带 `block2` 的 GET 行为不变**——整条响应一个数据报发出，此时真实客户端（libcoap v4.3.5，默认接收 PDU 1500 B）仍会丢弃超过约 1.1 KB 的响应（`coap_pdu_resize: pdu too big`），这是**非分块客户端的**限制，不是服务端上限：`max_message_bytes`（65535）也不是。**要想读回 >1.1 KB 的 retained 表示，请让客户端带 `block2` 选项**。**仍不做**：跨块响应缓存/重传（每块是当前 retained 状态的自包含投影）、Observe 通知的分块推送（通知仍是单数据报）。Block1 实测证据见 `test/protocol-compatibility/s11c/libcoap/`；Block2 见 `apps/broker_proto_coap/test/coap_block2_SUITE.erl`。
 - **串行握手是硬约束，不是可调旋钮**：PSK identity 只能被同步 `user_lookup_fun` 观察到，并发握手会串身份，因此 DTLS acceptor **单进程串行**跑 `accept → handshake → drain identity → offer → controlling_process → 移交`。代价是**握手速率约 41 次/秒**（p50 ~22 ms）——**冷启动时大批设备必须错峰上线**（见下「排查」与容量报告）。
 - **会话有界**：DTLS 会话表（`{IP,Port}` → socket）与每主体计数（`principal`/`tenant` → 会话数）都是**硬上限**（`max_dtls_sessions` / `dtls_max_sessions_per_principal`），超限拒绝新会话而非驱逐；关闭即释放（`terminate` 先关 listen socket 再关每条 peer）。九张运行期表里，随 peer 存活而存在的那**六张**（`peers`/`socks`/`idents`/`principal_sessions`/`observes`/`pending`）在关闭后归零（`dtls_close_cleans_up` 断言），其余三张（`dedup`/`endpoints`/`block1`）由 1 s tick 清扫。

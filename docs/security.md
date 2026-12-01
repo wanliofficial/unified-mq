@@ -449,6 +449,8 @@ S11-C 交付了 CoAP over DTLS 1.2（PSK-only）：真实 PSK 客户端握手、
 8. **诱饵密钥是缓解而非消除**：未知身份回诱饵 PSK（而非 alert）消除了「时延/错误形态可区分」这一枚举 oracle，使未知用户与错口令在客户端看来一致。但**这不是**恒定时间保证——派生本身是 SHA-256（快），真正的握手失败仍发生在 Finished 校验；对能观测网络层重传模式的主动攻击者，理论上仍有细微信号。这一条的定位是「把明显的 oracle 关掉」，不是「证明不可枚举」。
 9. **DTLS 只在 `coaps` listener 上；明文 listener 不会升级**：同进程可以同时有 `transport => udp` 与 `transport => dtls` 的 listener，但明文 listener 的 datagram 永远不带身份。**没有**「明文进来、按源地址升级到 DTLS」的机制，也**没有**自动重定向（HTTP 式的 301 到 coaps）——客户端必须自己选 `coaps`。
 
+**S11-D 收口（2026-12-01）**：上面第 1 条「只有 PSK、没有证书」**已关闭**（§4.24.10 交付 `coaps` 证书 / mTLS）——`coaps` 复用 `broker_security_tls` 的同一份证书与 CA，凭据模式由 `coap_listener:init_dtls/1` 自动分叉（配证书 → cert，否则 `users` → PSK），`broker_security.coaps.credential_mode` 可显式钉死。mTLS 下客户端证书 subject CN 作为 username 查同一张 `users` 表，ACL / 租户与 PSK 一致；`verify_none` 为加密-only（无客户端身份、`principal = undefined`、ACL 无法拒绝，与明文 UDP 同口径）。**未关闭的部分仍成立**：OSCORE、会话恢复 / 重放窗口之外的保护（第 5 条）、集群级会话配额（第 4 条）、串行握手上限（第 3 条）——证书模式同样串行握手，速率口径见容量报告。不默认自签（`verify_peer` + `cacertfile` 走既有 CA）。
+
 ### 12.7 S12-D 跨节点投递的安全边界（2026-11-19 立）
 
 S12-D（ADR-034）多加了一类**节点间**调用：非 owner 上的 publish/read/subscribe 经 `rpc:call` 交给 owner。它**不改变任何协议侧的身份/ACL 语义**（判定仍在前端、转发不携带也不提升 `principal`/`tenant`），但确实扩大了一条**既有**的信任面，因此单独留痕：
