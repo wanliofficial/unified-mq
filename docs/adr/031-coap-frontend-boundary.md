@@ -265,3 +265,8 @@ P0 意图补回：
   `verify_none` 为「仅服务器认证/加密」，此时无客户端身份、`principal = undefined`、
   ACL 无法拒绝（与明文 UDP 同口径，如实声明）；不默认自签（守 §52）。
 - **OSCORE（RFC 8613）仍是非目标**，作为紧随其后的独立 spec，不在 S11-D 内。
+- **证据**：`coap_dtls_cert_SUITE` 8 例跑真实 DTLS 1.2 双向证书；真实第三方客户端
+  [`test/protocol-compatibility/s11d/libcoap/`](../../test/protocol-compatibility/s11d/libcoap/)
+  用 **libcoap v4.3.5 `coap-client`** 打真实 mTLS 监听器 **7/7 PASS**（含未知 CN /
+  无证书 / 异 CA 三个负例，均以服务端 `unknown_principal` 日志为断言）。D1（自写编解码）
+  因此继续被反向确认——`coap_codec` 从未在客户端一侧参与这些结论。

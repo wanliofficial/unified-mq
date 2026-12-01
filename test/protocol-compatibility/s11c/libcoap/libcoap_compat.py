@@ -427,18 +427,22 @@ CASES = {
 }
 
 NOT_COVERED = {
-    "block2": "the server does not implement block-wise responses, so a "
-              "response larger than libcoap's RX PDU (~%d bytes) is dropped "
-              "by the client; large retained payloads are stored but not "
-              "retrievable. Covered as a declared limit in "
-              "docs/protocol-compatibility.md §4.24.4." % RESPONSE_CEILING,
+    "block2": "server-side Block2 landed after this script was written "
+              "(2026-11-20, docs/protocol-compatibility.md §4.24.4), so this "
+              "PSK run still does its reads without `-b`; a response larger "
+              "than libcoap's RX PDU (~%d bytes) is dropped by the client. "
+              "Block2 itself is covered by coap_block2_SUITE and, over mTLS, "
+              "by the S11-D harness's mtls-block2-large-read case."
+              % RESPONSE_CEILING,
     "observe-notify": "coap-client can subscribe, but the S11-C gate is the "
                       "DTLS transport and request path; Observe notifications "
                       "are covered by coap_observe_SUITE with a byte-level "
                       "client.",
-    "certificate-mode": "libcoap built here supports PSK and PKI, but this "
-                        "broker only offers PSK over DTLS; certificates/mTLS "
-                        "are out of scope (ADR-031 §D5).",
+    "certificate-mode": "this script only speaks PSK. Certificate / mTLS "
+                        "`coaps` is delivered by S11-D and proven with the "
+                        "same libcoap client in "
+                        "test/protocol-compatibility/s11d/libcoap/ "
+                        "(docs/protocol-compatibility.md §4.24.10).",
 }
 
 
