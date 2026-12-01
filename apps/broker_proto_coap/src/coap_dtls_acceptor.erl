@@ -64,11 +64,20 @@ loop(ListenerPid, Listen, Opts) ->
 %% Handshake, capture the identity, ask the listener whether the session fits,
 %% and only then transfer ownership.
 %%
+%% PSK mode observes the identity through `user_lookup_fun' and the
+%% `{psk_identity, _}' message; cert mode has no lookup callback and reads the
+%% peer certificate after the handshake. `credential_mode' decides which.
+handshake(ListenerPid, Socket0, Opts) ->
+    case maps:get(credential_mode, Opts, psk) of
+        psk -> handshake_psk(ListenerPid, Socket0, Opts);
+        cert -> handshake_cert(ListenerPid, Socket0, Opts)
+    end.
+
 %% The drain runs on BOTH outcomes. A rejected peer's identity message arrives
 %% in this mailbox just like an accepted one's; leaving it there would make the
 %% NEXT connection inherit the wrong principal. That bug was measured, not
 %% imagined.
-handshake(ListenerPid, Socket0, Opts) ->
+handshake_psk(ListenerPid, Socket0, Opts) ->
     Timeout = maps:get(dtls_handshake_timeout_ms, Opts, 2000),
     %% Nothing from an earlier round may be mistaken for this peer's identity.
     _ = flush_identities(),
@@ -95,6 +104,38 @@ handshake(ListenerPid, Socket0, Opts) ->
             _ = flush_identities(),
             logger:debug("coap dtls handshake crashed ~p:~p", [Class, Reason]),
             ok
+    end.
+
+%% Certificate mode: the identity is the subject CN of the verified client
+%% certificate. A missing certificate is `undefined' (not an error) -- the
+%% listener decides whether anonymous is allowed (`verify_none') or must be
+%% refused (mTLS). No identity messages exist on this path, so nothing to drain.
+handshake_cert(ListenerPid, Socket0, Opts) ->
+    Timeout = maps:get(dtls_handshake_timeout_ms, Opts, 2000),
+    try ssl:handshake(Socket0, Timeout) of
+        {ok, Socket} ->
+            try ssl:peername(Socket) of
+                {ok, Peer} ->
+                    offer(ListenerPid, Socket, Peer, peer_cn(Socket));
+                _Other ->
+                    _ = ssl:close(Socket)
+            catch
+                _:_ -> _ = ssl:close(Socket)
+            end;
+        {error, Reason} ->
+            logger:debug("coap dtls cert handshake refused: ~p", [Reason]),
+            ok
+    catch
+        Class:Reason ->
+            logger:debug("coap dtls cert handshake crashed ~p:~p",
+                         [Class, Reason]),
+            ok
+    end.
+
+peer_cn(Socket) ->
+    case ssl:peercert(Socket) of
+        {ok, Der} -> broker_security_tls:common_name(Der);
+        {error, _} -> undefined
     end.
 
 %% Ask the listener to admit this session (it owns the caps and the tables),
