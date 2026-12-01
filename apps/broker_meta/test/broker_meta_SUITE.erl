@@ -25,7 +25,8 @@ all() ->
      version_bump_broadcasts,
      reconcile_notices_a_direct_table_write,
      outbox_stays_pending_without_a_publisher,
-     outbox_publishes_and_marks_rows].
+     outbox_publishes_and_marks_rows,
+     outbox_pending_is_the_read_view_of_unpublished_rows].
 
 %%%_* Fixtures --------------------------------------------------------------
 
@@ -248,6 +249,28 @@ outbox_publishes_and_marks_rows(_Config) ->
     All = broker_meta:all(config_outbox),
     2 = length(All),
     true = lists:all(fun(R) -> element(6, R) =/= undefined end, All),
+    ok.
+
+outbox_pending_is_the_read_view_of_unpublished_rows(_Config) ->
+    %% `broker_meta_outbox:pending/0' is the read-side counterpart of `drain/0':
+    %% it must expose exactly the config events `enqueue/2' wrote and that have
+    %% not been published yet, in sequence (insertion) order.  The export had no
+    %% caller and no test, so a break here (empty, wrong order, or including
+    %% published rows) would go unnoticed.
+    ?assertEqual([], broker_meta_outbox:pending()),
+    ok = broker_meta:enqueue(#{what => first}, 1),
+    ok = broker_meta:enqueue(#{what => second}, 2),
+    Pending = broker_meta_outbox:pending(),
+    %% The view agrees with the underlying pending_outbox/0 and is FIFO.
+    ?assertEqual(broker_meta:pending_outbox(), Pending),
+    ?assertEqual([#{what => first}, #{what => second}],
+                 [element(4, Row) || Row <- Pending]),
+    %% A row is "pending" only while it carries no published timestamp.
+    ?assert(lists:all(fun(Row) -> element(6, Row) =:= undefined end, Pending)),
+    %% Draining with no publisher publishes nothing, so the rows stay pending.
+    {ok, #{published := 0, pending := 2, reason := no_publisher}} =
+        broker_meta_outbox:drain(),
+    ?assertEqual(2, length(broker_meta_outbox:pending())),
     ok.
 
 push_config_crud_and_tenant_isolation(_Config) ->
