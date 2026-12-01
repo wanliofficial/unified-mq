@@ -22,6 +22,7 @@ all() ->
      fencing_rejects_a_stale_epoch,
      fencing_rejects_a_non_owner,
      guard_uses_the_epoch_carried_in_proto_meta,
+     token_reports_the_node_and_epoch,
      replication_is_ok_on_a_single_replica,
      replication_without_a_majority_fails,
      remote_append_normalises_a_successful_append,
@@ -157,6 +158,19 @@ guard_uses_the_epoch_carried_in_proto_meta(_Config) ->
     {error, {fenced, _}} = broker_cluster:guard_append(0, Stale, fsync),
     %% No epoch in the message: local ownership is still checked.
     ok = broker_cluster:guard_append(0, msg(#{}), fsync),
+    ok.
+
+token_reports_the_node_and_epoch(_Config) ->
+    %% `token/1' is the fencing token a writer carries: the node that owns the
+    %% partition plus the epoch it was fenced at.  A stale writer's token no
+    %% longer matches the live epoch, which is what makes split-brain writes
+    %% detectable.  It has no production caller (the guard/authorize functions
+    %% re-derive the epoch themselves) and was never tested directly.
+    {ok, 2} = broker_cluster:assign(0, node(), [node()], 2),
+    ?assertEqual({node(), 2}, broker_cluster:token(0)),
+    %% A partition with no metadata has no epoch; the token falls back to 0 so
+    %% any positive-epoch check still fails closed.
+    ?assertEqual({node(), 0}, broker_cluster:token(99)),
     ok.
 
 %%%_* Replication -----------------------------------------------------------
