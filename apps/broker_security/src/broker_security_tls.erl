@@ -24,7 +24,7 @@
 -include_lib("public_key/include/public_key.hrl").
 
 -export([enabled/0, config/0, listener_opts/0, transport/0, validate/0,
-         reload/0, redacted_config/0, common_name/1]).
+         reload/0, redacted_config/0, common_name/1, dtls_listener_opts/0]).
 
 -export_type([config/0]).
 
@@ -69,6 +69,34 @@ listener_opts() ->
                     {keyfile, maps:get(keyfile, Cfg)},
                     {verify, maps:get(verify, Cfg)},
                     {versions, maps:get(versions, Cfg)}],
+            WithCa = case maps:get(cacertfile, Cfg) of
+                         undefined -> Base;
+                         Ca -> [{cacertfile, Ca} | Base]
+                     end,
+            case maps:get(verify, Cfg) of
+                verify_peer ->
+                    [{fail_if_no_peer_cert, maps:get(fail_if_no_peer_cert, Cfg)}
+                     | WithCa];
+                _ ->
+                    WithCa
+            end
+    end.
+
+%% @doc Options for an `ssl:listen' DTLS socket (CoAP `coaps'). Same certificate
+%% material as `listener_opts/0' -- the ADR-031 rule that `coaps' shares the
+%% MQTT/WSS certificate -- but pinned to DTLS 1.2, the only DTLS version OTP
+%% supports here. Empty when TLS is disabled, mirroring `listener_opts/0'.
+-spec dtls_listener_opts() -> [ssl:tls_server_option()].
+dtls_listener_opts() ->
+    case enabled() of
+        false ->
+            [];
+        true ->
+            Cfg = config(),
+            Base = [{certfile, maps:get(certfile, Cfg)},
+                    {keyfile, maps:get(keyfile, Cfg)},
+                    {verify, maps:get(verify, Cfg)},
+                    {versions, ['dtlsv1.2']}],
             WithCa = case maps:get(cacertfile, Cfg) of
                          undefined -> Base;
                          Ca -> [{cacertfile, Ca} | Base]

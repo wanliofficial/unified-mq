@@ -24,7 +24,8 @@ all() ->
      listener_opts_build_a_working_ssl_listener,
      reload_is_a_noop_when_disabled,
      redacted_config_never_contains_key_material,
-     common_name_extracts_the_subject_cn].
+     common_name_extracts_the_subject_cn,
+     dtls_listener_opts_carry_pem_and_dtls_version].
 
 -define(DIR, "tls_test").
 
@@ -164,6 +165,25 @@ common_name_extracts_the_subject_cn(Config) ->
     %% Garbage and non-binary input must never crash the handshake path.
     ?assertEqual(undefined, broker_security_tls:common_name(<<"not a cert">>)),
     ?assertEqual(undefined, broker_security_tls:common_name(undefined)).
+
+%% @doc S11-D: DTLS listener options share the same cert material as `listener_opts/0'
+%% but pin DTLS 1.2 (the only DTLS OTP supports here).
+dtls_listener_opts_carry_pem_and_dtls_version(Config) ->
+    Cert = proplists:get_value(certfile, Config),
+    Key = proplists:get_value(keyfile, Config),
+    application:set_env(broker_security, tls,
+                        #{enabled => true, certfile => Cert, keyfile => Key,
+                          verify => verify_none}),
+    Opts = broker_security_tls:dtls_listener_opts(),
+    {certfile, Cert} = lists:keyfind(certfile, 1, Opts),
+    {keyfile, Key} = lists:keyfind(keyfile, 1, Opts),
+    %% DTLS is 1.2 here regardless of the TCP TLS versions in the same block.
+    {versions, ['dtlsv1.2']} = lists:keyfind(versions, 1, Opts),
+    %% verify_none must not force a client certificate.
+    false = lists:keyfind(fail_if_no_peer_cert, 1, Opts),
+    %% Disabled TLS builds no DTLS options at all.
+    application:set_env(broker_security, tls, #{enabled => false}),
+    ?assertEqual([], broker_security_tls:dtls_listener_opts()).
 
 %%%_* Helpers -------------------------------------------------------------
 
