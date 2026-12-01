@@ -14,6 +14,7 @@ all() ->
      first_event_must_be_a_creation_snapshot,
      history_lost_repair_is_idempotent,
      to_wire_shape_roundtrips,
+     created_offset_accessor_is_the_first_event_offset,
      mark_history_lost_is_terminal_failed].
 
 folds_creation_to_completed(_Config) ->
@@ -111,6 +112,22 @@ to_wire_shape_roundtrips(_Config) ->
     ?assertEqual(<<"c1">>, maps:get(<<"contextId">>, Wire)),
     %% No artifacts yet: the key is omitted rather than sent as `[]'.
     ?assertNot(maps:is_key(<<"artifacts">>, Wire)).
+
+created_offset_accessor_is_the_first_event_offset(_Config) ->
+    %% `created_offset/1' is the projection accessor for the broker offset of the
+    %% task-creation snapshot (the first event).  It must report the *first*
+    %% offset, not the last one: a task that has since been updated still
+    %% points its creation at where it began.  The accessor had no caller and no
+    %% test, so reading the wrong field would go unnoticed.
+    Events = [{10, event(task, 1, #{<<"task">> => task_json(submitted)})},
+              {11, status_event(2, working, false)},
+              {13, status_event(3, completed, true)}],
+    {ok, Proj} = a2a_task_projection:fold_events(<<"t1">>, <<"tenant">>, Events),
+    ?assertEqual(10, a2a_task_projection:created_offset(Proj)),
+    %% It is genuinely the *created* offset, distinct from the last offset.
+    ?assertEqual(13, maps:get(last_offset, Proj)),
+    ?assertNotEqual(maps:get(last_offset, Proj),
+                    a2a_task_projection:created_offset(Proj)).
 
 mark_history_lost_is_terminal_failed(_Config) ->
     Proj = a2a_task_projection:mark_history_lost(<<"t1">>, <<"tenant">>, 42),
