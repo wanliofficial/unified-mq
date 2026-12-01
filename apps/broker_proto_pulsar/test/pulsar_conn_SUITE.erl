@@ -126,6 +126,7 @@ all() ->
      infinite_ack_timeout_does_not_queue_deadlines,
      registry_restart_closes_existing_connections,
      registry_restart_does_not_unregister_a_replacement_consumer,
+     close_stops_the_registry_and_the_supervisor_restarts_it,
      sweep_delivery_budget_is_fair,
      sweep_scan_budget_is_enforced,
      sweep_expiration_budget_is_enforced,
@@ -1905,6 +1906,22 @@ registry_restart_does_not_unregister_a_replacement_consumer(Config) ->
                  test_close_consumer(<<"t0">>, Topic, <<"s">>, 10, OldOwner)),
     ?assertEqual([{<<"t0">>, Topic, <<"s">>, 1, 0, 0, 0, 0}],
                  pulsar_subscriptions:stats()),
+    ok.
+
+close_stops_the_registry_and_the_supervisor_restarts_it(_Config) ->
+    %% `pulsar_subscriptions:close/0' is the exported, name-based shutdown
+    %% helper (`gen_server:stop(?MODULE)').  It has no caller anywhere, and the
+    %% existing restart tests stop the process by pid (`gen_server:stop(Old)'),
+    %% so the wrapper itself was never exercised.  Its contract: when it
+    %% returns, the current registry process is dead (stop/1 is synchronous),
+    %% and the permanent supervisor brings a fresh one back.
+    Old = whereis(pulsar_subscriptions),
+    ?assert(is_pid(Old)),
+    ok = pulsar_subscriptions:close(),
+    ?assertNot(is_process_alive(Old)),
+    New = wait_for_registry_restart(Old),
+    ?assert(is_pid(New)),
+    ?assertNotEqual(Old, New),
     ok.
 
 sweep_delivery_budget_is_fair(Config) ->
