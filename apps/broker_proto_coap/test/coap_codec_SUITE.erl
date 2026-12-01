@@ -74,7 +74,10 @@ all() ->
      link_format_escapes_special_bytes,
      link_format_valueless_attribute,
      link_format_integer_attribute,
-     roundtrip_through_listener_bytes].
+     roundtrip_through_listener_bytes,
+     oscore_option_round_trips,
+     inner_message_matches_rfc8613_c4_plaintext,
+     inner_message_rejects_empty_payload_marker].
 
 decode_header_fields(_) ->
     Bin = <<64, 1, 18, 52>>,                 %% CON GET, TKL 0, code 0.01, id 0x1234
@@ -419,6 +422,40 @@ roundtrip_through_listener_bytes(_) ->
     ?assertEqual([{observe, 0}, {uri_path, <<"res">>}], coap_codec:options(M)),
     ?assertEqual(<<"hi">>, payload(M)),
     ?assertEqual(<<"res">>, coap_codec:destination(M)).
+
+oscore_option_round_trips(_) ->
+    Msg = #{type => con, code => {method, post}, id => 16#5D1F,
+            token => <<1, 2, 3, 4>>,
+            options => [{uri_host, <<"localhost">>}, {oscore, <<16#09, 16#14>>}],
+            payload => <<"ct">>},
+    {ok, Decoded} = decode(encode(Msg)),
+    ?assertEqual(<<16#09, 16#14>>, option(oscore, Decoded)),
+    %% Option 9 is critical (odd) and keeps its own name instead of being an
+    %% anonymous integer, so the listener can branch on it.
+    ?assertEqual([{uri_host, <<"localhost">>}, {oscore, <<16#09, 16#14>>}],
+                 coap_codec:options(Decoded)).
+
+inner_message_matches_rfc8613_c4_plaintext(_) ->
+    %% RFC 8613 C.4: the COSE plaintext is Code 0.01 + Uri-Path "tv1", no payload.
+    ?assertEqual(<<16#01, 16#B3, "tv1">>,
+                 coap_codec:encode_inner({method, get}, [{uri_path, <<"tv1">>}], <<>>)),
+    ?assertEqual({ok, #{code => {method, get},
+                        options => [{uri_path, <<"tv1">>}],
+                        payload => <<>>}},
+                 coap_codec:decode_inner(<<16#01, 16#B3, "tv1">>)),
+    %% A response carries its Code the same way (RFC 8613 C.7: 2.05 + payload).
+    ?assertEqual(<<16#45, 16#FF, "Hello World!">>,
+                 coap_codec:encode_inner({response, 2, 5}, [], <<"Hello World!">>)),
+    {ok, Resp} = coap_codec:decode_inner(<<16#45, 16#FF, "Hello World!">>),
+    ?assertEqual({response, 2, 5}, maps:get(code, Resp)),
+    ?assertEqual(<<"Hello World!">>, maps:get(payload, Resp)).
+
+inner_message_rejects_empty_payload_marker(_) ->
+    ?assertMatch({error, _}, coap_codec:decode_inner(<<16#45, 16#FF>>)),
+    ?assertMatch({error, _}, coap_codec:decode_inner(<<>>)),
+    %% Inner option deltas start at 0, so a first option numbered 9 (OSCORE)
+    %% decodes as OSCORE -- the inner layer must reject it later, not the codec.
+    {ok, #{options := [{oscore, _}]}} = coap_codec:decode_inner(<<16#02, 16#90>>).
 
 %%%_* Helpers --------------------------------------------------------------
 

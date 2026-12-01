@@ -47,6 +47,7 @@
          option/2, option/3, options/1, options/2, put_option/3, remove_option/2,
          uri_path/1, uri_query/1, destination/1,
          block/2, block_value/3,
+         encode_inner/3, decode_inner/1,
          content_format_id/1, content_format_name/1,
          link_format/1]).
 
@@ -87,6 +88,7 @@
 -define(PROXY_URI, 35).
 -define(PROXY_SCHEME, 39).
 -define(SIZE1, 60).
+-define(OSCORE, 9).
 
 %% Codes that carry a meaning beyond their numeric value.
 -define(CODE_EMPTY, 0).
@@ -207,6 +209,7 @@ option_name(?SIZE2) -> size2;
 option_name(?PROXY_URI) -> proxy_uri;
 option_name(?PROXY_SCHEME) -> proxy_scheme;
 option_name(?SIZE1) -> size1;
+option_name(?OSCORE) -> oscore;
 option_name(N) -> N.
 
 option_number(if_match) -> ?IF_MATCH;
@@ -228,6 +231,7 @@ option_number(size2) -> ?SIZE2;
 option_number(proxy_uri) -> ?PROXY_URI;
 option_number(proxy_scheme) -> ?PROXY_SCHEME;
 option_number(size1) -> ?SIZE1;
+option_number(oscore) -> ?OSCORE;
 option_number(N) when is_integer(N), N >= 0 -> N.
 
 decode_value(Number, Value) when Number =:= ?BLOCK1; Number =:= ?BLOCK2 ->
@@ -576,3 +580,30 @@ hex(B) ->
 
 hex_digit(N) when N < 10 -> $0 + N;
 hex_digit(N) -> $A + N - 10.
+
+%%%_* OSCORE Inner message (RFC 8613 5.3) -----------------------------------
+
+%% @doc The plaintext of a COSE_Encrypt0 object: Code, then the Class E options
+%% encoded with deltas starting at 0, then an optional payload with the usual
+%% 0xFF marker. Deliberately NOT a full CoAP message: version, type, token and
+%% Message ID stay Outer (RFC 8613 4.2). Keeping this here (rather than in
+%% `coap_oscore') means the wire rules live in exactly one module.
+-spec encode_inner(code(), [{option_name(), term()}], binary()) -> binary().
+encode_inner(Code, Options, Payload) ->
+    <<(encode_code(Code)):8,
+      (encode_options(numbered(Options)))/binary,
+      (payload_marker(Payload))/binary, Payload/binary>>.
+
+-spec decode_inner(binary()) ->
+          {ok, #{code := code(), options := [{option_name(), term()}],
+                 payload := binary()}}
+        | {error, term()}.
+decode_inner(<<>>) ->
+    {error, empty_inner_message};
+decode_inner(<<Code:8, Rest/binary>>) ->
+    case decode_options(Rest, 0, []) of
+        {ok, Options, Payload} ->
+            {ok, #{code => decode_code(Code), options => Options, payload => Payload}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
