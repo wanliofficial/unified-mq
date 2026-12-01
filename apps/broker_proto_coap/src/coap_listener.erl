@@ -155,12 +155,43 @@ init_udp(Cfg) ->
 %% not a safe default (design §4.3).
 init_dtls(Cfg) ->
     {ok, _} = application:ensure_all_started(ssl),
-    case has_users() of
-        false ->
-            {stop, {dtls_no_credentials}};
-        true ->
-            start_dtls(Cfg)
+    %% S11-D: the credential mode is decided here. A configured server
+    %% certificate means cert/mTLS; otherwise a non-empty `users' table means the
+    %% existing PSK path. `broker_security.coaps.credential_mode' can pin either.
+    Mode = resolve_credential_mode(),
+    Cfg1 = Cfg#{credential_mode => Mode},
+    case Mode of
+        cert ->
+            case has_server_cert() of
+                true -> start_dtls_cert(Cfg1);
+                false -> {stop, {dtls_no_credentials}}
+            end;
+        psk ->
+            case has_users() of
+                true -> start_dtls_psk(Cfg1);
+                false -> {stop, {dtls_no_credentials}}
+            end
     end.
+
+%% `auto' (the default) forks on what is actually configured: cert material
+%% wins, because that is the ADR-031 D5 intent (coaps shares the MQTT/WSS cert).
+%% The explicit modes are an escape hatch -- e.g. MQTT on TLS but coaps on PSK.
+resolve_credential_mode() ->
+    case application:get_env(broker_security, coaps, #{}) of
+        #{credential_mode := psk} -> psk;
+        #{credential_mode := cert} -> cert;
+        _ ->
+            case has_server_cert() of
+                true -> cert;
+                false -> psk
+            end
+    end.
+
+has_server_cert() ->
+    Cfg = broker_security_tls:config(),
+    broker_security_tls:enabled() andalso
+        maps:get(certfile, Cfg) =/= undefined andalso
+        maps:get(keyfile, Cfg) =/= undefined.
 
 %% Read through `redacted_config/0' rather than the listener poking at
 %% `broker_security''s internals: it is the public view of the identity table and
@@ -169,7 +200,7 @@ has_users() ->
     Users = maps:get(users, broker_security:redacted_config(), []),
     Users =/= [].
 
-start_dtls(Cfg) ->
+start_dtls_psk(Cfg) ->
     Port = maps:get(port, Cfg),
     Suites = cert_free_psk_suites(),
     case Suites of
@@ -212,6 +243,46 @@ start_dtls(Cfg) ->
                     {stop, {bind_failed, Port, Reason}}
             end
     end.
+
+%% S11-D: certificate/mTLS DTLS listener. Same shape as the PSK branch, but the
+%% listen options come from `broker_security_tls:dtls_listener_opts/0' (the same
+%% cert + CA material MQTT/WSS use) and no `user_lookup_fun' is involved -- the
+%% identity is the verified peer certificate's CN, read by the acceptor.
+start_dtls_cert(Cfg) ->
+    Port = maps:get(port, Cfg),
+    case cert_dtls_suites() of
+        [] ->
+            {stop, {dtls_no_suites}};
+        Suites ->
+            Self = self(),
+            {ok, Acceptor} = coap_dtls_acceptor:start_link(Self, Cfg),
+            ListenOpts = [{protocol, dtls},
+                          {ciphers, Suites}]
+                         ++ broker_security_tls:dtls_listener_opts()
+                         ++ [{reuseaddr, true},
+                             {mode, binary},
+                             {active, false}],
+            case ssl:listen(Port, ListenOpts) of
+                {ok, Listen} ->
+                    {ok, {_Addr, ActualPort}} = ssl:sockname(Listen),
+                    Acceptor ! {listen_socket, Listen},
+                    {ok, #st{socket = undefined, port = ActualPort, cfg = Cfg,
+                             transport = dtls, dtls_listen = Listen,
+                             dtls_acceptor = Acceptor},
+                     {continue, refill}};
+                {error, Reason} ->
+                    {stop, {bind_failed, Port, Reason}}
+            end
+    end.
+
+%% Cert-capable DTLS 1.2 suites: ECDHE only (forward secrecy) and AEAD only,
+%% mirroring the PSK set's AEAD preference. The server's RSA/ECDSA certificate
+%% picks `ecdhe_rsa' / `ecdhe_ecdsa' respectively.
+cert_dtls_suites() ->
+    [S || S <- ssl:cipher_suites(all, 'dtlsv1.2'),
+          lists:member(maps:get(key_exchange, S, none), [ecdhe_ecdsa, ecdhe_rsa]),
+          lists:member(maps:get(cipher, S, none),
+                       [aes_128_gcm, aes_256_gcm, chacha20_poly1305])].
 
 %% The PSK callback. The identity is a username in `broker_security''s table;
 %% resolving it IS the admission decision, and the key is derived from the stored
@@ -822,16 +893,10 @@ admit_session(Identity, Peer, Socket, #st{peers = Peers, cfg = Cfg} = St) ->
         true ->
             {refuse, session_cap};
         false ->
-            %% An identity that did not arrive is a handshake that must not be
-            %% admitted: the whole point of DTLS here is that `principal' is
-            %% proven. (It cannot happen on the PSK path -- the lookup either
-            %% supplies the key or fails the handshake -- but the guard keeps
-            %% the invariant local.)
-            case Identity of
-                undefined ->
-                    {refuse, no_identity};
-                _ ->
-                    Principal = Identity,
+            case resolve_principal(Identity, Cfg) of
+                {refuse, Why} ->
+                    {refuse, Why};
+                {ok, Principal} ->
                     PerCap = maps:get(dtls_max_sessions_per_principal, Cfg, 16),
                     case maps:get(Principal, St#st.principal_sessions, 0) >= PerCap of
                         true ->
@@ -853,6 +918,47 @@ admit_session(Identity, Peer, Socket, #st{peers = Peers, cfg = Cfg} = St) ->
             end
     end.
 
+%% PSK always proves an identity (a miss fails the handshake, so `undefined'
+%% cannot reach here). Cert mode proves a CN when the client presents a
+%% certificate; `undefined' is admitted only in the encryption-only modes
+%% (`verify_none', or an optional client certificate), matching plain UDP's
+%% semantics. A cert CN that is not in the `users' table is refused, not
+%% silently admitted: the CN IS the username.
+resolve_principal(undefined, Cfg) ->
+    case allow_anonymous(Cfg) of
+        true -> {ok, undefined};
+        false -> {refuse, no_identity}
+    end;
+resolve_principal(Identity, Cfg) ->
+    case maps:get(credential_mode, Cfg, psk) of
+        psk ->
+            {ok, Identity};
+        cert ->
+            case known_user(Identity) of
+                true -> {ok, Identity};
+                false -> {refuse, unknown_principal}
+            end
+    end.
+
+%% A DTLS session that presented no certificate has no proven identity. PSK never
+%% allows that (the handshake would have failed). Cert mode allows it only when
+%% the listener was told not to require a peer certificate -- and then the
+%% session is encryption-only, `principal = undefined', and the ACL cannot deny
+%% it, exactly like plain UDP.
+allow_anonymous(Cfg) ->
+    case maps:get(credential_mode, Cfg, psk) of
+        psk ->
+            false;
+        cert ->
+            Tls = broker_security_tls:config(),
+            maps:get(verify, Tls) =:= verify_none orelse
+                maps:get(fail_if_no_peer_cert, Tls) =:= false
+    end.
+
+known_user(Username) ->
+    lists:keymember(Username, 1,
+                    maps:get(users, broker_security:redacted_config(), [])).
+
 %% S12-B (ADR-032 D7): a DTLS session is the only thing in this front end that
 %% is a connection -- plain UDP is stateless per datagram and has no lifecycle to
 %% count, which the capability matrix states rather than papers over. The count
@@ -865,11 +971,17 @@ record_session({IP, Port} = Peer, Socket, Principal, Lease,
     St#st{peers = maps:put(Socket, Peer, Peers),
           socks = maps:put({IP, Port}, Socket, Socks),
           idents = maps:put({IP, Port}, #{principal => Principal,
-                                          tenant => broker_security:tenant_id(Principal)},
+                                          tenant => session_tenant(Principal)},
                             Idents),
           principal_sessions = maps:update_with(Principal, fun(N) -> N + 1 end, 1,
                                                 Counts),
           admissions = maps:put(Socket, Lease, Admissions)}.
+
+%% An anonymous cert session (`verify_none') has no principal, so it must land in
+%% the same default tenant plain UDP uses -- not `tenant_id(undefined)', which
+%% would report the literal `<<"default">>'.
+session_tenant(undefined) -> broker_security:default_tenant();
+session_tenant(Principal) -> broker_security:tenant_id(Principal).
 
 %% A DTLS peer disappeared. Unlike plain UDP -- where an endpoint just goes
 %% silent and its entries age out -- here the close is a positive fact, so every
