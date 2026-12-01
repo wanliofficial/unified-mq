@@ -123,7 +123,13 @@ restore_env(#{tls := Tls, acl := Acl, users := Users, coaps := Coaps}) ->
     set_or_unset(broker_security, coaps, Coaps),
     ok.
 
-set_or_unset(_App, _Key, undefined) -> ok;
+%% Restoring has to UNSET keys that were not set before, not skip them. This
+%% suite is the only one that puts a `tls' map in `broker_security''s env, and
+%% that map names certificate files in a directory `end_per_suite' deletes --
+%% leaving it behind makes every later app fail to start with
+%% `{tls_missing_file, ...}' (measured: a full `rebar3 ct' run collapsed to
+%% hundreds of failures/skips when this helper swallowed `undefined').
+set_or_unset(App, Key, undefined) -> application:unset_env(App, Key);
 set_or_unset(App, Key, Value) -> application:set_env(App, Key, Value).
 
 create_partitions() ->
