@@ -68,6 +68,7 @@ all() ->
      destination_root_is_empty_binary,
      block_value_roundtrip,
      content_format_id_and_name_agree,
+     content_format_covers_every_registered_code_and_rejects_unknown,
      link_format_single_entry,
      link_format_multiple_entries_sorted,
      link_format_escapes_special_bytes,
@@ -345,6 +346,44 @@ content_format_id_and_name_agree(_) ->
     ?assertEqual(40, content_format_id(link_format)),
     ?assertEqual({text, plain}, content_format_name(0)),
     ?assertEqual({application, link_format}, content_format_name(40)).
+
+%% `content_format_id/1' and `content_format_name/1' are the two-way mapping
+%% between IANA CoAP Content-Format codes (RFC 7252 §12.3, RFC 8610, etc.)
+%% and the atom/tuple forms used throughout the broker.  Only 2 of the 10
+%% registered codes were tested (text_plain↔0, link_format↔40); the other 8
+%% (octet_stream, json, cbor in both bare-atom and `{app, subtype}' tuple
+%% forms) were never exercised, and the `undefined' fallback for unknown
+%% codes was never hit.  A wrong mapping would silently mislabel content on
+%% the wire.  Round-trip every registered code in both directions and assert
+%% unknown inputs fall back to `undefined'.
+content_format_covers_every_registered_code_and_rejects_unknown(_) ->
+    %% Bare-atom forms.
+    ?assertEqual(0, content_format_id(text_plain)),
+    ?assertEqual(40, content_format_id(link_format)),
+    ?assertEqual(42, content_format_id(octet_stream)),
+    ?assertEqual(50, content_format_id(json)),
+    ?assertEqual(60, content_format_id(cbor)),
+    %% Tuple forms (RFC 7252 §12.3 uses `{app, subtype}').
+    ?assertEqual(0, content_format_id({text, plain})),
+    ?assertEqual(40, content_format_id({application, link_format})),
+    ?assertEqual(42, content_format_id({application, octet_stream})),
+    ?assertEqual(50, content_format_id({application, json})),
+    ?assertEqual(60, content_format_id({application, cbor})),
+    %% Reverse direction: every registered code maps back to its canonical
+    %% tuple form (the bare-atom forms are the "short" aliases).
+    ?assertEqual({text, plain}, content_format_name(0)),
+    ?assertEqual({application, link_format}, content_format_name(40)),
+    ?assertEqual({application, octet_stream}, content_format_name(42)),
+    ?assertEqual({application, json}, content_format_name(50)),
+    ?assertEqual({application, cbor}, content_format_name(60)),
+    %% Unknown codes (not in the IANA registry) fall back to `undefined' so
+    %% the caller can reject or negotiate rather than crash.
+    ?assertEqual(undefined, content_format_name(99)),
+    ?assertEqual(undefined, content_format_name(255)),
+    %% Unknown atom names also fall back.
+    ?assertEqual(undefined, content_format_id(unknown_format)),
+    ?assertEqual(undefined, content_format_id({text, unknown})),
+    ok.
 
 link_format_single_entry(_) ->
     Doc = link_format([#{path => [<<"a">>, <<"b">>],
