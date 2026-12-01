@@ -54,6 +54,7 @@ all() ->
      duplicate_window_deduplicates,
      duplicate_is_off_by_default,
      duplicate_window_expires,
+     dedup_size_and_reset_track_the_table,
      quarantine_writes_a_durable_copy,
      apply_policy_quarantines_a_rejected_message,
      apply_policy_writes_no_copy_when_quarantine_is_unset,
@@ -556,6 +557,41 @@ duplicate_window_expires(_Config) ->
               timer:sleep(60),
               false = broker_event:duplicate(Msg)
       end),
+    ok.
+
+dedup_size_and_reset_track_the_table(_Config) ->
+    %% `broker_event_dedup:reset/0' and `size/0' are the administrative /
+    %% observability contract for the dedup window: `size/0' reports how many
+    %% keys are tracked, and `reset/0' clears them so a subsequent check of a
+    %% previously-seen key is fresh again.  Both exports have no production
+    %% caller (only `check/2' is used), so a regression in either would go
+    %% unnoticed without a direct test.
+    with_dedup(
+      fun() ->
+              %% Empty table on a fresh server.
+              ?assertEqual(0, broker_event_dedup:size()),
+              %% A fresh key is inserted and counted; a duplicate is not
+              %% re-counted.
+              ?assertEqual(fresh, broker_event_dedup:check(<<"k1">>, 60000)),
+              ?assertEqual(1, broker_event_dedup:size()),
+              ?assertEqual(duplicate, broker_event_dedup:check(<<"k1">>, 60000)),
+              ?assertEqual(1, broker_event_dedup:size()),
+              %% A second key grows the table.
+              ?assertEqual(fresh, broker_event_dedup:check(<<"k2">>, 60000)),
+              ?assertEqual(2, broker_event_dedup:size()),
+              %% reset/0 drops every tracked key.
+              ?assertEqual(ok, broker_event_dedup:reset()),
+              ?assertEqual(0, broker_event_dedup:size()),
+              %% The reset is real: a key seen before reset is fresh again.
+              ?assertEqual(fresh, broker_event_dedup:check(<<"k1">>, 60000))
+      end),
+    %% With the server stopped, `reset/0' catches the missing-process exit and
+    %% returns ok.  `size/0' returns whatever `ets:info(Tab, size)' gives for an
+    %% absent table, which is `undefined' (not 0) -- the caller must treat that
+    %% as "no dedup table" rather than "empty table".
+    stop_dedup(),
+    ?assertEqual(undefined, broker_event_dedup:size()),
+    ?assertEqual(ok, broker_event_dedup:reset()),
     ok.
 
 %%%_* Rejection / isolation -------------------------------------------------
