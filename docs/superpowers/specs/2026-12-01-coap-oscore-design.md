@@ -1,6 +1,6 @@
 # CoAP OSCORE（RFC 8613）— 设计（S11-E，2026-12-01）
 
-> 状态：**设计已评审通过（2026-12-01），待落实现计划**。
+> 状态：**实现中**（spec 已评审通过 2026-12-01；计划见 `docs/superpowers/plans/2026-12-01-coap-oscore.md`）。
 > 评审结论：§12 的四项开放选择按推荐方案定稿 —— ①重放窗口 `durable` + `flush_advances = 64`
 > （`1` 作为高保证部署选项写进运维文档与容量报告）；②`master_secret` **只允许显式配置**，
 > 缺省即启动失败；③`required` 对 `/.well-known/core` **不设例外**，一律 4.01；
@@ -51,7 +51,7 @@ OSCORE 补的正是这一格：**消息自带的端到端加密 + 完整性 + �
 |---|---|---|
 | `coap_oscore_cbor.erl` | 只**编码**（不解析）OSCORE 需要的 CBOR 子集：`bstr / tstr / uint / int / nil / array` | ~50 行 |
 | `coap_oscore_context.erl` | 配置校验、HKDF-SHA-256、Sender/Recipient Key 与 Common IV 派生、nonce 构造、上下文指纹 | ~150 行 |
-| `coap_oscore.erl` | OSCORE option 值编解码、plaintext/AAD 组装、AEAD seal/open、`protect/4` 与 `unprotect/3` | ~180 行 |
+| `coap_oscore.erl` | OSCORE option 值编解码、plaintext/AAD 组装、AEAD seal/open、`seal/2`（请求方向）与 `seal_response/4`（响应方向）、`unprotect/3` | ~240 行 |
 | `coap_oscore_replay.erl` | 重放窗口的**纯**代数（无 IO、无进程） | ~60 行 |
 | `coap_oscore_store.erl` | 唯一的 `gen_server`：持有全部上下文与窗口、串行化裁决、落盘刷写 | ~180 行 |
 
@@ -202,9 +202,10 @@ plaintext = Code:8 || <Class E options，delta 从 0 起算> || [0xFF || Payload
 - 请求的 Outer Code **恒为 0.02 (POST)**，响应的 Outer Code **恒为 2.04 (Changed)**
   （RFC 8613 §4.2）；接收方**丢弃** Outer Code，改用 plaintext 里的 Code。
 
-> 注意一处 RFC 自相矛盾：§4.2 要求响应 Outer Code 为 2.04，而附录 C.7/C.8 的向量用的是
-> **2.05**。我们按正文发 2.04（libcoap 等实现丢弃外层 Code，二者都能互通），向量测试只比对
-> OSCORE option、密文与 payload，并**单独断言**我们发出的外层 Code 是 2.04。
+> 附录 C.7 的向量容易读错：**未保护**响应是 `64 45 ...`（2.05，这是 *Inner* Code），
+> **保护后**的响应是 `64 44 ...`（2.04，这是 *Outer* Code），两者与 §4.2 完全一致。
+> 因此 C.7 可以整报文逐字节比对：外层 2.04、Inner 2.05、OSCORE option 空、密文
+> `dbaad1e9…` 全部对得上。
 
 ### 3.3 AEAD nonce（RFC 5.2，13 字节）
 
@@ -403,14 +404,14 @@ D3 让服务器不持有发送序列号，代价是：**服务器侧 nonce 的�
 1. RFC 5869 A.1–A.3（HKDF-SHA-256 单测，钉住手写实现）；
 2. RFC 8613 C.1/C.2/C.3 的 12 组输出（Client/Server × 有盐/无盐/带 id_context）：
    Sender Key、Recipient Key、Common IV、sender/recipient nonce **逐字节相等**；
-3. C.4/C.5/C.6：给出非保护请求 → 我们 `protect/4` 的 OSCORE option、密文、最终报文与向量**逐字节
+3. C.4/C.5/C.6：给出非保护请求 → 我们 `seal/2` 的 OSCORE option、密文、最终报文与向量**逐字节
    相等**（外层 Code 单独断言，见 §3.2 注）；
-4. C.7：用 C.4 的请求上下文 `unprotect/3` → 得到 2.05 + `"Hello World!"`；再用我们的
-   `protect/4` 复现 C.7 的 option+密文；
-5. C.8（响应带 PIV）作为**解析**用例：我们的解码必须拒绝「响应里出现 PIV」吗？——不。
-   我们不实现客户端，但 `unprotect/3` 对带 PIV 的响应按 `request_kid`/`request_piv` 之外的
-   PIV 计算 nonce 会失败；本用例只用于证明「我们的响应保护不依赖对端 PIV」这一设计假设，
-   断言为「拒绝」并记录原因；
+4. C.7：用 C.4 的请求上下文 `unprotect/3` → 得到 Inner 2.05 + `"Hello World!"`；再用我们的
+   `seal_response/4` 复现 C.7 的 option（空）与密文，**整报文** 32 字节逐字节相等；
+5. C.8（响应**带** PIV）记为**非目标**：`parse_option/1` 仍认得该形态（`0x0100` → PIV `0x00`，
+   `kid` 空），但 `seal_response/4` 永不产生它 —— 我们不在响应里拥有发送序列号（D3）。
+   用例断言「我们的保护响应比 C.8 短 2 字节」（无 PIV flag、无 PIV、无额外 option 字节），
+   把「少什么」写成可执行断言而不是散文；
 6. CBOR 边界：空 bstr、`nil`、长度 ≥ 24 的 text/bstr、`L=13/16` 的编码；
 7. 配置校验：非法 hex、长度错、重复 RID、`replay_window` 越界 → 启动失败。
 

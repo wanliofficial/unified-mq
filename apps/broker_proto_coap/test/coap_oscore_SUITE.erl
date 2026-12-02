@@ -22,7 +22,17 @@ all() ->
      context_matches_rfc8613_c1,
      context_matches_rfc8613_c2_without_salt,
      context_matches_rfc8613_c3_with_id_context,
-     context_rejects_invalid_config].
+     context_rejects_invalid_config,
+     option_value_layout,
+     protect_matches_rfc8613_c4,
+     protect_matches_rfc8613_c5_with_one_byte_id,
+     protect_matches_rfc8613_c6_with_kid_context,
+     unprotect_reads_rfc8613_c4,
+     protect_matches_rfc8613_c7_response,
+     rejects_a_tampered_tag,
+     rejects_piv_length_6_and_7,
+     rejects_non_canonical_piv,
+     response_with_server_piv_is_out_of_scope].
 
 %%%_* Fixtures --------------------------------------------------------------
 
@@ -170,3 +180,189 @@ context_rejects_invalid_config(_Config) ->
                  coap_oscore_context:fingerprint(B)),
     ?assertNotEqual(coap_oscore_context:fingerprint(A),
                     coap_oscore_context:fingerprint(C)).
+
+%%%_* OSCORE option value --------------------------------------------------
+
+option_value_layout(_Config) ->
+    %% C.4: an empty Sender ID still sets the kid flag, so the value is
+    %% <<flags=9, PIV>>.
+    ?assertEqual(<<16#09, 16#14>>,
+                 coap_oscore:option_value(#{piv => <<16#14>>, kid => <<>>,
+                                            kid_context => <<>>})),
+    %% C.5: Sender ID 0x00 is one byte, so the kid byte is on the wire.
+    ?assertEqual(<<16#09, 16#14, 16#00>>,
+                 coap_oscore:option_value(#{piv => <<16#14>>, kid => <<0>>,
+                                            kid_context => <<>>})),
+    %% C.6: kid context adds the h flag and a length byte.
+    ?assertEqual(hex("19140837cbf3210017a2d3"),
+                 coap_oscore:option_value(
+                   #{piv => <<16#14>>, kid => <<>>,
+                     kid_context => hex("37cbf3210017a2d3")})),
+    %% C.7: a response has neither kid nor PIV, encoded as a zero-length value
+    %% -- not as a single 0x00 byte.
+    ?assertEqual(<<>>,
+                 coap_oscore:option_value(#{piv => <<>>, kid => absent,
+                                            kid_context => <<>>})),
+    ?assertEqual({ok, #{piv => <<16#14>>, kid => <<>>, kid_context => <<>>}},
+                 coap_oscore:parse_option(<<16#09, 16#14>>)).
+
+%%%_* Protected requests (RFC 8613 C.4-C.6) --------------------------------
+
+%% Every case below seals the appendix's *unprotected* request and asserts the
+%% appendix's *protected* bytes, so a wrong AAD, nonce, key direction, option
+%% layout or Outer Code all fail here.
+protect_matches_rfc8613_c4(_Config) ->
+    {ok, Client} = coap_oscore_context:from_map(?C1_CTX),
+    Inner = #{type => con, code => {method, get}, id => 16#5D1F,
+              token => hex("00003974"),
+              options => [{uri_host, <<"localhost">>}, {uri_path, <<"tv1">>}],
+              payload => <<>>},
+    Protected = coap_oscore:seal(Inner, Client#{piv => <<16#14>>}),
+    %% Outer Code 0.02 (POST), OSCORE option 0x0914, ciphertext 13 bytes.
+    ?assertEqual({method, post}, maps:get(code, Protected)),
+    ?assertEqual(hex("0914"), coap_codec:option(oscore, Protected)),
+    ?assertEqual(hex("612f1092f1776f1c1668b3825e"),
+                 maps:get(payload, Protected)),
+    ?assertEqual(hex("44025d1f00003974396c6f63616c686f7374620914"
+                     "ff612f1092f1776f1c1668b3825e"),
+                 coap_codec:encode(Protected)).
+
+protect_matches_rfc8613_c5_with_one_byte_id(_Config) ->
+    %% C.2 context: no Master Salt, Sender ID 0x00 (not empty), sequence 20.
+    {ok, Client} = coap_oscore_context:from_map(
+                     c1(#{master_salt => "", local_id => "00"})),
+    Inner = #{type => con, code => {method, get}, id => 16#71C3,
+              token => hex("0000b932"),
+              options => [{uri_host, <<"localhost">>}, {uri_path, <<"tv1">>}],
+              payload => <<>>},
+    Protected = coap_oscore:seal(Inner, Client#{piv => <<16#14>>}),
+    ?assertEqual(hex("091400"), coap_codec:option(oscore, Protected)),
+    ?assertEqual(hex("440271c30000b932396c6f63616c686f737463091400"
+                     "ff4ed339a5a379b0b8bc731fffb0"),
+                 coap_codec:encode(Protected)).
+
+protect_matches_rfc8613_c6_with_kid_context(_Config) ->
+    %% C.3 context: ID Context must travel in the option and bind the keys.
+    {ok, Client} = coap_oscore_context:from_map(
+                     c1(#{id_context => "37cbf3210017a2d3"})),
+    Inner = #{type => con, code => {method, get}, id => 16#2F8E,
+              token => hex("ef9bbf7a"),
+              options => [{uri_host, <<"localhost">>}, {uri_path, <<"tv1">>}],
+              payload => <<>>},
+    Protected = coap_oscore:seal(Inner, Client#{piv => <<16#14>>}),
+    ?assertEqual(hex("19140837cbf3210017a2d3"),
+                 coap_codec:option(oscore, Protected)),
+    ?assertEqual(hex("44022f8eef9bbf7a396c6f63616c686f73746b"
+                     "19140837cbf3210017a2d3"
+                     "ff72cd7273fd331ac45cffbe55c3"),
+                 coap_codec:encode(Protected)).
+
+%%%_* Opening a protected request (C.4) -----------------------------------
+
+unprotect_reads_rfc8613_c4(_Config) ->
+    %% The broker sees the same context from the other side: its own Sender ID
+    %% is 0x01, the device's is empty. The Recipient Key must be the client's
+    %% Sender Key, or the tag fails.
+    {ok, Server} = coap_oscore_context:from_map(
+                     c1(#{local_id => "01", peer_id => ""})),
+    {ok, Outer} = coap_codec:decode(
+                    hex("44025d1f00003974396c6f63616c686f7374620914"
+                        "ff612f1092f1776f1c1668b3825e")),
+    {ok, Params} = coap_oscore:parse_option(coap_codec:option(oscore, Outer)),
+    ?assertEqual(#{piv => <<16#14>>, kid => <<>>, kid_context => <<>>}, Params),
+    ?assertEqual({ok, #{code => {method, get},
+                        options => [{uri_path, <<"tv1">>}],
+                        payload => <<>>}},
+                 coap_oscore:unprotect(Outer, Params, Server)).
+
+%%%_* Protected response (C.7) --------------------------------------------
+
+protect_matches_rfc8613_c7_response(_Config) ->
+    {ok, Server} = coap_oscore_context:from_map(
+                     c1(#{local_id => "01", peer_id => ""})),
+    Skeleton = #{type => ack, id => 16#5D1F, token => hex("00003974")},
+    Reply = #{code => {response, 2, 5}, options => [],
+              payload => <<"Hello World!">>},
+    Protected = coap_oscore:seal_response(Skeleton, Reply, Server,
+                                          #{kid => <<>>, piv => <<16#14>>}),
+    %% Outer Code 2.04 (0x44), empty OSCORE option, 22-byte ciphertext.
+    ?assertEqual({response, 2, 4}, maps:get(code, Protected)),
+    ?assertEqual(<<>>, coap_codec:option(oscore, Protected)),
+    ?assertEqual(hex("dbaad1e9a7e7b2a813d3c31524378303cdafae119106"),
+                 maps:get(payload, Protected)),
+    %% The RFC's Inner plaintext is Code 2.05 + payload; 0x45 is *Inner*, which
+    %% is why the protected message's outer byte is 0x44 and the unprotected
+    %% one is 0x45. RFC 8613 4.2 and Appendix C.7 agree.
+    ?assertEqual(hex("45ff48656c6c6f20576f726c6421"),
+                 coap_codec:encode_inner({response, 2, 5}, [],
+                                         <<"Hello World!">>)),
+    ?assertEqual(hex("64445d1f0000397490ffdbaad1e9a7e7b2a813d3c31524378303"
+                     "cdafae119106"),
+                 coap_codec:encode(Protected)).
+
+%%%_* Rejections -----------------------------------------------------------
+
+rejects_a_tampered_tag(_Config) ->
+    {ok, Server} = coap_oscore_context:from_map(
+                     c1(#{local_id => "01", peer_id => ""})),
+    {ok, Outer} = coap_codec:decode(
+                    hex("44025d1f00003974396c6f63616c686f7374620914"
+                        "ff612f1092f1776f1c1668b3825e")),
+    {ok, Params} = coap_oscore:parse_option(coap_codec:option(oscore, Outer)),
+    Payload = maps:get(payload, Outer),
+    <<Head:(byte_size(Payload) - 1)/binary, Last:8>> = Payload,
+    Tampered = Outer#{payload => <<Head/binary, (Last bxor 1):8>>},
+    ?assertEqual({error, bad_tag},
+                 coap_oscore:unprotect(Tampered, Params, Server)),
+    %% A message with no ciphertext cannot be a protected request.
+    ?assertEqual({error, no_ciphertext},
+                 coap_oscore:unprotect(Outer#{payload => <<>>}, Params, Server)).
+
+rejects_piv_length_6_and_7(_Config) ->
+    %% 6 and 7 are reserved Partial IV lengths (RFC 8613 6.1): the option is
+    %% malformed, which is a 4.02 -- not a decrypt failure.
+    ?assertEqual({error, reserved_piv_length},
+                 coap_oscore:parse_option(<<16#06>>)),
+    ?assertEqual({error, reserved_piv_length},
+                 coap_oscore:parse_option(<<16#07>>)),
+    ?assertEqual({error, truncated_piv},
+                 coap_oscore:parse_option(<<16#02, 16#14>>)),
+    ?assertEqual({error, truncated_kid_context},
+                 coap_oscore:parse_option(<<16#11, 16#14, 16#08>>)),
+    ?assertEqual({error, empty_oscore_option},
+                 coap_oscore:parse_option(<<>>)).
+
+rejects_non_canonical_piv(_Config) ->
+    %% RFC 8613 5 strips leading zero bytes, so 0x0014 must not be accepted as
+    %% a second wire form of sequence number 20 -- one sequence number, one
+    %% nonce, one tag.
+    ?assertEqual({error, non_canonical_piv},
+                 coap_oscore:parse_option(<<16#02, 16#00, 16#14>>)),
+    %% A zero-length PIV is only legal as the empty *response* option, which
+    %% this server never parses; a request without a PIV is malformed.
+    ?assertEqual({error, non_canonical_piv},
+                 coap_oscore:parse_option(<<16#00>>)),
+    %% The full 5-byte form is the maximum a peer can send.
+    ?assertEqual({ok, #{piv => <<1, 2, 3, 4, 5>>, kid => <<>>,
+                        kid_context => <<>>}},
+                 coap_oscore:parse_option(<<16#05, 1, 2, 3, 4, 5>>)).
+
+%%%_* C.8 is out of scope (spec D3) ---------------------------------------
+
+response_with_server_piv_is_out_of_scope(_Config) ->
+    %% C.8 has the *server* generate a Partial IV (0x00) and put it in the
+    %% response. This broker never owns a sender sequence number (spec D3), so
+    %% its responses always carry the empty option. The parser still knows the
+    %% shape, and the wire difference is one option byte plus one PIV byte.
+    ?assertEqual({ok, #{piv => <<0>>, kid => <<>>, kid_context => <<>>}},
+                 coap_oscore:parse_option(hex("0100"))),
+    {ok, Server} = coap_oscore_context:from_map(
+                     c1(#{local_id => "01", peer_id => ""})),
+    Protected = coap_oscore:seal_response(
+                  #{type => ack, id => 16#5D1F, token => hex("00003974")},
+                  #{code => {response, 2, 5}, options => [],
+                    payload => <<"Hello World!">>},
+                  Server, #{kid => <<>>, piv => <<16#14>>}),
+    ?assertEqual(<<>>, coap_codec:option(oscore, Protected)),
+    %% 32 bytes against C.8's 34: no PIV flag, no PIV, no extra option byte.
+    ?assertEqual(32, byte_size(coap_codec:encode(Protected))).

@@ -456,8 +456,9 @@ protect_matches_rfc8613_c4(_Config) ->
 C.7 的用例要点：服务端视角 `local_id => "01"`、`peer_id => ""`，`kid`/`piv` 都来自
 请求（`<<>>` 与 `<<16#14>>`），响应 Inner = 2.05 + `"Hello World!"`；断言
 `oscore` option 为 `<<>>`、密文为 C.7 的
-`dbaad1e9a7e7b2a813d3c31524378303cdafae119106`，并**单独**断言外层 Code 字节为 `0x44`
-（2.04），而不是 C.7 向量里的 `0x45`——把 RFC 的自相矛盾写成注释与断言。
+`dbaad1e9a7e7b2a813d3c31524378303cdafae119106`，外层 Code 字节为 `0x44`（2.04）、
+Inner Code 为 `0x45`（2.05）——注意 C.7 的 `64 45 ...` 是**未保护**响应（Inner 2.05），
+`64 44 ...` 才是保护后的（Outer 2.04），§4.2 与此一致，可以整报文比对。
 
 - [ ] **Step 2: 跑红 → Step 3: 实现**
 
@@ -548,7 +549,7 @@ seal(Inner, Ctx) ->
           payload => <<Ct/binary, Tag/binary>>}.
 ```
 
-服务端响应路径在 `seal/2` 上薄封装 `seal_response(OuterReq, InnerResp, Ctx, Kid, Piv)`：
+服务端响应路径由 `seal_response/4` 承担（`Kid`/`Piv` 来自**请求**）：
 Outer Code 恒 2.04、OSCORE option 为空、AAD 用**请求**的 `Kid`/`Piv`、nonce 同上——
 这样 C.7 与 D3 同时满足。`inner_options/1` 负责剔除 Outer-only 选项
 （`uri_host`/`uri_port`/`oscore`/`proxy_*`）并保留其余。
