@@ -24,7 +24,7 @@
 -module(broker_security).
 
 -export([authenticate/2, authorize/2, tenant_id/1, mqttsn_psk_for_identity/1,
-         authorized/2, acl_rules/0, redacted_config/0,
+         authorized/2, acl_rules/0, redacted_config/0, users/0,
          authenticate_conn/1, auth_required/1, default_tenant/0,
          long_term_key/2, psk_for_identity/1,
          revoke/2, clear_revocation/1, revoked/1]).
@@ -492,6 +492,10 @@ user_by_token(Token) ->
         [] -> error
     end.
 
+%% @doc The raw identity table: name -> credential record. Shared by every
+%% protocol so OSCORE contexts (ADR-037 D2) are configured in the same place as
+%% passwords and PSKs. Callers must not log it unredacted.
+-spec users() -> [{binary(), map()}].
 users() ->
     case application:get_env(broker_security, users, []) of
         List when is_list(List) -> List;

@@ -22,9 +22,42 @@ start_link() ->
 init([]) ->
     Children = case enabled() of
                    false -> [];
-                   true -> [listener_spec(S) || S <- listeners()]
+                   true -> oscore_children() ++ [listener_spec(S) || S <- listeners()]
                end,
     {ok, {#{strategy => one_for_all, intensity => 1, period => 5}, Children}}.
+
+%% The store starts only when at least one listener declares an OSCORE posture.
+%% A deployment that never enables OSCORE keeps today's child list byte for byte
+%% (ADR-037 D4/D5: default zero change).
+oscore_children() ->
+    case lists:any(fun(S) -> listener_posture(S) =/= disabled end, listeners()) of
+        false ->
+            [];
+        true ->
+            [store_spec()]
+    end.
+
+listener_posture(Spec) when is_map(Spec) ->
+    maps:get(oscore, Spec, disabled).
+
+%% One store for the whole front-end, before any listener: a listener may not
+%% accept a single protected datagram before its replay windows are loaded.
+store_spec() ->
+    DataDir = application:get_env(broker_proto_coap, data_dir, "data"),
+    Opts = #{mode => application:get_env(broker_proto_coap, oscore_replay_mode,
+                                         durable),
+             dir => filename:join([DataDir, "oscore"]),
+             flush_ms => application:get_env(broker_proto_coap, oscore_flush_ms,
+                                             1000),
+             flush_advances => application:get_env(broker_proto_coap,
+                                                  oscore_flush_advances, 64),
+             users => broker_security:users()},
+    #{id => coap_oscore_store,
+      start => {coap_oscore_store, start_link, [Opts]},
+      restart => permanent,
+      shutdown => 5000,
+      type => worker,
+      modules => [coap_oscore_store]}.
 
 enabled() ->
     application:get_env(broker_proto_coap, enabled, false) =:= true.

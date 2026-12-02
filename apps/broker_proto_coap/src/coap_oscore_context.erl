@@ -31,6 +31,7 @@
 -export([from_map/1,
          sender_key/1, recipient_key/1, common_iv/1,
          local_id/1, peer_id/1, id_context/1,
+         master_secret/1, master_salt/1,
          fingerprint/1, replay_window/1, name/1,
          nonce/3, hkdf/4]).
 
@@ -169,6 +170,8 @@ common_iv(#{common_iv := V}) -> V.
 local_id(#{local_id := V}) -> V.
 peer_id(#{peer_id := V}) -> V.
 id_context(#{id_context := V}) -> V.
+master_secret(#{master_secret := V}) -> V.
+master_salt(#{master_salt := V}) -> V.
 replay_window(#{replay_window := V}) -> V.
 name(#{name := V}) -> V.
 

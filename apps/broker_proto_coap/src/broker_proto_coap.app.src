@@ -57,5 +57,19 @@
            %% Bounded session table: established DTLS sockets (one per peer).
            {max_dtls_sessions, 1024},
            %% One device may hold a handful of connections, not the table.
-           {dtls_max_sessions_per_principal, 16}]}
+           {dtls_max_sessions_per_principal, 16},
+           %% OSCORE (S11-E, RFC 8613). Defaults keep a non-OSCORE deployment
+           %% byte-identical: no store process is started unless a listener
+           %% says `oscore => optional | required' (ADR-037 D4/D5).
+           %% `durable' is the only mode that survives a restart; `memory'
+           %% resets every replay window, so old PIVs become replayable.
+           {oscore_replay_mode, durable},
+           %% Replay windows live under `<data_dir>/oscore/'.
+           {data_dir, "data"},
+           %% Flush at most this often, and at least after this many advances.
+           %% `1' means every accepted request is fsynced before the reply
+           %% (high assurance, lower throughput); `64' caps restart replay at
+           %% 63 accepted PIVs.
+           {oscore_flush_ms, 1000},
+           {oscore_flush_advances, 64}]}
 ]}.
