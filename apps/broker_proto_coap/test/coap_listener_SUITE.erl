@@ -53,7 +53,8 @@ all() ->
      observe_plain_udp_principal_is_allowed,
      observe_max_age_expires_relationship,
      observe_max_age_renews_on_notification,
-     observe_two_observers_same_dest_both_notified].
+     observe_two_observers_same_dest_both_notified,
+     observe_survives_listener_restart].
 
 %%%_* Fixtures --------------------------------------------------------------
 
@@ -86,6 +87,12 @@ init_per_testcase(Case, Config0) ->
               ack_timeout => env(broker_proto_coap, observe_ack_timeout_ms),
               max_retrans => env(broker_proto_coap, observe_max_retrans),
               max_age => env(broker_proto_coap, observe_max_age_s),
+              %% Observe crash-recovery knobs (S11-F). A case may turn the durable
+              %% store on; these MUST be restored, or the leak (durable + a coap
+              %% data_dir) makes the next suite boot an extra child.
+              observe_store_mode => env(broker_proto_coap, observe_store_mode),
+              observe_persistence => env(broker_proto_coap, observe_persistence),
+              coap_data_dir => env(broker_proto_coap, data_dir),
               policy => env(broker_event, policy),
               policies => env(broker_event, policies),
               quarantine => env(broker_event, quarantine),
@@ -156,6 +163,16 @@ case_env(observe_max_age_expires_relationship, _Config) ->
     ok = application:set_env(broker_proto_coap, observe_max_age_s, 1);
 case_env(observe_max_age_renews_on_notification, _Config) ->
     ok = application:set_env(broker_proto_coap, observe_max_age_s, 3);
+case_env(observe_survives_listener_restart, Config) ->
+    DataDir = filename:join([?config(priv_dir, Config), "observe_data"]),
+    ok = filelib:ensure_dir(filename:join([DataDir, "x"])),
+    ok = application:set_env(broker_proto_coap, observe_store_mode, durable),
+    ok = application:set_env(broker_proto_coap, data_dir, DataDir),
+    ok = application:set_env(broker_subscription, data_dir, DataDir),
+    ok = application:set_env(broker_storage, data_dir, DataDir),
+    ok = application:set_env(broker_retain, data_dir, DataDir),
+    ok = application:set_env(broker_proto_coap, observe_ack_timeout_ms, 300),
+    ok = application:set_env(broker_proto_coap, observe_max_retrans, 2);
 case_env(_Case, _Config) ->
     ok.
 
@@ -166,6 +183,9 @@ restore_env(#{acl := Acl, require_auth := Auth, users := Users,
               max_rps := Rps, max_msg := MaxMsg,
               max_observes := MaxObs, ack_timeout := AckTO,
               max_retrans := MaxRetrans, max_age := MaxAge,
+              observe_store_mode := StoreMode,
+              observe_persistence := Persist,
+              coap_data_dir := CoapDataDir,
               policy := Policy, policies := Policies, quarantine := Quarantine,
               trace_context := Trace}) ->
     set_or_unset(broker_security, acl, Acl),
@@ -177,13 +197,16 @@ restore_env(#{acl := Acl, require_auth := Auth, users := Users,
     set_or_unset(broker_proto_coap, observe_ack_timeout_ms, AckTO),
     set_or_unset(broker_proto_coap, observe_max_retrans, MaxRetrans),
     set_or_unset(broker_proto_coap, observe_max_age_s, MaxAge),
+    set_or_unset(broker_proto_coap, observe_store_mode, StoreMode),
+    set_or_unset(broker_proto_coap, observe_persistence, Persist),
+    set_or_unset(broker_proto_coap, data_dir, CoapDataDir),
     set_or_unset(broker_event, policy, Policy),
     set_or_unset(broker_event, policies, Policies),
     set_or_unset(broker_event, quarantine, Quarantine),
     set_or_unset(broker_event, trace_context, Trace),
     ok.
 
-set_or_unset(_App, _Key, undefined) -> ok;
+set_or_unset(App, Key, undefined) -> application:unset_env(App, Key);
 set_or_unset(App, Key, Value) -> application:set_env(App, Key, Value).
 
 create_partitions() ->
@@ -894,4 +917,62 @@ observe_two_observers_same_dest_both_notified(Config) ->
     N3 = expect(S, non, {response, 2, 5}),
     ?assertEqual(T2, coap_codec:token(N3)),
     ?assertEqual(2, coap_codec:option(observe, N3)),
+    close(S).
+
+%% S11-F Phase 1: a plain-UDP observation survives a listener restart. The client
+%% observes once, the listener is torn down and a NEW listener on the SAME port
+%% reloads the relationship from the durable store and re-attaches to the persisted
+%% subscription; a later publish notifies the still-registered client with a
+%% sequence that continues from the checkpoint.
+%%
+%% Harness: `case_env/2' turns on `observe_store_mode = durable', so the app
+%% supervisor has already started the one node-local `coap_observe_store' (at
+%% `data_dir/observe') before this case runs. We therefore use the sup's store
+%% (a direct `start_link' would collide on its registered name) and restart only
+%% the LISTENER: a dedicated one on a fixed port, started directly so restarting
+%% it never disturbs the shared app listener other cases share.
+observe_survives_listener_restart(_Config) ->
+    %% The app-started durable store must be present for the listener to mirror to.
+    ?assert(is_pid(whereis(coap_observe_store))),
+    %% A fixed port so the restarted listener binds the same endpoint the client
+    %% watches. Pick a high port; if it is taken, the case fails loudly.
+    Port = 15683,
+    Token = <<"recov">>,
+    {ok, L1} = coap_listener:start_link(#{port => Port}),
+    S = open(),
+    %% Establish the observation: seed the representation, subscribe (GET Observe=0),
+    %% then a publish notifies.
+    send(S, Port, request(con, put, 1, [{uri_path, <<"rc">>}], <<"v0">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    send(S, Port, (request(con, get, 2, [{uri_path, <<"rc">>}, {observe, 0}]))
+                   #{token => Token}),
+    First = expect(S, ack, {response, 2, 5}),
+    ?assertEqual(Token, coap_codec:token(First)),
+    ?assertEqual(0, coap_codec:option(observe, First)),
+    send(S, Port, request(con, put, 3, [{uri_path, <<"rc">>}], <<"v1">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    Note1 = expect(S, con, {response, 2, 5}),
+    ?assertEqual(Token, coap_codec:token(Note1)),
+    Seq1 = coap_codec:option(observe, Note1),
+    %% ACK the notification (pinned 300 ms ACK timeout) and prove the retransmit is
+    %% cancelled before the restart, so no stale copy can outlive it and be mistaken
+    %% for the post-restart notification.
+    send(S, Port, ack_of(Note1)),
+    refute(S, con, {response, 2, 5}, 700),
+    %% Tear the listener down (process kill: no terminate/2, but the store already
+    %% fsync'd each notification) and start a fresh one on the same port. The store
+    %% is independent of the listener and keeps running.
+    ok = coap_listener:stop(L1),
+    {ok, L2} = coap_listener:start_link(#{port => Port}),
+    %% The SAME client socket, still "registered" from its point of view, receives
+    %% the next notification WITHOUT re-subscribing.
+    send(S, Port, request(con, put, 4, [{uri_path, <<"rc">>}], <<"v2">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    Note2 = expect(S, con, {response, 2, 5}),
+    ?assertEqual(Token, coap_codec:token(Note2)),
+    Seq2 = coap_codec:option(observe, Note2),
+    %% The sequence CONTINUES from the checkpoint (RFC 7641 §4.4: never goes back).
+    ?assert(Seq2 > Seq1),
+    send(S, Port, ack_of(Note2)),
+    ok = coap_listener:stop(L2),
     close(S).

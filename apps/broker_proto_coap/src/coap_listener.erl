@@ -164,7 +164,7 @@ init_udp(Cfg) ->
     case gen_udp:open(Port, Opts) of
         {ok, Socket} ->
             {ok, ActualPort} = inet:port(Socket),
-            {ok, #st{socket = Socket, port = ActualPort, cfg = Cfg},
+            {ok, reload_observes(#st{socket = Socket, port = ActualPort, cfg = Cfg}),
              {continue, refill}};
         {error, Reason} ->
             %% A listener that cannot bind is a boot failure (ADR-031 §D6,
@@ -378,6 +378,13 @@ config(Spec) ->
 
 env(Key, Default) ->
     application:get_env(broker_proto_coap, Key, Default).
+
+%% Whether a live Observe attachment is allowed to keep its kernel session across
+%% a listener restart (S11-F). On by default; an operator may pin it off. The
+%% durable store persists the relationship independently, but the subscription
+%% must survive the listener process for a reload to re-attach to it.
+observe_persistence() ->
+    application:get_env(broker_proto_coap, observe_persistence, true).
 
 handle_call(port, _From, #st{port = P} = St) ->
     {reply, {ok, P}, St};
@@ -1259,6 +1266,44 @@ forget_endpoint({IP, Port}, St0) ->
 
 -define(COAP_CLIENT, <<"coap">>).
 
+%% The durable Observe store, if this node runs one. `undefined' in memory mode
+%% (the common Phase 1 default) or when persistence is off, in which case every
+%% store call below is a no-op and the listener behaves exactly as before.
+observe_store() ->
+    whereis(coap_observe_store).
+
+%% Persist one relationship under its durable key (endpoint or principal). A no-op
+%% when no durable store is running. Called on register and on every seq advance.
+store_put(Key, Rel, Store) when Store =/= undefined ->
+    _ = coap_observe_store:put(Store, Key, rel_to_record(Rel)),
+    ok;
+store_put(_Key, _Rel, undefined) -> ok.
+
+store_delete(_Key, undefined) -> ok;
+store_delete(Key, Store) when Store =/= undefined ->
+    _ = coap_observe_store:delete(Store, Key),
+    ok.
+
+%% The durable registry key for a relationship. Plain UDP has no principal, so the
+%% key is the {IP,Port,Token} endpoint (D1). A real principal (DTLS/OSCORE) keys
+%% on the principal; Phase 1 persists those but does not re-attach them on reload.
+observe_key(IP, Port, Token, #st{} = St) ->
+    case endpoint_identity({IP, Port}, St) of
+        {_Tenant, Principal} when is_binary(Principal) ->
+            {principal, Principal};
+        _ ->
+            {endpoint, {IP, Port, Token}}
+    end.
+
+%% Project the listener's in-memory relationship onto the durable record the store
+%% keeps. `checkpointed_seq' is the last wire seq sent (the relationship's `seq');
+%% `last_notified' is its monotonic notify time. Both come straight off Rel so a
+%% reload continues the sequence and the Max-Age sweep without a 0-sentinel.
+rel_to_record(#{dest := Dest, tenant := Tenant, max_age := MaxAge,
+                seq := Seq, last_notified := At}) ->
+    #{dest => Dest, tenant => Tenant, max_age => MaxAge,
+      checkpointed_seq => Seq, last_notified => At}.
+
 %% Called by respond/5 when a GET with Observe=0 has been answered 2.05. It
 %% mints the kernel subscription (ADR-031 §D2) and records the relationship.
 %% Returns {St, Rel} on success, or {St, undefined} when the bounded table is at
@@ -1289,10 +1334,18 @@ register_observe(IP, Port, Token, Req, Cfg, #st{observes = Obs} = St) ->
                 {ok, SubRef} ->
                     %% A single anonymous listener taking over the `<<"coap">>'
                     %% attachment is intended; the previous pid is irrelevant.
+                    %% Persist the kernel session across the listener ONLY when a
+                    %% durable store actually runs. `persist=true' suppresses
+                    %% `teardown_session' on the last detach, so applying it with no
+                    %% store (the memory-mode default) would change today's
+                    %% behaviour: the shared `<<"coap">>' session would stop being
+                    %% torn down when the last observation ends.
+                    Persist = observe_persistence() andalso
+                              observe_store() =/= undefined,
                     {ok, _Prev} = broker_subscription:attach(?COAP_CLIENT, self(),
-                                                             false),
+                                                              Persist),
                     Rel0 = coap_observe:register(Dest, Tenant, SubRef, MaxAge,
-                                                 now_ms()),
+                                                  now_ms()),
                     Rel = case Prev of
                               undefined ->
                                   Rel0;
@@ -1309,6 +1362,8 @@ register_observe(IP, Port, Token, Req, Cfg, #st{observes = Obs} = St) ->
                               end,
                     Rel1 = Rel#{req_type => ReqType},
                     St1 = St#st{observes = maps:put(Key, Rel1, Obs)},
+                    store_put(observe_key(IP, Port, Token, St), Rel1,
+                              observe_store()),
                     {cancel_pending_for(Key, St1), Rel1};
                 {error, _} ->
                     {St, undefined}
@@ -1353,6 +1408,7 @@ deregister_observe(IP, Port, Token, St) ->
             St1 = maybe_unsubscribe(maps:get(dest, Rel),
                                     St#st{observes = Obs1}),
             St2 = cancel_pending_for(Key, St1),
+            store_delete(observe_key(IP, Port, Token, St), observe_store()),
             maybe_detach(St2)
     end.
 
@@ -1387,22 +1443,30 @@ notify_one({IP, Port, Token} = ObsKey, Rel, Msg, Cfg,
     Id = next_id(),
     Bytes = coap_codec:encode(Note#{id => Id}),
     _ = send_to(IP, Port, Bytes, St),
-    case Type of
-        con ->
-            Timeout = maps:get(observe_ack_timeout_ms, Cfg, 2000),
-            Left = maps:get(observe_max_retrans, Cfg, 3),
-            IdKey = {IP, Port, Id},
-            %% Drop any still-outstanding notification for THIS relationship first
-            %% (NSTART=1), so one slow ACK cannot stack up notifications.
-            Pend1 = cancel_pending_map(ObsKey, Pend),
-            Ref = arm_retransmit(IdKey, Timeout),
-            Rel2 = Rel1#{req_id => Id},
-            St#st{observes = maps:put(ObsKey, Rel2, Obs),
-                  pending = maps:put(IdKey, {ObsKey, Bytes, Left, Ref}, Pend1)};
-        non ->
-            %% At-most-once: no retransmit state at all (RFC 7641 §4.5).
-            St#st{observes = maps:put(ObsKey, Rel1#{req_id => Id}, Obs)}
-    end.
+    St1 =
+        case Type of
+            con ->
+                Timeout = maps:get(observe_ack_timeout_ms, Cfg, 2000),
+                Left = maps:get(observe_max_retrans, Cfg, 3),
+                IdKey = {IP, Port, Id},
+                %% Drop any still-outstanding notification for THIS relationship first
+                %% (NSTART=1), so one slow ACK cannot stack up notifications.
+                Pend1 = cancel_pending_map(ObsKey, Pend),
+                Ref = arm_retransmit(IdKey, Timeout),
+                Rel2 = Rel1#{req_id => Id},
+                St#st{observes = maps:put(ObsKey, Rel2, Obs),
+                      pending = maps:put(IdKey, {ObsKey, Bytes, Left, Ref}, Pend1)};
+            non ->
+                %% At-most-once: no retransmit state at all (RFC 7641 §4.5).
+                St#st{observes = maps:put(ObsKey, Rel1#{req_id => Id}, Obs)}
+        end,
+    %% Mirror the advanced seq + notify time into the durable store so a reload
+    %% continues from the same checkpoint (S11-F). Reads the value just committed
+    %% to `observes', so the store and the listener hold the same seq. No-op when
+    %% no durable store is running.
+    store_put(observe_key(IP, Port, Token, St),
+              maps:get(ObsKey, St1#st.observes), observe_store()),
+    St1.
 
 %% Arm the retransmit timer for one pending notification. The timer message carries
 %% its `pending' key so a firing timer acts on exactly that entry, never on the
@@ -1433,13 +1497,15 @@ sweep_observes(#st{observes = Obs, cfg = Cfg} = St) ->
     Cap = maps:get(observe_max_age_s, Cfg, 30),
     Now = now_ms(),
     lists:foldl(
-      fun({Key, Rel}, Acc) ->
+      fun({{IP, Port, Token} = Key, Rel}, Acc) ->
               case coap_observe:expired(Rel, Now, Cap) of
                   true ->
                       Obs1 = maps:remove(Key, Acc#st.observes),
                       St1 = maybe_unsubscribe(maps:get(dest, Rel),
                                               Acc#st{observes = Obs1}),
                       St2 = cancel_pending_for(Key, St1),
+                      store_delete(observe_key(IP, Port, Token, Acc),
+                                   observe_store()),
                       maybe_detach(St2);
                   false ->
                       Acc
@@ -1474,11 +1540,12 @@ retransmit_one(IdKey, Ref, #st{pending = Pend} = St) ->
 %% Give up on one relationship after its retransmit budget is spent: cancel its
 %% pending notification, unsubscribe its filter (unless another live relationship
 %% still needs it), and detach the shared session once the table is empty.
-give_up_relationship(ObsKey, #st{observes = Obs} = St) ->
+give_up_relationship({IP, Port, Token} = ObsKey, #st{observes = Obs} = St) ->
     St1 = cancel_pending_for(ObsKey, St),
     case maps:take(ObsKey, Obs) of
         {Rel, Obs1} ->
             St2 = maybe_unsubscribe(maps:get(dest, Rel), St1#st{observes = Obs1}),
+            store_delete(observe_key(IP, Port, Token, St), observe_store()),
             maybe_detach(St2);
         error ->
             %% Already gone (e.g. deregistered by an RST in the meantime).
@@ -1519,6 +1586,55 @@ maybe_detach(#st{observes = Obs} = St) ->
 now_ms() -> erlang:monotonic_time(millisecond).
 
 next_id() -> erlang:unique_integer([positive]) rem 65536.
+
+%% Rebuild the in-memory `observes' map from the durable store on boot (S11-F). Only
+%% endpoint-keyed relationships are re-attached: a plain-UDP observation is fully
+%% reconstructable (re-subscribe + attach). Principal-keyed ones (DTLS/OSCORE) are
+%% Phase 2 and are left out here on purpose. With no durable store this returns the
+%% state unchanged.
+reload_observes(#st{} = St) ->
+    case observe_store() of
+        undefined -> St;
+        Store ->
+            {Obs, St1} =
+                lists:foldl(
+                  fun({{endpoint, {IP, Port, Token}}, Rec}, {Acc, StAcc}) ->
+                          reload_one(IP, Port, Token, Rec, Acc, StAcc);
+                     ({_PrincipalKey, _Rec}, {Acc, StAcc}) ->
+                          %% Phase 1 limitation: principal-keyed observations are
+                          %% persisted but not re-attached on reload (the transport
+                          %% cannot be reconstructed deterministically). Phase 2
+                          %% wires the cross-node path. Skipped here.
+                          {Acc, StAcc}
+                  end, {#{}, St}, maps:to_list(coap_observe_store:all(Store))),
+            St1#st{observes = Obs}
+    end.
+
+%% Re-subscribe a single recovered observation and re-attach to its persisted
+%% subscription. `checkpointed_seq' becomes the relationship's starting `seq' so the
+%% next notification continues the sequence (never backwards, RFC 7641 §4.4). The
+%% subscription was written with `persist=true', so `broker_subscription:subscribe'
+%% returns the SAME SubRef it had before the restart; `attach' is idempotent.
+reload_one(IP, Port, Token, Rec, Obs, #st{observes = _Old} = St) ->
+    Dest = maps:get(dest, Rec),
+    Tenant = maps:get(tenant, Rec),
+    Seq = maps:get(checkpointed_seq, Rec, 0),
+    Now = now_ms(),
+    case broker_subscription:subscribe(?COAP_CLIENT, coap_observe:filter(Dest),
+                                       0, Tenant) of
+        {ok, SubRef} ->
+            _ = broker_subscription:attach(?COAP_CLIENT, self(), true),
+            Rel = #{dest => Dest, tenant => Tenant, sub_ref => SubRef,
+                    max_age => maps:get(max_age, Rec, 30),
+                    seq => Seq, last_notified => Now, req_type => con},
+            {maps:put({IP, Port, Token}, Rel, Obs), St};
+        {error, _} ->
+            %% The subscription is gone (e.g. pruned at boot): drop this observation
+            %% rather than notify into a dead subscription. It is also removed from
+            %% the durable store so a stale record cannot resurrect every restart.
+            store_delete(observe_key(IP, Port, Token, St), observe_store()),
+            {Obs, St}
+    end.
 
 %%%_* Bounded tables -------------------------------------------------------
 
