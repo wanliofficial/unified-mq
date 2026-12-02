@@ -53,6 +53,7 @@ all() ->
      identity_and_acl_apply,
      revoked_principal_is_refused,
      tampered_tag_is_unauthorized,
+     forged_piv_does_not_advance_the_window,
      inner_block2_is_bad_option,
      inner_observe_is_ignored,
      outer_proxy_uri_is_bad_option].
@@ -221,6 +222,21 @@ tampered_tag_is_unauthorized(Config) ->
     Broken = Outer#{payload => <<Head/binary, (Last bxor 16#ff)>>},
     Response = exchange(Config, Broken),
     ?assertEqual({response, 4, 1}, coap_codec:code(Response)).
+
+%% A forged datagram with a huge PIV must not move the replay window. If the
+%% window advanced before the tag was checked, anyone able to guess the kid
+%% could push the high-water mark towards 2^40 with one packet and every real
+%% request would then be "outside the window" -- a permanent lockout. After the
+%% failed forgery, a small, never-seen PIV must still be accepted.
+forged_piv_does_not_advance_the_window(Config) ->
+    Forged = seal_get(51, <<16#0f, 16#ff, 16#ff, 16#ff>>, [{uri_path, <<"x">>}]),
+    Ct = coap_codec:payload(Forged),
+    <<Head:(byte_size(Ct) - 1)/binary, Last>> = Ct,
+    Broken = Forged#{payload => <<Head/binary, (Last bxor 16#ff)>>},
+    ?assertEqual({response, 4, 1}, coap_codec:code(exchange(Config, Broken))),
+    %% PIV 3 is far below the forged 268M: only an unchanged window accepts it.
+    Response = exchange(Config, seal_get(52, <<3>>, [{uri_path, <<"x">>}])),
+    ?assertEqual({response, 2, 4}, coap_codec:code(Response)).
 
 %% Inner Block-wise is a critical option: this v1 cannot honour it, so it must
 %% say 4.02 rather than silently read the whole body (spec §7).

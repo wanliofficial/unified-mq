@@ -692,11 +692,16 @@ respond_plain(IP, Port, Msg, Cfg, St) ->
 %%%_* OSCORE open/close (S11-E) -----------------------------------------------
 
 %% Decide from the datagram and the listener's posture whether this is a
-%% protected request. The order is the spec's: parse the option, advance the
-%% replay window atomically, then decrypt. Only an error *after* the context is
-%% verified could be sealed, and this v1 deliberately sends every error
-%% unencrypted (spec §6): a failed request must not depend on a context the
-%% caller may not have.
+%% protected request. The order is deliberate: parse the option, find the
+%% context, **authenticate** the message, and only then let the replay window
+%% move. `accept/4' is atomic, but it must only ever see PIVs whose tag has
+%% already been checked: an unauthenticated PIV is attacker-chosen, so letting
+%% one advance the high-water mark would lock the real client out until its own
+%% sequence numbers caught up -- a single-datagram denial of service. A verifier
+%% that advances first is one line shorter and wrong.
+%%
+%% Every error is sent unencrypted (spec §6): a failed request must not depend
+%% on a context the caller may not have.
 oscore_open(Msg, Cfg, St) ->
     Posture = maps:get(oscore, Cfg, disabled),
     case coap_codec:option(oscore, Msg) of
@@ -733,37 +738,43 @@ open_with_context(Pid, Msg, Params, Piv, Kid, IdCtx, St) ->
             %% with no payload, so a probe cannot enumerate users (spec §6).
             {reply, unauthorized(Msg), St};
         {ok, Context} ->
-            case coap_oscore_store:accept(Pid, Kid, IdCtx, Piv) of
-                ok ->
-                    decrypt(Msg, Params, Context, St);
-                {error, replay} ->
-                    {reply, unauthorized(Msg), St};
-                {error, unavailable} ->
-                    {reply, unprotected_refusal(Msg, {response, 5, 3}), St};
+            case coap_oscore:unprotect(Msg, Params, Context) of
                 {error, _} ->
-                    {reply, unprotected_refusal(Msg, {response, 4, 2}), St}
+                    %% A tag failure, a non-canonical inner message and an inner
+                    %% OSCORE option all read as "not from this context": 4.01,
+                    %% not 4.00, so "wrong key" and "malformed" do not leak.
+                    {reply, unauthorized(Msg), St};
+                {ok, Inner} ->
+                    replay(Pid, Msg, Inner, Params, Piv, Kid, IdCtx, Context, St)
             end
     end.
 
-decrypt(Msg, Params, Context, St) ->
-    case coap_oscore:unprotect(Msg, Params, Context) of
-        {error, _} ->
-            %% A tag failure, a non-canonical inner message and an inner OSCORE
-            %% option all read as "not from this context": 4.01, not 4.00, so
-            %% the distinction between "wrong key" and "malformed" does not leak.
+%% The authentic PIV is the only one allowed to move the window. `accept/4' is
+%% the single atomic read-and-increment RFC 8613 §7.4 demands; a replayed
+%% authentic request is refused here, and a forged one never got this far.
+replay(Pid, Msg, Inner, Params, Piv, Kid, IdCtx, Context, St) ->
+    case coap_oscore_store:accept(Pid, Kid, IdCtx, Piv) of
+        ok ->
+            authenticated(Msg, Inner, Params, Context, St);
+        {error, replay} ->
             {reply, unauthorized(Msg), St};
-        {ok, Inner} ->
-            Principal = maps:get(name, Context),
-            case broker_security:revoked(Principal) of
-                true ->
-                    broker_audit:emit(#{type => 'auth.failure',
-                                        principal => Principal,
-                                        result => error, reason => revoked,
-                                        detail => #{method => oscore}}),
-                    {reply, unauthorized(Msg), St};
-                false ->
-                    guard_inner(Msg, Inner, Context, Params, Principal, St)
-            end
+        {error, unavailable} ->
+            {reply, unprotected_refusal(Msg, {response, 5, 3}), St};
+        {error, _} ->
+            {reply, unprotected_refusal(Msg, {response, 4, 2}), St}
+    end.
+
+authenticated(Msg, Inner, Params, Context, St) ->
+    Principal = maps:get(name, Context),
+    case broker_security:revoked(Principal) of
+        true ->
+            broker_audit:emit(#{type => 'auth.failure',
+                                principal => Principal,
+                                result => error, reason => revoked,
+                                detail => #{method => oscore}}),
+            {reply, unauthorized(Msg), St};
+        false ->
+            guard_inner(Msg, Inner, Context, Params, Principal, St)
     end.
 
 %% The non-goal guards of spec §7, each turned into wire behaviour. Inner

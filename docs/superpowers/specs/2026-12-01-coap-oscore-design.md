@@ -140,7 +140,7 @@ OSCORE 补的正是这一格：**消息自带的端到端加密 + 完整性 + �
   返回 `ok` 时窗口已前进（并按规定刷盘）；
 - 进程崩了由 supervisor 重启，并从磁盘装载窗口（`durable` 模式）；装载失败按 §8.4 fail-closed。
 
-不做 ETS 缓存、不做第二个计数器表：`accept/3` 的串行化本身就是 OSCORE 需要的原子性。
+不做 ETS 缓存、不做第二个计数器表：`accept/4` 的串行化本身就是 OSCORE 需要的原子性。
 
 ### D6 — 管线顺序：限流 → 解码 → **CON 去重** → OSCORE 解保护/重放 → 资源层 → 保护响应
 
@@ -265,8 +265,10 @@ HKDF-SHA-256（COSE -10）：OTP 29 的 `crypto` **没有** HKDF，用 `crypto:m
 3. CON → 去重表按 `{IP,Port,MID}` 查，未命中继续（命中则回放缓存字节，**不进 OSCORE**）；
 4. `oscore_open/5`：
    1. 取 option 9 值 → `parse_option/1` 得 `kid`、`kid_context`、`piv`；
-   2. `coap_oscore_store:accept/3`（原子：定位上下文 → 重放窗口前进 → 必要时 fsync）；
-   3. 用 Rec(=peer) Key 与请求 nonce 解密，AAD 里带 `request_kid`/`request_piv`；
+   2. 定位上下文（`context/3`，只读），用 Rec(=peer) Key 与请求 nonce **解密**，
+      AAD 里带 `request_kid`/`request_piv`；
+   3. `coap_oscore_store:accept/4`（原子：重放裁决 → 窗口前进 → 必要时 fsync）；
+      **只有通过 AEAD 校验的 PIV 才允许推进窗口**（2026-12-02 修订，见 §8.1）；
    4. `decode_inner/1` → Code + Inner options + Payload；
    5. 组装「逻辑请求」：Type/MID/Token 取外层，Code/Inner options/Payload 取内层，
       外层 `uri_host`/`uri_port` 丢弃（服务端不用），外层其它 option → 4.02；
@@ -354,6 +356,18 @@ HKDF-SHA-256（COSE -10）：OTP 29 的 `crypto` **没有** HKDF，用 `crypto:m
 
 PIV 是变长大端整数，最多 5 字节（RFC 7.2.1：< 2^40），超出直接判非法。
 
+**只有已认证的 PIV 才推进窗口**（2026-12-02 修订，评审时 §4 曾把 `accept` 放在解密之前）：
+解密（AEAD 校验 + AAD 里的 `request_kid`/`request_piv`）先做，`accept/4` 后做。
+理由是可观察的攻击面：PIV 在**外层** option 里、`kid` 往往为空，任何能发包的人都能
+伪造一个「PIV = 2^40−1」的垃圾报文；若窗口在验签前前进，高水位就被推到接近上限，
+真实客户端此后所有合法请求都落在窗口之外（4.01），且**重启也恢复不了**（durable 模式下
+这个高水位已落盘）——一条报文即可造成持久拒绝服务。先验签则只有持有上下文的一方能移动
+窗口；代价是重放先付出一次 AEAD 的 CPU，这不是新的放大面（限流仍在最外层）。
+并发同 PIV 的两个真实请求会都通过验签，再由 `accept/4` 的串行化裁决，只有一个得到响应，
+因此 §8.3 的 nonce 唯一性不受影响。回归用例：
+`coap_oscore_listener_SUITE:forged_piv_does_not_advance_the_window`（伪造高 PIV 后，
+一个从未见过的小 PIV 仍须被接受）。
+
 ### 8.2 文件
 
 ```
@@ -439,7 +453,9 @@ D3 让服务器不持有发送序列号，代价是：**服务器侧 nonce 的�
 21. `require_auth` 门控：`coap` + 全 `required` → 启动成功；`coap` + 任一 `optional` →
     `{require_auth_needs_oscore, coap}`；`coaps` 现有行为零变化；
 22. DTLS + OSCORE 叠加：`transport => dtls, oscore => required` 下，明文 CON 被 4.01、
-    受保护请求身份正确。
+    受保护请求身份正确；
+23. **伪造 PIV 不推进窗口**：篡改 tag 的高 PIV 报文 → 4.01，随后一个从未见过的小 PIV
+    仍被接受（§8.1 2026-12-02 修订；若先 `accept` 后解密，这条必红）。
 
 ### 9.4 真实第三方客户端（`test/protocol-compatibility/s11e/libcoap/`）
 

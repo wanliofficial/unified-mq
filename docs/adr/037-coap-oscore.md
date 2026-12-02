@@ -97,6 +97,12 @@ RFC 7252 §5.4.1 只有「不认识该选项就拒绝」这一种正确回答；
 
 ### D6. 管线顺序：限流 → 解码 → CON 去重 → OSCORE 解保护/重放 → 资源层 → 保护响应
 
+- **先验签，再动窗口**（2026-12-02 修订，原稿把 `accept` 放在解密之前）：PIV 在外层 option
+  里、`kid` 常为空，先 `accept` 会让任何人用一条伪造 tag 的高 PIV 报文把高水位推到接近 2^40，
+  真实客户端此后全部 4.01，且 durable 模式下重启也恢复不了——一条报文的持久拒绝服务。
+  现在先 `unprotect`（AAD 已绑定 `request_piv`/`request_kid`），只有已认证的 PIV 才交给
+  `coap_oscore_store:accept/4` 做原子裁决与推进；并发同 PIV 由该调用串行化，nonce 唯一性不变。
+  回归用例 `forged_piv_does_not_advance_the_window`。
 - **去重先于重放**：RFC 7252 §4.8.2 的重传是同一 CON 的重发，客户端期待逐字节相同的应答；
   若重放窗口先裁决，合法重传会被 4.01 打回。去重缓存里存的本来就是**已保护的**字节。
 - **保护只在单点发生**：`respond/5` 拆成 `oscore_open` + `respond_plain`（返回 map）+
