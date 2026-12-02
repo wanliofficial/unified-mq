@@ -142,6 +142,10 @@ spikes/*/.data/
 /test/protocol-compatibility/s11c/bench/*.beam
 /test/protocol-compatibility/s11c/bench/results/run.log
 
+# S11-E CoAP-over-OSCORE bench: same convention as S11-C.
+/test/protocol-compatibility/s11e/bench/*.beam
+/test/protocol-compatibility/s11e/bench/results/run.log
+
 # S11-C CoAP-over-DTLS third-party evidence: broker data volume, boot-module
 # beam, report, and the libcoap build tree
 /test/protocol-compatibility/s11c/libcoap/data/

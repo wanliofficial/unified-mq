@@ -1,0 +1,179 @@
+{
+  "configurations": {
+  "dtls_oscore": {
+  "rtt": {
+  "max_us": 39731,
+  "mean_us": 695,
+  "p50_us": 571,
+  "p95_us": 763,
+  "protected": true,
+  "samples": 500,
+  "transport": "dtls+oscore"
+}
+,
+  "throughput": {
+  "1": {
+  "errors": 0,
+  "ok": 100,
+  "req_per_sec": 1619,
+  "requests": 100,
+  "wall_us": 61760,
+  "workers": 1
+}
+,
+  "32": {
+  "errors": 0,
+  "ok": 3200,
+  "req_per_sec": 2441,
+  "requests": 3200,
+  "wall_us": 1311102,
+  "workers": 32
+}
+,
+  "8": {
+  "errors": 0,
+  "ok": 800,
+  "req_per_sec": 2117,
+  "requests": 800,
+  "wall_us": 377881,
+  "workers": 8
+}
+
+}
+
+}
+,
+  "dtls_psk": {
+  "rtt": {
+  "max_us": 1902,
+  "mean_us": 444,
+  "p50_us": 424,
+  "p95_us": 598,
+  "protected": true,
+  "samples": 500,
+  "transport": "dtls-psk"
+}
+,
+  "throughput": {
+  "1": {
+  "errors": 0,
+  "ok": 100,
+  "req_per_sec": 2197,
+  "requests": 100,
+  "wall_us": 45512,
+  "workers": 1
+}
+,
+  "32": {
+  "errors": 0,
+  "ok": 3200,
+  "req_per_sec": 3935,
+  "requests": 3200,
+  "wall_us": 813300,
+  "workers": 32
+}
+,
+  "8": {
+  "errors": 0,
+  "ok": 800,
+  "req_per_sec": 4092,
+  "requests": 800,
+  "wall_us": 195519,
+  "workers": 8
+}
+
+}
+
+}
+,
+  "oscore": {
+  "rtt": {
+  "max_us": 3527,
+  "mean_us": 479,
+  "p50_us": 415,
+  "p95_us": 682,
+  "payload_bytes": 64,
+  "protected": true,
+  "samples": 500
+}
+,
+  "throughput": {
+  "1": {
+  "errors": 0,
+  "ok": 100,
+  "req_per_sec": 1927,
+  "requests": 100,
+  "wall_us": 51900,
+  "workers": 1
+}
+,
+  "32": {
+  "errors": 0,
+  "ok": 3200,
+  "req_per_sec": 1697,
+  "requests": 3200,
+  "wall_us": 1885397,
+  "workers": 32
+}
+,
+  "8": {
+  "errors": 0,
+  "ok": 800,
+  "req_per_sec": 1910,
+  "requests": 800,
+  "wall_us": 418859,
+  "workers": 8
+}
+
+}
+
+}
+,
+  "plaintext": {
+  "rtt": {
+  "max_us": 1930,
+  "mean_us": 240,
+  "p50_us": 212,
+  "p95_us": 373,
+  "payload_bytes": 64,
+  "protected": false,
+  "samples": 500
+}
+,
+  "throughput": {
+  "1": {
+  "errors": 0,
+  "ok": 100,
+  "req_per_sec": 3237,
+  "requests": 100,
+  "wall_us": 30897,
+  "workers": 1
+}
+,
+  "32": {
+  "errors": 0,
+  "ok": 3200,
+  "req_per_sec": 3889,
+  "requests": 3200,
+  "wall_us": 822797,
+  "workers": 32
+}
+,
+  "8": {
+  "errors": 0,
+  "ok": 800,
+  "req_per_sec": 5302,
+  "requests": 800,
+  "wall_us": 150895,
+  "workers": 8
+}
+
+}
+
+}
+
+}
+,
+  "generated_at": "2026-12-02T07:53:44Z",
+  "otp_release": "29"
+}

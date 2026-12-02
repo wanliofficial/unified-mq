@@ -1,0 +1,50 @@
+{
+  "configurations": {
+  "oscore_flush1": {
+  "rtt": {
+  "max_us": 5378,
+  "mean_us": 2407,
+  "p50_us": 2289,
+  "p95_us": 2990,
+  "payload_bytes": 64,
+  "protected": true,
+  "samples": 500
+}
+,
+  "throughput": {
+  "1": {
+  "errors": 0,
+  "ok": 100,
+  "req_per_sec": 359,
+  "requests": 100,
+  "wall_us": 278434,
+  "workers": 1
+}
+,
+  "32": {
+  "errors": 0,
+  "ok": 3200,
+  "req_per_sec": 388,
+  "requests": 3200,
+  "wall_us": 8244770,
+  "workers": 32
+}
+,
+  "8": {
+  "errors": 0,
+  "ok": 800,
+  "req_per_sec": 403,
+  "requests": 800,
+  "wall_us": 1986977,
+  "workers": 8
+}
+
+}
+
+}
+
+}
+,
+  "generated_at": "2026-12-02T07:53:54Z",
+  "otp_release": "29"
+}
