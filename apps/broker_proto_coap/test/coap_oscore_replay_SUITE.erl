@@ -43,6 +43,8 @@
                 {?USER_B, #{oscore => maps:without([name], ?CTX_B)}}]).
 
 all() -> [sequential_pivs_are_accepted,
+          a_sequential_predecessor_is_a_replay,
+          a_jump_within_the_window_keeps_the_older_bits,
           out_of_order_inside_the_window_is_accepted,
           a_seen_piv_outside_the_window_is_a_replay,
           a_repeat_is_a_replay,
@@ -92,9 +94,29 @@ sequential_pivs_are_accepted(_Config) ->
     {ok, S1} = accept(20, S0),
     {ok, S2} = accept(21, S1),
     ?assertEqual(21, high(S2)),
-    %% Only the newest slot is set: there is no history to defend against yet.
-    ?assertEqual(1, bits(S2)),
+    %% Bit 0 is the new high (21) and bit 1 is 20: advancing one step keeps the
+    %% predecessor inside the window so replaying 20 must still fail.
+    ?assertEqual(1 bor (1 bsl 1), bits(S2)),
     ?assertEqual(2, advances(S2)).
+
+%% The regression the libcoap harness found: a *sequential* pair must not forget
+%% the first one. Clearing the bitmap on every advance leaves only the newest PIV
+%% defended, which is indistinguishable from a window of size 1.
+a_sequential_predecessor_is_a_replay(_Config) ->
+    S0 = new(?WINDOW),
+    {ok, S1} = accept(20, S0),
+    {ok, S2} = accept(21, S1),
+    ?assertEqual({replay, S2}, accept(20, S2)).
+
+%% A forward jump smaller than the window must also shift, not clear: 10 stays
+%% seen, 12 was skipped and is still acceptable.
+a_jump_within_the_window_keeps_the_older_bits(_Config) ->
+    S0 = new(?WINDOW),
+    {ok, S1} = accept(10, S0),
+    {ok, S2} = accept(15, S1),
+    ?assertEqual(1 bor (1 bsl 5), bits(S2)),
+    ?assertEqual({replay, S2}, accept(10, S2)),
+    {ok, _S3} = accept(12, S2).
 
 out_of_order_inside_the_window_is_accepted(_Config) ->
     S0 = new(?WINDOW),

@@ -66,9 +66,23 @@ accept(Piv, #{high := High, bits := Bits, window := W, advances := N} = State)
         High < 0 ->
             {ok, State#{high => Piv, bits => 1, advances => N + 1}};
         Piv > High ->
-            %% Anything older than the new high minus the window falls out of
-            %% the bitmap automatically: bit 0 is the only one we set.
-            {ok, State#{high => Piv, bits => 1, advances => N + 1}};
+            %% Shift the bitmap, do not clear it: PIVs strictly between the old
+            %% high and the new one were never seen (zero bits), but everything
+            %% still inside the window below the old high *was* seen and must
+            %% stay rejected. Replacing the bitmap with a single bit would forget
+            %% the whole window and make every previously accepted request
+            %% replayable again -- which is exactly the hole an OSCORE replay
+            %% window exists to close.
+            Delta = Piv - High,
+            Bits1 = case Delta >= W of
+                        true ->
+                            %% The old high itself is now out of range, so is
+                            %% everything below it: nothing to carry over.
+                            1;
+                        false ->
+                            ((Bits bsl Delta) bor 1) band ((1 bsl W) - 1)
+                    end,
+            {ok, State#{high => Piv, bits => Bits1, advances => N + 1}};
         true ->
             Distance = High - Piv,
             if
