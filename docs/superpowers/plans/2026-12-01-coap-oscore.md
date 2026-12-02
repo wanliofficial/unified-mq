@@ -38,7 +38,7 @@ git checkout rebar.lock 2>/dev/null || true
 - Modify: `docs/adr/031-coap-frontend-boundary.md`（只在末尾追加落地记录，不改冻结文本）
 - Modify: `docs/adr/README.md`（索引表追加一行）
 
-- [ ] **Step 1: 写 ADR-037**
+- [x] **Step 1: 写 ADR-037**
 
 结构照 `docs/adr/031-coap-frontend-boundary.md`：`状态 / 背景 / 决策（D1–D7）/ 后果 / 非目标 / 证据`。
 决策正文直接从 spec §2 压缩，必须包含：
@@ -74,7 +74,7 @@ COSE 其他算法、OSCORE over TCP 一律不做。
 `oscore_replay_mode => memory` 重启后窗口为空，**任一**旧 PIV 可被重放，默认不选。
 ```
 
-- [ ] **Step 2: ADR-031 追加落地记录**
+- [x] **Step 2: ADR-031 追加落地记录**
 
 在文件末尾追加：
 
@@ -91,7 +91,7 @@ S11-C / S11-D 把 OSCORE（RFC 8613）冻结为「紧随其后的独立 spec」�
 并在 §183 那句「OSCORE 是下一个独立 spec」后补一句带日期的批注：
 `**（2026-12-01 更新：已由 S11-E 交付，见文末落地记录。）**`
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add docs/adr/037-coap-oscore.md docs/adr/031-coap-frontend-boundary.md docs/adr/README.md
@@ -106,7 +106,7 @@ git commit -m "docs(coap): add ADR-037 freezing the OSCORE boundary"
 - Modify: `apps/broker_proto_coap/src/coap_codec.erl`
 - Test: `apps/broker_proto_coap/test/coap_codec_SUITE.erl`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `all()` 末尾加 `oscore_option_round_trips`、`inner_message_matches_rfc8613_c4_plaintext`、
 `inner_message_rejects_empty_payload_marker`，并追加用例：
@@ -136,7 +136,7 @@ inner_message_rejects_empty_payload_marker(_Config) ->
     ?assertMatch({error, _}, coap_codec:decode_inner(<<>>)).
 ```
 
-- [ ] **Step 2: 跑红**
+- [x] **Step 2: 跑红**
 
 ```bash
 rebar3 ct --suite apps/broker_proto_coap/test/coap_codec_SUITE 2>&1 | tail -8
@@ -145,7 +145,7 @@ git checkout rebar.lock 2>/dev/null || true
 
 Expected: `undef`（`encode_inner/3` / `decode_inner/1` 不存在）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `-export` 追加 `encode_inner/3, decode_inner/1`，define 区加 `-define(OSCORE, 9).`，
 `option_name(9) -> oscore;`、`option_number(oscore) -> 9;`（放在 `option_number(N)` 之前，
@@ -179,7 +179,7 @@ decode_inner(<<Code:8, Rest/binary>>) ->
     end.
 ```
 
-- [ ] **Step 4: 跑绿 + 提交**
+- [x] **Step 4: 跑绿 + 提交**
 
 ```bash
 rebar3 ct --suite apps/broker_proto_coap/test/coap_codec_SUITE 2>&1 | tail -6
@@ -196,7 +196,7 @@ git commit -m "feat(coap): teach the codec the OSCORE option and Inner messages"
 - Create: `apps/broker_proto_coap/src/coap_oscore_cbor.erl`
 - Create: `apps/broker_proto_coap/test/coap_oscore_SUITE.erl`
 
-- [ ] **Step 1: 建套件 + 写失败用例**
+- [x] **Step 1: 建套件 + 写失败用例**
 
 ```erlang
 -module(coap_oscore_SUITE).
@@ -231,9 +231,9 @@ cbor_covers_the_length_boundaries(_Config) ->
     ?assertEqual(<<16#19, 16#01, 16#00>>, coap_oscore_cbor:encode(256)).
 ```
 
-- [ ] **Step 2: 跑红**（模块不存在 → `undef`）
+- [x] **Step 2: 跑红**（模块不存在 → `undef`）
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 ```erlang
 %% @doc Minimal CBOR **encoder** for the two fixed shapes OSCORE needs
@@ -266,7 +266,7 @@ head(Major, N) when N < 65536 -> <<((Major bsl 5) bor 25):8, N:16>>;
 head(Major, N) -> <<((Major bsl 5) bor 26):8, N:32>>.
 ```
 
-- [ ] **Step 4: 跑绿 + 提交**（`feat(coap): add the minimal CBOR encoder OSCORE needs`）
+- [x] **Step 4: 跑绿 + 提交**（`feat(coap): add the minimal CBOR encoder OSCORE needs`）
 
 ---
 
@@ -276,7 +276,7 @@ head(Major, N) -> <<((Major bsl 5) bor 26):8, N:32>>.
 - Create: `apps/broker_proto_coap/src/coap_oscore_context.erl`
 - Modify: `apps/broker_proto_coap/test/coap_oscore_SUITE.erl`
 
-- [ ] **Step 1: 写失败用例（RFC 向量）**
+- [x] **Step 1: 写失败用例（RFC 向量）**
 
 `all()` 追加：`hkdf_matches_rfc5869`、`context_matches_rfc8613_c1`、
 `context_matches_rfc8613_c2_without_salt`、`context_matches_rfc8613_c3_with_id_context`、
@@ -338,9 +338,9 @@ context_rejects_invalid_config(_Config) ->
                  coap_oscore_context:from_map((?C1_CTX)#{replay_window => 64})).
 ```
 
-- [ ] **Step 2: 跑红**
+- [x] **Step 2: 跑红**
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 模块面：`from_map/1`、`hkdf/4`、`nonce/3`、`fingerprint/1`、`replay_window/1`、
 `id_context/1`、`peer_id/1`、`local_id/1`、`sender_key/1`、`recipient_key/1`、`common_iv/1`
@@ -400,7 +400,7 @@ hex 用 `binary:decode_hex/1` 包 `try`；错误一律 `{error, {Tag, Field}}`�
 
 `fingerprint/1` = `crypto:hash(sha256, term_to_binary(Params, [deterministic]))` 取前 8 字节。
 
-- [ ] **Step 4: 跑绿 + 提交**
+- [x] **Step 4: 跑绿 + 提交**
 
 `feat(coap): derive OSCORE contexts from users records`。
 
@@ -412,7 +412,7 @@ hex 用 `binary:decode_hex/1` 包 `try`；错误一律 `{error, {Tag, Field}}`�
 - Create: `apps/broker_proto_coap/src/coap_oscore.erl`
 - Modify: `apps/broker_proto_coap/test/coap_oscore_SUITE.erl`
 
-- [ ] **Step 1: 写失败用例（附录 C.4–C.7 逐字节）**
+- [x] **Step 1: 写失败用例（附录 C.4–C.7 逐字节）**
 
 `all()` 追加：`option_value_layout`、`protect_matches_rfc8613_c4`、
 `unprotect_reads_rfc8613_c4`、`protect_matches_rfc8613_c7_response`、
@@ -460,7 +460,7 @@ C.7 的用例要点：服务端视角 `local_id => "01"`、`peer_id => ""`，`ki
 Inner Code 为 `0x45`（2.05）——注意 C.7 的 `64 45 ...` 是**未保护**响应（Inner 2.05），
 `64 44 ...` 才是保护后的（Outer 2.04），§4.2 与此一致，可以整报文比对。
 
-- [ ] **Step 2: 跑红 → Step 3: 实现**
+- [x] **Step 2: 跑红 → Step 3: 实现**
 
 ```erlang
 %% @doc OSCORE (RFC 8613) message protection. Pure: no process, no IO, no clock.
@@ -554,7 +554,7 @@ Outer Code 恒 2.04、OSCORE option 为空、AAD 用**请求**的 `Kid`/`Piv`、
 这样 C.7 与 D3 同时满足。`inner_options/1` 负责剔除 Outer-only 选项
 （`uri_host`/`uri_port`/`oscore`/`proxy_*`）并保留其余。
 
-- [ ] **Step 4: 跑绿 + 提交**（`feat(coap): implement OSCORE message protection`）
+- [x] **Step 4: 跑绿 + 提交**（`feat(coap): implement OSCORE message protection`）
 
 ---
 
@@ -566,7 +566,7 @@ Outer Code 恒 2.04、OSCORE option 为空、AAD 用**请求**的 `Kid`/`Piv`、
 - Create: `apps/broker_proto_coap/test/coap_oscore_replay_SUITE.erl`
 - Modify: `apps/broker_proto_coap/src/broker_proto_coap_sup.erl`
 
-- [ ] **Step 1: 窗口纯函数先写（TDD）**
+- [x] **Step 1: 窗口纯函数先写（TDD）**
 
 ```erlang
 all() -> [accepts_monotonic_pivs, accepts_in_window_out_of_order,
@@ -592,13 +592,13 @@ rejects_seen_piv_outside_window(_Config) ->
     ?assertMatch({replay, _}, coap_oscore_replay:accept(<<>>, 6, S1)).
 ```
 
-- [ ] **Step 2: 实现窗口（spec §8.1）**
+- [x] **Step 2: 实现窗口（spec §8.1）**
 
 `new(Window) -> #{window => Window, high => -1, bits => 0, advances => 0}`；
 `accept(Piv, S)` 按 spec 三分支；`export/1`、`import/1` 做 `{vsn, high, bits}` 校验
 （`bits` 不得超出窗口掩码；`high < -1` 非法）。
 
-- [ ] **Step 3: store 测试（耐久/崩溃窗口/损坏/指纹）**
+- [x] **Step 3: store 测试（耐久/崩溃窗口/损坏/指纹）**
 
 ```erlang
 accepts_advance_is_flushed_before_ok(_Config) ->   %% flush_advances = 1
@@ -619,7 +619,7 @@ accepts_advance_is_flushed_before_ok(_Config) ->   %% flush_advances = 1
 `corrupt_file_makes_context_unavailable_and_is_not_recreated`、
 `rotated_secret_starts_a_fresh_window`。
 
-- [ ] **Step 4: 实现 store（`gen_server`）**
+- [x] **Step 4: 实现 store（`gen_server`）**
 
 状态：`#{contexts, windows, mode, dir, flush_ms, flush_advances, dirty}`；
 `start_link/1` 校验每个 user 的 `oscore` 子 map（用 Task 4 的 `from_map/1`），
@@ -652,12 +652,12 @@ handle_call({accept, Kid, IdCtx, Piv}, _From, St) ->
 `<dir>/<b64url(name)>.<hex(fingerprint)>8B.window`，内容 `term_to_binary({oscore_window,1,High,Bits})`，
 读用 `binary_to_term(Bin, [safe])`。
 
-- [ ] **Step 5: 进 supervisor（只在需要时起）**
+- [x] **Step 5: 进 supervisor（只在需要时起）**
 
 `broker_proto_coap_sup:init/1` 在 `any_listener_uses_oscore()` 为真时把 store 放在
 listener 之前启动；否则子进程列表与今天完全一致（默认零变化）。
 
-- [ ] **Step 6: 跑绿 + 提交**（`feat(coap): add durable OSCORE replay windows`）
+- [x] **Step 6: 跑绿 + 提交**（`feat(coap): add durable OSCORE replay windows`）
 
 ---
 
@@ -668,7 +668,7 @@ listener 之前启动；否则子进程列表与今天完全一致（默认零�
 - Create: `apps/broker_proto_coap/test/coap_oscore_listener_SUITE.erl`
 - Modify: `apps/broker_proto_coap/src/broker_proto_coap_sup.erl`（若 Task 6 未含启动参数）
 
-- [ ] **Step 1: 新套件（真实 UDP，`port => 0`）**
+- [x] **Step 1: 新套件（真实 UDP，`port => 0`）**
 
 复制 `coap_listener_SUITE` 的 `init_per_testcase` 骨架，新增：
 `set_env(broker_proto_coap, oscore_replay_mode, memory)`（免得每个用例落盘）、
@@ -684,9 +684,9 @@ listener 之前启动；否则子进程列表与今天完全一致（默认零�
 `revoked_principal_is_refused`、`tampered_tag_is_unauthorized`、
 `inner_block2_is_bad_option`、`inner_observe_is_ignored`、`outer_proxy_uri_is_bad_option`。
 
-- [ ] **Step 2: 跑红（`undef`：`oscore` 配置未知 / 请求被当明文）**
+- [x] **Step 2: 跑红（`undef`：`oscore` 配置未知 / 请求被当明文）**
 
-- [ ] **Step 3: 实现 `config/1` 与启动校验**
+- [x] **Step 3: 实现 `config/1` 与启动校验**
 
 ```erlang
 oscore => maps:get(oscore, Spec, env(oscore, disabled)),  %% disabled | optional | required
@@ -695,7 +695,7 @@ oscore => maps:get(oscore, Spec, env(oscore, disabled)),  %% disabled | optional
 非法值 → `{stop, {bad_oscore_posture, V}}`。`required` 且 store 未启动 → 启动失败
 （配置内部矛盾必须响，不许运行时才发现）。
 
-- [ ] **Step 4: `respond/5` 拆分**
+- [x] **Step 4: `respond/5` 拆分**
 
 ```erlang
 respond(IP, Port, Msg, Cfg, St) ->
@@ -720,7 +720,7 @@ respond_plain(IP, Port, Msg, Cfg, St) ->
 `block2_slice/5` 与两个 Observe 分支直接传 map。`block1_stream` 里 `continue_reply/…`、
 `refusal/2` 本来就返回 map，只需删掉 `respond` 里的两处 `coap_codec:encode`。
 
-- [ ] **Step 5: `oscore_open/3`**
+- [x] **Step 5: `oscore_open/3`**
 
 ```erlang
 oscore_open(Msg, Cfg, St) ->
@@ -744,7 +744,7 @@ oscore_open(Msg, Cfg, St) ->
 `proxy_uri`/`proxy_scheme` 4.02（**受保护**的 4.02：Inner error 用 `seal_response` 包）；
 Inner `observe`/`size1`/`size2` 忽略。
 
-- [ ] **Step 6: 身份与 Observe**
+- [x] **Step 6: 身份与 Observe**
 
 ```erlang
 run_resource(Req, Cfg, Endpoint, St) ->
@@ -765,7 +765,7 @@ observe_action(Req) ->
 吊销检查放在 `open_protected` 里（`broker_security:revoked/1` → 4.01 + `auth.failure` 审计），
 不要等到 `run_resource`，否则「被吊销的身份能否解保护」会变成两个答案。
 
-- [ ] **Step 7: 跑绿（新旧 CoAP 全套）+ 提交**
+- [x] **Step 7: 跑绿（新旧 CoAP 全套）+ 提交**
 
 ```bash
 rebar3 ct --suite apps/broker_proto_coap/test/coap_oscore_listener_SUITE \
@@ -784,7 +784,7 @@ git commit -m "feat(coap): serve OSCORE-protected requests with per-listener pos
 - Modify: `apps/broker_proto_coap/src/broker_proto_coap_app.erl`
 - Modify: `apps/broker_proto_coap/test/coap_app_SUITE.erl`
 
-- [ ] **Step 1: 失败用例**
+- [x] **Step 1: 失败用例**
 
 ```erlang
 require_auth_coap_is_accepted_when_every_udp_listener_is_oscore_required(_Config) ->
@@ -801,7 +801,7 @@ require_auth_coap_is_refused_when_a_udp_listener_is_optional(_Config) ->
                  application:ensure_all_started(broker_proto_coap)).
 ```
 
-- [ ] **Step 2: 实现**
+- [x] **Step 2: 实现**
 
 ```erlang
 guard() ->
@@ -826,7 +826,7 @@ is_plain_unprotected(_) -> true.
 
 `guard_coaps/1` 就是今天的 `coaps` 分支（保持逐字不变，避免两处判断漂移）。
 
-- [ ] **Step 3: 跑绿（`coap_app_SUITE` 全套，含既有 7 例）+ 提交**
+- [x] **Step 3: 跑绿（`coap_app_SUITE` 全套，含既有 7 例）+ 提交**
 
 `feat(coap): let require_auth treat OSCORE as a credential for coap`。
 
@@ -838,7 +838,7 @@ is_plain_unprotected(_) -> true.
 - Create: `test/protocol-compatibility/s11e/libcoap/{README.md,run.sh,oscore_client.py,coap_oscore_boot.erl,.gitignore}`
 - Create: `docs/benchmarks/2026-12-XX-s11e-oscore-capacity.md`（日期以实跑为准）
 
-- [ ] **Step 1: 构 libcoap（OSCORE）**
+- [x] **Step 1: 构 libcoap（OSCORE）**
 
 ```bash
 cd /tmp/opencode/libcoap
@@ -847,7 +847,7 @@ cmake --build build-oscore -j"$(nproc)"
 ./build-oscore/examples/coap-client -h | grep -c OSCORE   # 非 0 即启用
 ```
 
-- [ ] **Step 2: conf 文件 + 用例**
+- [x] **Step 2: conf 文件 + 用例**
 
 `oscore.conf`（值用 spec 的 RFC 向量，**不用**生产密钥）：
 
@@ -866,13 +866,13 @@ PUT + GET 往返；DELETE；POST；错误 `master_secret` → 4.01；明文打 `
 python 抓包**原样重发**同一报文 → 第二发 4.01，而**同 MID 的 CON 重传**必须成功；
 带 Block2 的 GET → 4.02。`run/report.json` 与 s11c/s11d 同格式。
 
-- [ ] **Step 3: 容量**
+- [x] **Step 3: 容量**
 
 复用 `test/protocol-compatibility/s11c/bench/` 的 harness，跑四组：明文 / OSCORE /
 DTLS-PSK / DTLS+OSCORE；再跑 `oscore_flush_advances => 1` 一组。报告必须写清
 「数字来自哪台机器、哪次 commit、`+K` 是否开启」。
 
-- [ ] **Step 4: 提交**（`test(coap): add libcoap OSCORE interoperability evidence`）
+- [x] **Step 4: 提交**（`test(coap): add libcoap OSCORE interoperability evidence`）
 
 ---
 
@@ -884,7 +884,7 @@ DTLS-PSK / DTLS+OSCORE；再跑 `oscore_flush_advances => 1` 一组。报告必�
   §13.2 证据）、`docs/todo.md` P3、`README.md`、`docs/progress.md`
 - Modify: `docs/superpowers/specs/2026-12-01-coap-oscore-design.md`（状态改为「已交付」，日期）
 
-- [ ] **Step 1: 逐份对齐**（照 spec §10 的表，一行不漏；历史结论用带日期的批注，不改写）
+- [x] **Step 1: 逐份对齐**（照 spec §10 的表，一行不漏；历史结论用带日期的批注，不改写）
 
 必写清的三句（原样可查）：
 
@@ -894,7 +894,7 @@ DTLS-PSK / DTLS+OSCORE；再跑 `oscore_flush_advances => 1` 一组。报告必�
 3. 「OSCORE + Observe/Block-wise v1 不叠加；`required` 部署没有通知能力，
    大于单数据报的表示无法分块读取」。
 
-- [ ] **Step 2: 全量门禁**
+- [x] **Step 2: 全量门禁**
 
 ```bash
 rebar3 ct 2>&1 | tail -20
@@ -908,7 +908,7 @@ Expected: CT 全绿（除已知 flake
 `broker_cluster_conn_fsm_takeover_dist_SUITE:live_connection_zero_reconnect_on_owner_crash`，
 需单独复跑一次确认）；dialyzer 只剩 `pulsar_conn.erl:238`；xref ≤ 402；release 装配成功。
 
-- [ ] **Step 3: 变异验证**（spec §9.5 的四条，逐条改→跑→还原）
+- [x] **Step 3: 变异验证**（spec §9.5 的四条，逐条改→跑→还原）
 
 ```bash
 # 1 nonce 少一个 S 字节 → C.1/C.4 红
@@ -919,7 +919,7 @@ Expected: CT 全绿（除已知 flake
 
 每条都要在提交信息或落盘笔记里写下「改了哪一行、红了哪个用例」。
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add -A docs README.md
