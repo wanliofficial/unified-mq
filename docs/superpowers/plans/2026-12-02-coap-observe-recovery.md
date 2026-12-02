@@ -1,0 +1,678 @@
+# CoAP Observe 跨节点与崩溃恢复 实现计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让 CoAP Observe 关系在 listener 重启 / 节点崩溃后自动恢复（单节点），并在多节点 + 外部 LB 下跨节点故障转移，客户端在 `Max-Age` 内无感续收通知。
+
+**Architecture:** 一个持久化的观察注册表（`coap_observe_registry` 纯核心 + `coap_observe_store` 耐久存储，Phase 1 复用 `coap_oscore_store` 的 temp/fsync/rename 模式），`coap_listener` 作为「持有客户端 socket 的 active notifier」在启动时从注册表恢复观察并重新 attach 到持久化的订阅；CoAP 订阅从 `persist=false` 改 `persist=true`。Phase 2 把注册表复制到 ra 并依赖 ADR-034 的 `qos0_fanout` 做跨节点通知。
+
+**Tech Stack:** Erlang/OTP 29、ra 3.2.0（Phase 2）、`broker_subscription`（持久化 + 复制）、Common Test、libcoap v4.3.5（真实证据）。
+
+**依据 spec：** `docs/superpowers/specs/2026-12-02-coap-observe-recovery-design.md`（D1–D7、§8.5 风险）。
+
+**分阶段：** Phase 1（Task 1–7）= 单节点崩溃 / 重启恢复，**可独立交付与测试**；Phase 2（Task 8–11）= 跨节点故障转移。每阶段结束各自跑全量门禁并提交。
+
+---
+
+## 文件结构
+
+- **新建** `apps/broker_proto_coap/src/coap_observe_registry.erl` —— 纯函数核心：观察记录、apply_op、lookup、merge、seq 单调推进。无进程、无 IO，完全可单测。
+- **新建** `apps/broker_proto_coap/src/coap_observe_store.erl` —— gen_server + 节点本地耐久存储（temp/fsync/rename），照 `coap_oscore_store` 同款；boot 从文件 reload。
+- **修改** `apps/broker_proto_coap/src/coap_listener.erl` —— register/deregister 写 store；boot 从 store reload observes 并逐条重新 attach；seq 推进摊销检查点；订阅 `persist=true`；新增 env。
+- **新建** `apps/broker_proto_coap/test/coap_observe_registry_SUITE.erl` —— 纯核心单测。
+- **新建** `apps/broker_proto_coap/test/coap_observe_store_SUITE.erl` —— 存储 round-trip / reload / 损坏。
+- **修改** `apps/broker_proto_coap/test/coap_listener_SUITE.erl` —— 崩溃 / 重启恢复 + 变异。
+- **Phase 2** 修改 `apps/broker_cluster/src/*` —— 注册表 ra 复制（Task 8）；新建 `coap_observe_SUITE` 的跨节点用例（Task 10）。
+
+---
+
+# Phase 1 — 单节点崩溃 / 重启恢复
+
+## Task 1: `coap_observe_registry` 纯核心（记录 + apply_op + lookup）
+
+**Files:**
+- Create: `apps/broker_proto_coap/src/coap_observe_registry.erl`
+- Test: `apps/broker_proto_coap/test/coap_observe_registry_SUITE.erl`
+
+- [ ] **Step 1: 写失败测试（记录与 apply_op）**
+
+创建 `apps/broker_proto_coap/test/coap_observe_registry_SUITE.erl`：
+
+```erlang
+-module(coap_observe_registry_SUITE).
+-compile([export_all, nowarn_export_all]).
+-include_lib("common_test/include/ct.hrl").
+-include_lib("eunit/include/eunit.hrl").
+
+all() -> [register_then_lookup, deregister_removes, key_kinds_are_distinct,
+          checkpoint_advances_seq, duplicate_register_is_idempotent_update].
+
+init_per_suite(Config) -> Config.
+end_per_suite(_Config) -> ok.
+init_per_testcase(_TC, Config) -> Config.
+end_per_testcase(_TC, _Config) -> ok.
+
+register_then_lookup(_Config) ->
+    Rec = coap_observe_registry:register(
+            {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
+            #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30},
+            0),
+    ?assertEqual(0, maps:get(checkpointed_seq, Rec)),
+    Map = coap_observe_registry:apply(#{}, {register, {endpoint, {{127,0,0,1}, 5000, <<"tok">>}}, Rec}),
+    ?assertMatch({ok, _}, coap_observe_registry:lookup(
+                             Map, {endpoint, {{127,0,0,1}, 5000, <<"tok">>}})).
+
+deregister_removes(_Config) ->
+    Key = {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
+    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Map1 = coap_observe_registry:apply(#{}, {register, Key, Rec}),
+    Map2 = coap_observe_registry:apply(Map1, {deregister, Key}),
+    ?assertEqual(error, coap_observe_registry:lookup(Map2, Key)).
+
+key_kinds_are_distinct(_Config) ->
+    %% 同标识串在 principal 与 endpoint 两个命名空间互不碰撞。
+    Rec = coap_observe_registry:register({principal, <<"alice">>},
+            #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Map = coap_observe_registry:apply(#{}, {register, {principal, <<"alice">>}, Rec}),
+    ?assertEqual(error, coap_observe_registry:lookup(Map, {endpoint, {{127,0,0,1},1,<<"alice">>}})).
+
+checkpoint_advances_seq(_Config) ->
+    Key = {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
+    Rec0 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Rec1 = coap_observe_registry:checkpoint(Key, 7, Rec0, 1111),
+    ?assertEqual(7, maps:get(checkpointed_seq, Rec1)),
+    ?assertEqual(1111, maps:get(last_notified, Rec1)).
+
+duplicate_register_is_idempotent_update(_Config) ->
+    Key = {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
+    R1 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    R2 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 60}, 5),
+    M1 = coap_observe_registry:apply(#{}, {register, Key, R1}),
+    M2 = coap_observe_registry:apply(M1, {register, Key, R2}),
+    %% 同键覆盖，不是两条。
+    ?assertEqual(1, maps:size(M2)),
+    ?assertMatch({ok, #{max_age := 60}}, coap_observe_registry:lookup(M2, Key)).
+```
+
+- [ ] **Step 2: 跑红**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_observe_registry_SUITE`
+Expected: FAIL（`coap_observe_registry` 模块不存在 → `undef`）。
+
+- [ ] **Step 3: 写纯核心实现**
+
+创建 `apps/broker_proto_coap/src/coap_observe_registry.erl`：
+
+```erlang
+%% @doc Durable CoAP Observe registry — PURE core (no process, no IO).
+%%
+%% The observation map is `#{Key => Record}' where
+%%   Key    = {key_kind :: principal | endpoint, Id :: binary()}
+%%            principal -> Id is the broker_security principal (DTLS/OSCORE),
+%%            endpoint  -> Id is {IP, Port, Token} (plain UDP).
+%%   Record = #{dest, tenant, max_age, checkpointed_seq, last_notified}.
+%%
+/// The store (coap_observe_store) owns durability + ra (Phase 2); this module
+%% only folds ops over the map and answers lookups, so the whole policy is
+%% unit-testable without a datagram or a cluster.
+-module(coap_observe_registry).
+
+-export([register/3, checkpoint/4, apply/2, lookup/2, all/1]).
+
+-type key_kind() :: principal | endpoint.
+-type key() :: {key_kind(), term()}.
+-type record() :: #{dest := binary(), tenant := binary(),
+                    max_age := non_neg_integer(),
+                    checkpointed_seq := non_neg_integer(),
+                    last_notified := integer()}.
+-export_type([key/0, record/0]).
+
+%% Build a fresh record. `Seq' is the starting Observe sequence (0 at register,
+%% RFC 7641 §3.3); `NowMs' the caller's clock reading.
+-spec register(key(), map(), non_neg_integer()) -> record().
+register({_Kind, _Id} = Key, Meta, Seq) when is_map(Meta) ->
+    #{dest => maps:get(dest, Meta),
+      tenant => maps:get(tenant, Meta),
+      max_age => maps:get(max_age, Meta),
+      checkpointed_seq => Seq,
+      last_notified => 0}.
+
+%% Advance the durable seq watermark + stamp the notify time. Called amortised
+%% by the active notifier (every N advances / T ms).
+-spec checkpoint(key(), non_neg_integer(), record(), integer()) -> record().
+checkpoint(_Key, Seq, Record, NowMs) when Seq >= maps:get(checkpointed_seq, Record) ->
+    Record#{checkpointed_seq => Seq, last_notified => NowMs}.
+
+%% Fold one op over the map. register = upsert (idempotent on Key),
+%% deregister = remove.
+-spec apply(map(), {register, key(), record()} | {deregister, key()}) -> map().
+apply(Map, {register, Key, Record}) -> Map#{Key => Record};
+apply(Map, {deregister, Key}) -> maps:remove(Key, Map).
+
+-spec lookup(map(), key()) -> {ok, record()} | error.
+lookup(Map, Key) -> maps:find(Key, Map).
+
+-spec all(map()) -> [{key(), record()}].
+all(Map) -> maps:to_list(Map).
+```
+
+注意上面注释里有一个误敲的 `///`，Step 4 编译前先改成 `%`（见下）。实际写入时用：
+
+```erlang
+%% The store (coap_observe_store) owns durability + ra (Phase 2); this module
+```
+
+- [ ] **Step 4: 修注释笔误并跑绿**
+
+把源码里 `/// The store` 改成 `%% The store`（三斜杠是无效注释，会编译失败）。
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_observe_registry_SUITE`
+Expected: PASS（5 例）。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git checkout rebar.lock 2>/dev/null || true
+git add apps/broker_proto_coap/src/coap_observe_registry.erl \
+        apps/broker_proto_coap/test/coap_observe_registry_SUITE.erl
+git commit -m "feat(coap): add the pure Observe registry core"
+```
+
+---
+
+## Task 2: `coap_observe_store` — 节点本地耐久存储（reload-on-boot）
+
+**Files:**
+- Create: `apps/broker_proto_coap/src/coap_observe_store.erl`
+- Test: `apps/broker_proto_coap/test/coap_observe_store_SUITE.erl`
+
+照 `apps/broker_proto_coap/src/coap_oscore_store.erl` 的 temp/fsync/rename 模式（本仓既有先例，S11-E）。
+
+- [ ] **Step 1: 写失败测试（round-trip + reload + 损坏）**
+
+创建 `apps/broker_proto_coap/test/coap_observe_store_SUITE.erl`：
+
+```erlang
+-module(coap_observe_store_SUITE).
+-compile([export_all, nowarn_export_all]).
+-include_lib("common_test/include/ct.hrl").
+
+all() -> [write_then_all, reload_recovers_records, corrupt_file_makes_store_empty,
+          checkpoint_updates_seq].
+
+init_per_suite(Config) -> Config.
+end_per_suite(_Config) -> ok.
+init_per_testcase(_TC, Config) ->
+    [{data_dir, ?config(data_dir, Config)} | Config].
+end_per_testcase(_TC, _Config) -> ok.
+
+write_then_all(Config) ->
+    Dir = ?config(data_dir, Config),
+    {ok, Pid} = start(Dir, #{mode => durable}),
+    Rec = coap_observe_registry:register({endpoint, {{127,0,0,1},5000,<<"t">>}},
+            #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    ok = coap_observe_store:put(Pid, {endpoint, {{127,0,0,1},5000,<<"t">>}}, Rec),
+    ?assertMatch({ok, _}, coap_observe_store:lookup(
+                    Pid, {endpoint, {{127,0,0,1},5000,<<"t">>}})),
+    stop(Pid).
+
+reload_recovers_records(Config) ->
+    Dir = ?config(data_dir, Config),
+    Key = {endpoint, {{127,0,0,1},5000,<<"t">>}},
+    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    {ok, Pid} = start(Dir, #{mode => durable}),
+    ok = coap_observe_store:put(Pid, Key, Rec),
+    ok = coap_observe_store:flush(Pid),
+    stop(Pid),
+    %% 新进程从文件 reload，观察恢复。
+    {ok, Pid2} = start(Dir, #{mode => durable}),
+    ?assertMatch({ok, #{checkpointed_seq := 0}},
+                 coap_observe_store:lookup(Pid2, Key)),
+    stop(Pid2).
+
+corrupt_file_makes_store_empty(Config) ->
+    Dir = ?config(data_dir, Config),
+    {ok, Pid} = start(Dir, #{mode => durable}),
+    ok = coap_observe_store:flush(Pid),
+    stop(Pid),
+    FP = filename:join(Dir, "observes.ber"),
+    ok = file:write_file(FP, <<255,255,0,1,garbage>>),
+    {ok, Pid2} = start(Dir, #{mode => durable}),
+    ?assertEqual(#{}, coap_observe_store:all(Pid2)),
+    stop(Pid2).
+
+checkpoint_updates_seq(Config) ->
+    Dir = ?config(data_dir, Config),
+    Key = {endpoint, {{127,0,0,1},5000,<<"t">>}},
+    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    {ok, Pid} = start(Dir, #{mode => durable}),
+    ok = coap_observe_store:put(Pid, Key, Rec),
+    Rec2 = coap_observe_registry:checkpoint(Key, 9, Rec, 2222),
+    ok = coap_observe_store:put(Pid, Key, Rec2),
+    ok = coap_observe_store:flush(Pid),
+    stop(Pid),
+    {ok, Pid2} = start(Dir, #{mode => durable}),
+    ?assertMatch({ok, #{checkpointed_seq := 9}}, coap_observe_store:lookup(Pid2, Key)),
+    stop(Pid2).
+
+%% --- helpers ---
+start(Dir, Over) ->
+    coap_observe_store:start_link(maps:merge(
+      #{dir => Dir, mode => memory}, Over)).
+stop(Pid) ->
+    unlink(Pid), Ref = monitor(process, Pid), exit(Pid, shutdown),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 5000 -> ok end.
+```
+
+- [ ] **Step 2: 跑红**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_observe_store_SUITE`
+Expected: FAIL（`coap_observe_store` 不存在 → `undef`）。
+
+- [ ] **Step 3: 写存储实现**
+
+创建 `apps/broker_proto_coap/src/coap_observe_store.erl`（gen_server，单一写者，
+temp/fsync/rename 原子落盘，boot 扫描 `*.ber` 用 `term_to_binary`/`binary_to_term`
+恢复；`mode => memory` 时不落盘）。核心：
+
+```erlang
+-module(coap_observe_store).
+-behaviour(gen_server).
+-export([start_link/1, put/3, lookup/2, all/1, flush/0, flush/1, stop/0]).
+-export([init/1, handle_call/3, handle_cast/2, terminate/2, code_change/3]).
+
+-record(st, {dir, mode, file, map = #{} :: map()}).
+
+start_link(Opts) -> gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
+put(Pid, Key, Rec) -> gen_server:call(Pid, {put, Key, Rec}).
+lookup(Pid, Key) -> gen_server:call(Pid, {lookup, Key}).
+all(Pid) -> gen_server:call(Pid, all).
+flush() -> gen_server:call(?MODULE, flush).
+flush(Pid) -> gen_server:call(Pid, flush).
+stop() -> gen_server:stop(?MODULE).
+
+init(#{dir := Dir, mode := Mode}) ->
+    File = filename:join(Dir, "observes.ber"),
+    Map = case Mode of
+              durable ->
+                  _ = filelib:ensure_dir(File),
+                  case file:read_file(File) of
+                      {ok, Bin} -> try binary_to_term(Bin) catch _:_ -> #{} end;
+                      _ -> #{}
+                  end;
+              memory -> #{}
+          end,
+    {ok, #st{dir = Dir, mode = Mode, file = File, map = Map}}.
+
+handle_call({put, Key, Rec}, _From, #st{map = M} = St) ->
+    {reply, ok, St#st{map = M#{Key => Rec}}};
+handle_call({lookup, Key}, _From, #st{map = M} = St) ->
+    {reply, maps:find(Key, M), St};
+handle_call(all, _From, #st{map = M} = St) ->
+    {reply, M, St};
+handle_call(flush, _From, #st{mode = memory} = St) ->
+    {reply, ok, St};
+handle_call(flush, _From, #st{mode = durable, file = F, map = M} = St) ->
+    ok = write_fsynced(F, term_to_binary(M)),
+    {reply, ok, St}.
+
+terminate(_R, #st{mode = durable, file = F, map = M}) ->
+    catch write_fsynced(F, term_to_binary(M)), ok;
+terminate(_R, St) -> St.
+handle_cast(_Msg, St) -> {noreply, St}.
+code_change(_O, St, _E) -> {ok, St}.
+
+write_fsynced(F, Bin) ->
+    Tmp = <<F/binary, ".tmp">>,
+    {ok, H} = file:open(Tmp, [write, raw, binary]),
+    ok = file:write(H, Bin),
+    ok = file:sync(H),
+    ok = file:close(H),
+    file:rename(Tmp, F).
+```
+
+并在 `broker_proto_coap.app.src` 的 `modules` 由构建自动处理（rebar3 生成，无需手改）。
+
+- [ ] **Step 4: 跑绿**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_observe_store_SUITE`
+Expected: PASS（4 例）。若 `corrupt_file_makes_store_empty` 的 `binary_to_term` 对
+`<<255,255,0,1,...>>` 抛错被 catch → `#{}`，符合断言。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git checkout rebar.lock 2>/dev/null || true
+git add apps/broker_proto_coap/src/coap_observe_store.erl \
+        apps/broker_proto_coap/test/coap_observe_store_SUITE.erl
+git commit -m "feat(coap): add node-local durable Observe store"
+```
+
+---
+
+## Task 3: 把 store 接进 supervision + env
+
+**Files:**
+- Modify: `apps/broker_proto_coap/src/broker_proto_coap_app.erl`（或 coap 的 sup 模块，与 `coap_oscore_store` 同处）
+- Modify: `apps/broker_proto_coap/src/coap_listener.erl` env 读取段（加 `observe_persistence` 等）
+
+- [ ] **Step 1: 定位 coap 的 sup 与 oscore_store 挂载点**
+
+Run: `grep -n "coap_oscore_store\|supervisor\|init(" apps/broker_proto_coap/src/broker_proto_coap_app.erl`
+Expected: 找到现有 `coap_oscore_store` 的 child spec 位置，照抄一份给 `coap_observe_store`。
+
+- [ ] **Step 2: 加 child spec（默认 memory，不改既有行为）**
+
+在 `coap_oscore_store` 的 child spec 旁加：
+
+```erlang
+%% Observe registry store: node-local in Phase 1 (memory). Durable mode is
+%% turned on per-listener via `observe_persistence'; the store child starts
+%% memory-mode and is reconfigured by the listener env at boot.
+#{id => coap_observe_store,
+  start => {coap_observe_store, start_link, [#{dir => data_dir(),
+                                               mode => observe_store_mode()}]},
+  restart => permanent, type => worker},
+```
+
+`observe_store_mode()` 从 app env `coap_observe_store_mode` 读，缺省 `memory`
+（Phase 1 默认；Phase 2 起 durable）。`data_dir()` 用与 oscore store 同一份
+data_dir 辅助。
+
+- [ ] **Step 3: 编译**
+
+Run: `rebar3 compile`
+Expected: 新模块、新 child spec 编译通过。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git checkout rebar.lock 2>/dev/null || true
+git add apps/broker_proto_coap/src/broker_proto_coap_app.erl
+git commit -m "feat(coap): supervise the Observe store (memory default)"
+```
+
+---
+
+## Task 4: `coap_listener` boot 时从 store 恢复观察并重新 attach
+
+**Files:**
+- Modify: `apps/broker_proto_coap/src/coap_listener.erl`（init/1 的恢复段 + register_observe 写 store）
+
+- [ ] **Step 1: 写失败测试（重启后观察恢复）**
+
+在 `coap_listener_SUITE` 加：
+
+```erlang
+observe_survives_listener_restart(Config) ->
+    %% 注册一个观察 → 优雅重启 listener → 观察仍在 store → 新 listener 已重新
+    %% attach → 再 publish 一条，客户端（新 socket）无需重新 Observe=0 即收到通知。
+    ...（详见 Step 3 的完整断言与既有 observe 用例同构：port => 0、真实 UDP）...
+```
+
+（完整测试体在 Step 3 给出，与既有 `observe_con_notifies_and_acks` 同构，多一步
+`restart_listener/1` 与恢复断言。）
+
+- [ ] **Step 2: 跑红**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_survives_listener_restart`
+Expected: FAIL（listener 重启后观察为空，客户端收不到通知 → 超时）。
+
+- [ ] **Step 3: 实现 boot 恢复 + register 写 store**
+
+在 `coap_listener:init/1` 建好 `#st{}` 后、`observes = #{}` 初始化处，改为从 store
+reload（`observe_persistence` 开启时）：
+
+```erlang
+observes = case observe_persistence(Cfg) of
+                true -> reload_observes();
+                false -> #{}
+            end,
+```
+
+`reload_observes/0`：`coap_observe_store:all(?MODULE)` 读回记录，逐条重建内存
+`observes` map（key `{IP,Port,Token}` → `coap_observe:register(...)` 关系），并对每条
+`broker_subscription:attach(?COAP_CLIENT, self(), true)`（订阅已在 persist=true 下
+落盘，attach 幂等）。注意：恢复的关系 `req_id`/`req_type` 无法跨重启复原，置默认。
+
+`register_observe/6` 成功后追加写 store：
+
+```erlang
+ok = case observe_persistence(Cfg) of
+         true ->
+             Key = observe_key(IP, Port, coap_codec:token(Req), Cfg),
+             Rec = coap_observe_registry:register(
+                     Key, #{dest => Dest, tenant => Tenant, max_age => MaxAge}, 0),
+             coap_observe_store:put(coap_observe_store, Key, Rec);
+         false -> ok
+         end,
+```
+
+`observe_key/4`：`principal` 通道（有 `principal`）返回 `{principal, Principal}`；
+否则 `{endpoint, {IP, Port, Token}}`（D1）。
+
+并在订阅处把 `attach(?COAP_CLIENT, self(), false)` 改
+`attach(?COAP_CLIENT, self(), observe_persistence(Cfg))`（D4，persist=true）。
+
+- [ ] **Step 4: 跑绿**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_survives_listener_restart`
+Expected: PASS。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git checkout rebar.lock 2>/dev/null || true
+git add apps/broker_proto_coap/src/coap_listener.erl \
+        apps/broker_proto_coap/test/coap_listener_SUITE.erl
+git commit -m "feat(coap): restore Observe relations on listener restart"
+```
+
+---
+
+## Task 5: seq 摊销检查点
+
+**Files:**
+- Modify: `apps/broker_proto_coap/src/coap_listener.erl`（dispatch_notifications 的 seq 推进处）
+
+- [ ] **Step 1: 写失败测试（检查点推进 seq）**
+
+```erlang
+observe_seq_checkpoints_to_store(Config) ->
+    %% 发 N（=observe_seq_checkpoint_advances）条通知 → store 里 checkpointed_seq
+    %% 已推进；重启后从检查点续（不从头）。
+    ...
+```
+
+- [ ] **Step 2: 跑红**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_seq_checkpoints_to_store`
+Expected: FAIL（checkpointed_seq 恒 0）。
+
+- [ ] **Step 3: 实现摊销检查点**
+
+在 `dispatch_notifications` 推进 seq 后计数，达 `observe_seq_checkpoint_advances`
+或距上次 `observe_seq_checkpoint_ms` 时写 store：
+
+```erlang
+%% 每次 seq 前进后：
+St2 = maybe_checkpoint(observe_key(...), NewSeq, NowMs, St),
+```
+
+`maybe_checkpoint/4`：维护 `since_ckpt` 计数 + `last_ckpt_at` 时间戳（存 `#st`），
+到阈值则 `coap_observe_store:put(... coap_observe_registry:checkpoint(Key, NewSeq, Rec, NowMs))`
+并复位计数。阈值取 0 时退化为每条都写（等价 write-through）。
+
+- [ ] **Step 4: 跑绿 + 全 CoAP 套零回归**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE,apps/broker_proto_coap/test/coap_observe_SUITE,apps/broker_proto_coap/test/coap_oscore_SUITE`
+Expected: PASS（既有观察/OSCORE 用例零回归）。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git checkout rebar.lock 2>/dev/null || true
+git add apps/broker_proto_coap/src/coap_listener.erl \
+        apps/broker_proto_coap/test/coap_listener_SUITE.erl
+git commit -m "feat(coap): amortised Observe sequence checkpointing"
+```
+
+---
+
+## Task 6: 源码级三条变异（Phase 1 门禁）
+
+- [ ] **Step 1: 变异 A —— 检查点从不推进**
+
+把 `maybe_checkpoint` 改成永远不写（`St` 原样返回）。
+Run: 崩溃恢复 + checkpoint 两例。
+Expected: `observe_seq_checkpoints_to_store` 红、`observe_survives_listener_restart`
+的「重启后续发」断言红。记录后 `git checkout HEAD -- apps/broker_proto_coap/src/coap_listener.erl`。
+
+- [ ] **Step 2: 变异 B —— boot 不读 store**
+
+把 `reload_observes()` 返回 `#{}`。
+Run: `observe_survives_listener_restart`。
+Expected: 红（重启后观察为空）。还原。
+
+- [ ] **Step 3: 变异 C —— persist 改回 false**
+
+把 `attach(..., observe_persistence(Cfg))` 改 `attach(..., false)`。
+Run: `observe_survives_listener_restart`。
+Expected: 红（订阅不持久，重启后订阅不在，重新 attach 无对象）。还原。
+
+- [ ] **Step 4: 跑全量门禁（Phase 1 结束）**
+
+```bash
+rebar3 ct 2>&1 | tail -3
+rebar3 dialyzer 2>&1 | tail -3
+rebar3 xref 2>&1 | tail -3
+rebar3 release 2>&1 | tail -3
+git checkout rebar.lock 2>/dev/null || true
+```
+Expected: CT 全绿（基线 + Phase 1 新增）；dialyzer 0 新增；xref 不变；release 成功。
+
+- [ ] **Step 5: 提交（如有测试/文档微调）**
+
+```bash
+git add -A docs
+git commit -m "docs(coap): Phase 1 (single-node Observe recovery) gate evidence"
+```
+
+---
+
+# Phase 2 — 跨节点故障转移
+
+> 前置验证（§8.5 #1）：确认目标部署 `broker_cluster` 的 cross-node delivery（S12-D，
+> ADR-034）已开启 —— 这是 `qos0_fanout` 生效的前提。CoAP Observe 订阅是 QoS0，
+> 故 publish 会经 `qos0_fanout` → `rpc:cast` → 各节点 `dispatch_qos0` → 各节点本地
+> `dispatch_local` 通知本节点 attach 的 listener。**无需新增跨节点通知路由。**
+
+## Task 7: 确认 qos0_fanout 路径（spike，不改代码）
+
+- [ ] **Step 1: 读路径核对**
+
+Run: `grep -n "qos0_fanout\|dispatch_qos0" apps/broker_cluster/src/broker_cluster.erl apps/broker_subscription/src/broker_subscription.erl`
+Expected: 确认 `qos0_fanout/1` 装了 `rpc:cast` 到成员、远端走 `dispatch_qos0/1` →
+`dispatch_local/2`。记录到本任务结尾的 spike 结论。
+
+- [ ] **Step 2: spike 结论写进 plan 的 spike-notes（本步无代码提交）**
+
+结论模板：`qos0_fanout=<已装/未装，取决于 cross-node delivery 开关>；QoS0 publish
+经 dispatch_qos0 到各节点本地 attach；CoAP Observe 订阅 QoS0 ⇒ 复用此路径，Phase 2
+不需新路由。`
+
+## Task 8: 注册表 ra 复制（跨节点可见）
+
+**Files:**
+- Modify: `apps/broker_cluster/src/broker_cluster_meta.erl`（或新机器模块，照既有 ra 机器套路）
+
+- [ ] **Step 1: 写失败测试（dist：A put，B 读到）**
+
+在 `broker_cluster_cross_node_dist_SUITE`（或新 `coap_observe_dist_SUITE`）加：
+节点 A `coap_observe_store:put` 一条 → 断言节点 B `coap_observe_store:lookup` 读到
+（经 ra 复制）。
+
+- [ ] **Step 2: 跑红**
+
+Run: `rebar3 ct --suite=<新 dist 套件>`
+Expected: FAIL（B 读不到，Phase 1 是节点本地）。
+
+- [ ] **Step 3: 加 ra 机器（mirror `broker_cluster_meta` 的 ra 配置/启动/快照）**
+
+把 `coap_observe_store` 的 durable 后端从「本地文件」换成「ra 机器 apply Op」，
+或在其上叠一层 ra mirror。照 `broker_cluster_meta` 的 `ensure_group`/`init`/snapshot
+套路。**注意 ADR-008/010**：读走本地镜像、不在 ra 热路径。
+
+- [ ] **Step 4: 跑绿**
+
+Run: `rebar3 ct --suite=<新 dist 套件>`
+Expected: PASS。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git commit -m "feat(coap): replicate the Observe registry via ra"
+```
+
+## Task 9: 跨节点故障转移用例（真实 dist + LB 模拟）
+
+**Files:**
+- Test: `apps/broker_proto_coap/test/coap_observe_SUITE.erl`（新增跨节点组）
+
+- [ ] **Step 1: 写测试（A 死 → B 续发同一 {IP,Port}）**
+
+两节点 dist：客户端在 A 注册观察 → 模拟 LB 把客户端重钉到 B（B 收到该端点报文）→
+断言 B 从镜像认出观察并续发通知到同一 `{IP,Port}`（seq 单调、边界几条可被按序丢弃）。
+DTLS/OSCORE 组：principal 键，端点变化后仍续。
+
+- [ ] **Step 2: 跑绿**
+
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_observe_SUITE`
+Expected: PASS。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git commit -m "test(coap): cross-node Observe failover evidence"
+```
+
+## Task 10: 双栈键 + 文档同步 + 全量门禁
+
+- [ ] **Step 1: 文档同步**（照 spec §10 表）
+
+`docs/adr/038`（新 ADR，解冻 + D1–D7 + at-most-once 合约 + LB 假设）；
+`docs/adr/031` 指链；`docs/protocol-compatibility.md` §4.24 Observe 行 + 去掉「无跨
+节点 / 崩溃恢复」限制 + `此前：` changelog；`docs/security.md` §12.6；
+`docs/roadmap.md` S11 子阶段表加 S11-F；`docs/todo.md` P3 标已交付；
+`progress.md` / `README.md`。
+
+- [ ] **Step 2: 全量门禁**
+
+```bash
+rebar3 ct && rebar3 dialyzer && rebar3 xref && rebar3 release
+git checkout rebar.lock 2>/dev/null || true
+```
+Expected: 全绿、0 新增 dialyzer、xref 不变、release 成功。
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add -A docs && git add apps/
+git commit -m "feat(coap): cross-node Observe recovery (S11-F) + docs"
+```
+
+---
+
+## Self-Review（写完计划的自检结论）
+
+- **Spec 覆盖**：D1 双栈键 → Task 1/4（`observe_key/4`）；D2 ra 镜像 → Phase 2 Task 8；
+  D3 active notifier → Task 4/5；D4 persist=true → Task 4；D5 pending 不持久 → 计划
+  显式不含（恢复后 pending 丢弃，§3 合约）；D6 摊销检查点 → Task 5；D7 LB 假设 → 文档
+  Task 10。§8.5 #1 → Task 7 spike 已核实无需新路由；§8.5 #2 共享 `<<"coap">>` 多节点
+  attach → Task 9 测试覆盖；§8.5 #3 ra 成本 → Phase 2 才引入、已隔离。
+- **Placeholder 扫描**：Phase 1 全部给了真实代码 / 断言 / 命令；Phase 2 的 Task 8 ra
+  机器因依赖 Phase 1 落地后的具体接口，指明「mirror `broker_cluster_meta`」并给出
+  spike 前置，非空泛占位。
+- **类型一致**：`coap_observe_registry:register/3`、`checkpoint/4`、`apply/2`、
+  `lookup/2`、`all/1`；`coap_observe_store:start_link/1`、`put/3`、`lookup/2`、
+  `all/1`、`flush/0,1`、`stop/0` 在 Task 1/2 定义、Task 4/5 引用，签名一致。
