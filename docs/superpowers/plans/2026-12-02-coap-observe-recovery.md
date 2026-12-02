@@ -12,6 +12,12 @@
 
 **分阶段：** Phase 1（Task 1–7）= 单节点崩溃 / 重启恢复，**可独立交付与测试**；Phase 2（Task 8–11）= 跨节点故障转移。每阶段结束各自跑全量门禁并提交。
 
+> **⚠ 执行期 API 更正（Task 1 落地后）：** `coap_observe_registry:register/3` 已改为
+> **`register/4(Key, Meta, Seq, NowMs)`** —— 必须传入调用方时钟（`erlang:monotonic_time(millisecond)`，
+> 本 VM 为**负数**，故不能用 `0` 哨兵，否则关系永不过期，见 `coap_observe:register/5`）。
+> `checkpoint/4` 已有回退子句：`Seq < checkpointed_seq` 时原样返回、不回卷、不崩通知器。
+> 本文件下方所有 `register(..., 0)` 快照示例，执行时一律补一个 `NowMs` 实参。
+
 ---
 
 ## 文件结构
@@ -64,7 +70,7 @@ register_then_lookup(_Config) ->
 
 deregister_removes(_Config) ->
     Key = {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
-    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0, 1111),
     Map1 = coap_observe_registry:apply(#{}, {register, Key, Rec}),
     Map2 = coap_observe_registry:apply(Map1, {deregister, Key}),
     ?assertEqual(error, coap_observe_registry:lookup(Map2, Key)).
@@ -78,14 +84,14 @@ key_kinds_are_distinct(_Config) ->
 
 checkpoint_advances_seq(_Config) ->
     Key = {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
-    Rec0 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Rec0 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0, 1111),
     Rec1 = coap_observe_registry:checkpoint(Key, 7, Rec0, 1111),
     ?assertEqual(7, maps:get(checkpointed_seq, Rec1)),
     ?assertEqual(1111, maps:get(last_notified, Rec1)).
 
 duplicate_register_is_idempotent_update(_Config) ->
     Key = {endpoint, {{127,0,0,1}, 5000, <<"tok">>}},
-    R1 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    R1 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0, 1111),
     R2 = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 60}, 5),
     M1 = coap_observe_registry:apply(#{}, {register, Key, R1}),
     M2 = coap_observe_registry:apply(M1, {register, Key, R2}),
@@ -117,7 +123,7 @@ Expected: FAIL（`coap_observe_registry` 模块不存在 → `undef`）。
 %% unit-testable without a datagram or a cluster.
 -module(coap_observe_registry).
 
--export([register/3, checkpoint/4, apply/2, lookup/2, all/1]).
+-export([register/4, checkpoint/4, apply/2, lookup/2, all/1]).
 
 -type key_kind() :: principal | endpoint.
 -type key() :: {key_kind(), term()}.
@@ -210,7 +216,7 @@ write_then_all(Config) ->
     Dir = ?config(data_dir, Config),
     {ok, Pid} = start(Dir, #{mode => durable}),
     Rec = coap_observe_registry:register({endpoint, {{127,0,0,1},5000,<<"t">>}},
-            #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+            #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0, 1111),
     ok = coap_observe_store:put(Pid, {endpoint, {{127,0,0,1},5000,<<"t">>}}, Rec),
     ?assertMatch({ok, _}, coap_observe_store:lookup(
                     Pid, {endpoint, {{127,0,0,1},5000,<<"t">>}})),
@@ -219,7 +225,7 @@ write_then_all(Config) ->
 reload_recovers_records(Config) ->
     Dir = ?config(data_dir, Config),
     Key = {endpoint, {{127,0,0,1},5000,<<"t">>}},
-    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0, 1111),
     {ok, Pid} = start(Dir, #{mode => durable}),
     ok = coap_observe_store:put(Pid, Key, Rec),
     ok = coap_observe_store:flush(Pid),
@@ -244,7 +250,7 @@ corrupt_file_makes_store_empty(Config) ->
 checkpoint_updates_seq(Config) ->
     Dir = ?config(data_dir, Config),
     Key = {endpoint, {{127,0,0,1},5000,<<"t">>}},
-    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0),
+    Rec = coap_observe_registry:register(Key, #{dest => <<"a/b">>, tenant => <<"t1">>, max_age => 30}, 0, 1111),
     {ok, Pid} = start(Dir, #{mode => durable}),
     ok = coap_observe_store:put(Pid, Key, Rec),
     Rec2 = coap_observe_registry:checkpoint(Key, 9, Rec, 2222),
@@ -442,7 +448,7 @@ ok = case observe_persistence(Cfg) of
          true ->
              Key = observe_key(IP, Port, coap_codec:token(Req), Cfg),
              Rec = coap_observe_registry:register(
-                     Key, #{dest => Dest, tenant => Tenant, max_age => MaxAge}, 0),
+                     Key, #{dest => Dest, tenant => Tenant, max_age => MaxAge}, 0, now_ms()),
              coap_observe_store:put(coap_observe_store, Key, Rec);
          false -> ok
          end,
@@ -673,6 +679,6 @@ git commit -m "feat(coap): cross-node Observe recovery (S11-F) + docs"
 - **Placeholder 扫描**：Phase 1 全部给了真实代码 / 断言 / 命令；Phase 2 的 Task 8 ra
   机器因依赖 Phase 1 落地后的具体接口，指明「mirror `broker_cluster_meta`」并给出
   spike 前置，非空泛占位。
-- **类型一致**：`coap_observe_registry:register/3`、`checkpoint/4`、`apply/2`、
+- **类型一致**：`coap_observe_registry:register/4`、`checkpoint/4`、`apply/2`、
   `lookup/2`、`all/1`；`coap_observe_store:start_link/1`、`put/3`、`lookup/2`、
   `all/1`、`flush/0,1`、`stop/0` 在 Task 1/2 定义、Task 4/5 引用，签名一致。
