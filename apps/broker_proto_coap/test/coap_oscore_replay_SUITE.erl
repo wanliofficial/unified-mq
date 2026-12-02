@@ -62,7 +62,9 @@ all() -> [sequential_pivs_are_accepted,
 
 init_per_suite(Config0) ->
     Config = [{oscore_suite, true} | Config0],
-    ok = application:load(broker_security),
+    %% Another suite in the same CT node may already have loaded (and later
+    %% stopped) broker_security; re-loading is a no-op, not a failure.
+    _ = application:load(broker_security),
     ok = application:set_env(broker_security, users, ?USERS),
     Config.
 

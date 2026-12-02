@@ -129,10 +129,32 @@ init(Spec) when is_map(Spec) ->
     %% App-wide settings come from the application environment; the listener
     %% spec may override any of them (a second listener with its own limits).
     Cfg = config(Spec),
-    case maps:get(transport, Cfg, udp) of
-        udp -> init_udp(Cfg);
-        dtls -> init_dtls(Cfg);
-        Other -> {stop, {unknown_transport, Other}}
+    case validate_oscore(Cfg) of
+        ok ->
+            case maps:get(transport, Cfg, udp) of
+                udp -> init_udp(Cfg);
+                dtls -> init_dtls(Cfg);
+                Other -> {stop, {unknown_transport, Other}}
+            end;
+        {stop, _} = Stop ->
+            Stop
+    end.
+
+%% Configuration contradictions are boot failures, not runtime surprises
+%% (ADR-037 D4): a typo in the posture would otherwise silently serve plaintext,
+%% and `required' with no store could never accept anything.
+validate_oscore(Cfg) ->
+    Posture = maps:get(oscore, Cfg, disabled),
+    case lists:member(Posture, [disabled, optional, required]) of
+        false ->
+            {stop, {bad_oscore_posture, Posture}};
+        true when Posture =:= disabled ->
+            ok;
+        true ->
+            case whereis(coap_oscore_store) of
+                undefined -> {stop, {oscore_store_not_started, Posture}};
+                _Pid -> ok
+            end
     end.
 
 init_udp(Cfg) ->
@@ -331,6 +353,9 @@ handle_continue(refill, St) ->
 %% The app-wide defaults, with the listener spec able to override any of them.
 config(Spec) ->
     Defaults = #{max_message_bytes => env(max_message_bytes, 65535),
+                 %% S11-E (ADR-037 D4): disabled | optional | required. A listener
+                 %% opts in; the app-wide default is off.
+                 oscore => env(oscore, disabled),
                  dedup_window_ms => env(dedup_window_ms, 247000),
                  max_dedup_entries => env(max_dedup_entries, 4096),
                  max_requests_per_second => env(max_requests_per_second, 100),
@@ -635,20 +660,186 @@ handle_message(IP, Port, Msg, Cfg, #st{dedup = Dedup} = St) ->
             St1
     end.
 
-%% Run the datagram through Block1 reassembly, then through the resource layer,
-%% and return the bytes to send. A mid-stream block is answered with 2.31
-%% Continue; an oversized or incomplete stream with 4.13 / 4.08.
+%% Open OSCORE (if this datagram is protected), run the existing pipeline on
+%% the *inner* request, then close the reply. `encode' happens exactly once, at
+%% the end, so no exit can accidentally send plaintext bytes where the client
+%% expects protected ones (ADR-037 D6).
 respond(IP, Port, Msg, Cfg, St) ->
+    case oscore_open(Msg, Cfg, St) of
+        {reply, ReplyMap, St1} ->
+            {coap_codec:encode(ReplyMap), St1};
+        {ok, Req, ProtoCtx, St1} ->
+            {Plain, St2} = respond_plain(IP, Port, Req, Cfg, St1),
+            {coap_codec:encode(oscore_close(ProtoCtx, Plain, Req)), St2}
+    end.
+
+%% Run the datagram through Block1 reassembly, then through the resource layer,
+%% and return the reply as a map (not bytes): the caller decides whether to
+%% protect it. A mid-stream block is answered with 2.31 Continue; an oversized
+%% or incomplete stream with 4.13 / 4.08.
+respond_plain(IP, Port, Msg, Cfg, St) ->
     case block1_stream(IP, Port, Msg, Cfg, St) of
         {single, Req, St1} ->
             reply_observe(IP, Port, Req, Cfg, St1);
         {done, Req, St1} ->
             reply_observe(IP, Port, Req, Cfg, St1);
         {streaming, Continue, St1} ->
-            {coap_codec:encode(Continue), St1};
+            {Continue, St1};
         {refused, Refusal, St1} ->
-            {coap_codec:encode(Refusal), St1}
+            {Refusal, St1}
     end.
+
+%%%_* OSCORE open/close (S11-E) -----------------------------------------------
+
+%% Decide from the datagram and the listener's posture whether this is a
+%% protected request. The order is the spec's: parse the option, advance the
+%% replay window atomically, then decrypt. Only an error *after* the context is
+%% verified could be sealed, and this v1 deliberately sends every error
+%% unencrypted (spec §6): a failed request must not depend on a context the
+%% caller may not have.
+oscore_open(Msg, Cfg, St) ->
+    Posture = maps:get(oscore, Cfg, disabled),
+    case coap_codec:option(oscore, Msg) of
+        undefined when Posture =:= required ->
+            {reply, unauthorized(Msg), St};
+        undefined ->
+            {ok, Msg, undefined, St};
+        _Bin when Posture =:= disabled ->
+            %% Option 9 is critical: a listener that does not speak OSCORE must
+            %% not pretend it can ignore it (ADR-037 D4).
+            {reply, unprotected_refusal(Msg, {response, 4, 2}), St};
+        Bin ->
+            open_protected(Msg, Bin, St)
+    end.
+
+open_protected(Msg, Bin, St) ->
+    case coap_oscore:parse_option(Bin) of
+        {error, _} ->
+            {reply, unprotected_refusal(Msg, {response, 4, 2}), St};
+        {ok, Params} ->
+            #{piv := Piv, kid := Kid, kid_context := IdCtx} = Params,
+            case store_pid() of
+                undefined ->
+                    {reply, unprotected_refusal(Msg, {response, 5, 3}), St};
+                Pid ->
+                    open_with_context(Pid, Msg, Params, Piv, Kid, IdCtx, St)
+            end
+    end.
+
+open_with_context(Pid, Msg, Params, Piv, Kid, IdCtx, St) ->
+    case coap_oscore_store:context(Pid, Kid, IdCtx) of
+        {error, unknown_context} ->
+            %% Unknown kid/context and a wrong key answer identically: 4.01
+            %% with no payload, so a probe cannot enumerate users (spec §6).
+            {reply, unauthorized(Msg), St};
+        {ok, Context} ->
+            case coap_oscore_store:accept(Pid, Kid, IdCtx, Piv) of
+                ok ->
+                    decrypt(Msg, Params, Context, St);
+                {error, replay} ->
+                    {reply, unauthorized(Msg), St};
+                {error, unavailable} ->
+                    {reply, unprotected_refusal(Msg, {response, 5, 3}), St};
+                {error, _} ->
+                    {reply, unprotected_refusal(Msg, {response, 4, 2}), St}
+            end
+    end.
+
+decrypt(Msg, Params, Context, St) ->
+    case coap_oscore:unprotect(Msg, Params, Context) of
+        {error, _} ->
+            %% A tag failure, a non-canonical inner message and an inner OSCORE
+            %% option all read as "not from this context": 4.01, not 4.00, so
+            %% the distinction between "wrong key" and "malformed" does not leak.
+            {reply, unauthorized(Msg), St};
+        {ok, Inner} ->
+            Principal = maps:get(name, Context),
+            case broker_security:revoked(Principal) of
+                true ->
+                    broker_audit:emit(#{type => 'auth.failure',
+                                        principal => Principal,
+                                        result => error, reason => revoked,
+                                        detail => #{method => oscore}}),
+                    {reply, unauthorized(Msg), St};
+                false ->
+                    guard_inner(Msg, Inner, Context, Params, Principal, St)
+            end
+    end.
+
+%% The non-goal guards of spec §7, each turned into wire behaviour. Inner
+%% block-wise is a critical option this v1 cannot honour, so it is 4.02, not a
+%% silent whole-body read; Observe is elective and is ignored (no registration,
+%% no Observe in the reply), which is how a client learns it is not subscribed.
+guard_inner(Msg, Inner, Context, #{piv := Piv, kid := Kid} = _Params,
+            Principal, St) ->
+    case inner_code(Inner) of
+        {error, _} ->
+            {reply, unprotected_refusal(Msg, {response, 4, 0}), St};
+        {ok, Code} ->
+            InnerOpts = maps:get(options, Inner, []),
+            case unsupported_inner(InnerOpts) of
+                true ->
+                    {reply, unprotected_refusal(Msg, {response, 4, 2}), St};
+                false ->
+                    case unsupported_outer(coap_codec:options(Msg)) of
+                        true ->
+                            {reply, unprotected_refusal(Msg, {response, 4, 2}), St};
+                        false ->
+                            Req = Msg#{code => Code,
+                                       options => stripped_inner(InnerOpts),
+                                       payload => maps:get(payload, Inner, <<>>),
+                                       oscore => #{principal => Principal,
+                                                   kid => Kid, piv => Piv,
+                                                   context => Context}},
+                            {ok, Req, maps:get(oscore, Req), St}
+                    end
+            end
+    end.
+
+inner_code(#{code := {method, _} = Code}) -> {ok, Code};
+inner_code(_) -> {error, not_a_request}.
+
+unsupported_inner(Options) ->
+    lists:any(fun({Name, _}) -> Name =:= block1 orelse Name =:= block2 end,
+              Options).
+
+%% Class U options the server is willing to see on the *outer* message are
+%% Uri-Host/Uri-Port (which it discards) and OSCORE itself. A proxy option or
+%% outer block-wise option is a v1 non-goal, so it is 4.02 rather than ignored.
+unsupported_outer(Options) ->
+    lists:any(fun({Name, _}) ->
+                      not lists:member(Name, [uri_host, uri_port, oscore])
+              end, Options).
+
+%% Elective inner options that are safe to drop: Observe (OSCORE + Observe is
+%% not supported in v1) and Size1/Size2 (only meaningful to a block-wise
+%% transfer, which is also unsupported inside OSCORE).
+stripped_inner(Options) ->
+    [O || {Name, _} = O <- Options,
+          Name =/= observe, Name =/= size1, Name =/= size2].
+
+%% The reply to a verified request: Type/MID/Token come from the outer request;
+%% the Inner code/options/payload become the plaintext; the outer Code is 2.04
+%% and the OSCORE option is empty (RFC 8613 §5.2). No sender sequence number is
+%% consumed (ADR-037 D3).
+oscore_close(undefined, Plain, _Req) ->
+    Plain;
+oscore_close(#{context := Context, kid := Kid, piv := Piv}, Plain, Req) ->
+    Skeleton = (coap_codec:response(reply_type(Req), {response, 2, 4}, <<>>))#
+                  {id => coap_codec:id(Req), token => coap_codec:token(Req)},
+    coap_oscore:seal_response(Skeleton, Plain, Context, #{piv => Piv, kid => Kid}).
+
+%% 4.01 with no payload and Max-Age 0: an intermediate cache must not turn one
+%% failure into a long-lived one (spec §6).
+unauthorized(Msg) ->
+    coap_codec:put_option(max_age, 0,
+                          unprotected_refusal(Msg, {response, 4, 1})).
+
+unprotected_refusal(Msg, Code) ->
+    refusal_base(Msg, Code).
+
+store_pid() ->
+    whereis(coap_oscore_store).
 
 %% GET with Observe=0 registers a relationship and answers the initial 2.05 with
 %% `Observe: 0' (RFC 7641 §3.4); Observe=1 deregisters it and answers the GET as
@@ -669,8 +860,8 @@ reply_observe(IP, Port, Req, Cfg, St) ->
                         {St2, undefined} ->
                             %% Bounded table full (or the kernel refused the
                             %% subscription): refuse the observation.
-                            {encode_reply(Req, reply_type(Req), {response, 4, 3},
-                                          [], <<>>), St2};
+                            {reply_map(Req, reply_type(Req), {response, 4, 3},
+                                        [], <<>>), St2};
                         {St2, Rel} ->
                             Opts = [{observe, coap_observe:seq(Rel)} | Options],
                             {block2_slice(Req, reply_type(Req), Code, Opts,
@@ -679,7 +870,7 @@ reply_observe(IP, Port, Req, Cfg, St) ->
                 _ ->
                     %% 4.04 / 5.xx: nothing to observe, answer as-is, no
                     %% registration.
-                    {encode_reply(Req, reply_type(Req), Code, Options, Payload),
+                    {reply_map(Req, reply_type(Req), Code, Options, Payload),
                      St}
             end;
         deregister ->
@@ -688,6 +879,10 @@ reply_observe(IP, Port, Req, Cfg, St) ->
     end.
 
 %% Observe only applies to GET (RFC 7641 §3.1): 0 registers, 1 deregisters.
+%% OSCORE + Observe is a v1 non-goal (ADR-037 D3), so an inner Observe is
+%% ignored entirely -- no relationship, no Observe in the reply.
+observe_action(#{oscore := _}) ->
+    none;
 observe_action(Req) ->
     case {coap_codec:code(Req), coap_codec:option(observe, Req)} of
         {{method, get}, 0} -> register;
@@ -730,9 +925,9 @@ block2_slice(Req, Type, Code, Options, Payload) ->
             More = block2_more(Payload, Num, ReqSize),
             BlockOpts = lists:keystore(block2, 1, Options,
                                        {block2, coap_codec:block_value(Num, More, ActualSize)}),
-            encode_reply(Req, Type, Code, BlockOpts, Slice);
+            reply_map(Req, Type, Code, BlockOpts, Slice);
         _ ->
-            encode_reply(Req, Type, Code, Options, Payload)
+            reply_map(Req, Type, Code, Options, Payload)
     end.
 
 %% True when the code is a 2.xx success carrying a representational body.
@@ -769,13 +964,12 @@ reply_type(Req) ->
         Other -> Other
     end.
 
-encode_reply(Req, Type, ReplyCode, Options, Payload) ->
+reply_map(Req, Type, ReplyCode, Options, Payload) ->
     Base = coap_codec:response(Type, ReplyCode, Payload),
     WithId = Base#{id => coap_codec:id(Req), token => coap_codec:token(Req)},
-    WithOptions = lists:foldl(fun({Name, Val}, Acc) ->
-                                     coap_codec:put_option(Name, Val, Acc)
-                             end, WithId, Options),
-    coap_codec:encode(WithOptions).
+    lists:foldl(fun({Name, Val}, Acc) ->
+                        coap_codec:put_option(Name, Val, Acc)
+                end, WithId, Options).
 
 %%%_* Block1 reassembly ----------------------------------------------------
 
@@ -863,7 +1057,7 @@ refusal_base(Msg, Code) ->
 %% handshake proved an identity, so a real `principal' and its tenant go in, and
 %% the ACL and tenant isolation finally apply (S11-C).
 run_resource(Req, Cfg, Endpoint, St) ->
-    {Tenant, Principal} = endpoint_identity(Endpoint, St),
+    {Tenant, Principal} = request_identity(Req, Endpoint, St),
     Ctx = #{endpoint => Endpoint,
             tenant => Tenant,
             principal => Principal},
@@ -873,6 +1067,15 @@ run_resource(Req, Cfg, Endpoint, St) ->
     catch
         _:_ -> {{response, 5, 0}, [], <<>>}
     end.
+
+%% OSCORE proved the identity end to end, so it outranks the endpoint table:
+%% the principal is the `users' key the context was configured under, and the
+%% tenant comes from the same `broker_security' call every other protocol uses
+%% (ADR-037 D7). Plain and DTLS requests keep the existing path unchanged.
+request_identity(#{oscore := #{principal := P}}, _Endpoint, _St) ->
+    {broker_security:tenant_id(P), P};
+request_identity(Req, Endpoint, St) when is_map(Req) ->
+    endpoint_identity(Endpoint, St).
 
 endpoint_identity(Endpoint, #st{idents = Idents}) ->
     case maps:find(Endpoint, Idents) of

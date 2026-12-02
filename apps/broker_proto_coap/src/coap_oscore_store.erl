@@ -24,7 +24,8 @@
 
 -behaviour(gen_server).
 
--export([start_link/1, accept/4, status/1, contexts/1, flush/1]).
+-export([start_link/1, accept/4, context/3, status/1, contexts/1,
+         flush/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
 
@@ -63,6 +64,13 @@ start_link(Opts) when is_map(Opts) ->
 -spec accept(pid(), binary(), binary(), binary()) -> ok | {error, error()}.
 accept(Pid, Kid, IdContext, Piv) when is_pid(Pid) ->
     gen_server:call(Pid, {accept, Kid, IdContext, Piv}, 15000).
+
+%% @doc The immutable context for `(Kid, IdContext)'. The listener needs its key
+%% schedule to unprotect the request and to seal the reply; unlike `accept/4'
+%% this never advances a window, so asking twice is harmless.
+-spec context(pid(), binary(), binary()) -> {ok, map()} | {error, unknown_context}.
+context(Pid, Kid, IdContext) when is_pid(Pid) ->
+    gen_server:call(Pid, {context, Kid, IdContext}).
 
 %% @doc Test and operations visibility: which contexts are refusing traffic, and
 %% why. `{unavailable, Reason}' is a deployment problem, `unknown_context' is a
@@ -214,6 +222,11 @@ read_window(Path, Window) ->
 
 %%%_* gen_server ------------------------------------------------------------
 
+handle_call({context, Kid, IdContext}, _From, #st{contexts = Contexts} = St) ->
+    case lists:keyfind({Kid, IdContext}, 1, Contexts) of
+        false -> {reply, {error, unknown_context}, St};
+        {_, #ctx{context = Context}} -> {reply, {ok, Context}, St}
+    end;
 handle_call({accept, Kid, IdContext, PivBin}, _From, #st{contexts = Contexts} = St) ->
     case lists:keyfind({Kid, IdContext}, 1, Contexts) of
         false ->
