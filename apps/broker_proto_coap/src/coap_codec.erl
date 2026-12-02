@@ -64,7 +64,18 @@
                         id := 0..65535,
                         token := binary(),
                         options := [{option_name(), term()}],
-                        payload := binary()}.
+                        payload := binary(),
+                        %% Set by `coap_oscore:unprotect/3' after the AEAD tag
+                        %% verifies: the proof that this datagram was really sent
+                        %% by the holder of the context's `master_secret'. Absent
+                        %% on a plain / still-encrypted request. Kept in the type
+                        %% so the posture guards and the identity lookup below can
+                        %% pattern-match on it without a dialyzer "can never
+                        %% match" warning.
+                        oscore => #{principal := binary(),
+                                    kid := binary(),
+                                    piv := binary(),
+                                    context := map()}}.
 
 -define(VERSION, 1).
 

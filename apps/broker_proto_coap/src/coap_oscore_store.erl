@@ -125,9 +125,19 @@ init(Opts) ->
 %% Build one context per user record that declares an `oscore' sub-map. Records
 %% without one are ignored: they are PSK/DTLS identities, and mixing the two
 %% credential kinds inside one context would make "which key is this?" unanswerable.
+%%
+%% The `Acc'/`Seen' parameters are typed (see `build/4' clauses) so Dialyzer can
+%% prove the recursion terminates on `[]' and covers every element shape; without
+%% those types it treats the function as "no local return", which made the
+%% duplicate check, `window_file/3' and `load_status/3' all look unreachable.
+-spec build_contexts([{binary(), map()}], file:filename_all()) ->
+          {ok, [{{binary(), binary()}, #ctx{}}]} | {error, term()}.
 build_contexts(Users, Dir) ->
     build(Users, Dir, [], #{}).
 
+-spec build([{binary(), map()}], file:filename_all(),
+            [{{binary(), binary()}, #ctx{}}], #{ {binary(), binary()} => binary() }) ->
+          {ok, [{{binary(), binary()}, #ctx{}}]} | {error, term()}.
 build([], _Dir, Acc, _Seen) ->
     {ok, lists:reverse(Acc)};
 build([{Name, Rec} | Rest], Dir, Acc, Seen) when is_binary(Name), is_map(Rec) ->
@@ -158,6 +168,8 @@ build([Other | _Rest], _Dir, _Acc, _Seen) ->
 %% The file name carries the context fingerprint, so rotating a Master Secret
 %% starts a fresh file instead of inheriting a high-water mark that would reject
 %% the client's restarted sequence numbers as replays (ADR-037 D5).
+-spec window_file(file:filename_all(), binary(), coap_oscore_context:context()) ->
+          file:filename_all().
 window_file(Dir, Name, Context) ->
     FP = coap_oscore_context:fingerprint(
            [coap_oscore_context:master_secret(Context),
@@ -169,14 +181,21 @@ window_file(Dir, Name, Context) ->
     filename:join(Dir, Stem).
 
 b64url(Bin) ->
-    base64:encode(Bin, #{character_mode => urlsafe64, padding => false}).
+    %% URL-safe alphabet, no `=` padding, so the fingerprint is safe to drop into
+    %% a filename. OTP 29's contract is `#{mode => urlsafe, padding => false}'
+    %% (the `character_mode => urlsafe64' spelling is a later OTP).
+    base64:encode(Bin, #{mode => urlsafe, padding => false}).
 
 %%%_* Window loading --------------------------------------------------------
 
+-spec status_map([{{binary(), binary()}, #ctx{}}], mode(), file:filename_all()) ->
+          #{binary() => ok | unavailable}.
 status_map(Contexts, Mode, Dir) ->
     maps:from_list([{Name, load_status(Ctx, Mode, Dir)}
                     || {_Key, #ctx{name = Name} = Ctx} <- Contexts]).
 
+-spec load_status(#ctx{}, mode(), file:filename_all()) ->
+          ok | {unavailable, term()}.
 load_status(#ctx{context = Context, file = Path}, Mode, _Dir) ->
     case Mode of
         memory -> ok;
