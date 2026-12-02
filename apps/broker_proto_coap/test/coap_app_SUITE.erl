@@ -5,9 +5,11 @@
 %%   * `enabled => false' (the ship default) must produce **zero children** --
 %%     not "a listener that happens not to bind", but no socket at all.
 %%   * `enabled => true' must produce exactly one listener per configured spec.
-%%   * `require_auth' naming `coap' (plain UDP) must be **refused**: a datagram
-%%     has no credential field, so the promise cannot be kept and silently
-%%     starting an anonymous front-end would be the bug.
+%%   * `require_auth' naming `coap' (plain UDP) must be **refused** unless every
+%%     plaintext listener is `oscore => required': a datagram has no credential
+%%     field, so the promise cannot be kept and silently starting an anonymous
+%%     front-end would be the bug. OSCORE (S11-E) is the one way a UDP listener
+%%     can keep it, so an all-OSCORE configuration is accepted.
 %%   * `require_auth' naming `coaps' (DTLS) is **honoured**, but only when every
 %%     enabled listener really is DTLS -- one plain listener alongside would be the
 %%     same silent downgrade.
@@ -27,6 +29,8 @@ all() ->
     [disabled_starts_with_no_children,
      enabled_starts_one_listener,
      require_auth_for_coap_is_refused,
+     require_auth_coap_is_accepted_when_every_udp_listener_is_oscore_required,
+     require_auth_coap_is_refused_when_a_udp_listener_is_optional,
      require_auth_for_coaps_is_allowed_when_dtls,
      coaps_requires_dtls_listeners,
      dtls_without_users_is_refused,
@@ -105,13 +109,44 @@ enabled_starts_one_listener(_) ->
 
 %% A deployment that demands credentials from CoAP gets a boot failure, not an
 %% anonymous listener. The reason names the protocol so the operator can see
-%% why, and DTLS (S11-C) is the documented way to lift it.
+%% why, and OSCORE (S11-E) is the documented way to lift it on plain UDP.
 require_auth_for_coap_is_refused(_) ->
     ok = application:set_env(broker_security, require_auth, [<<"coap">>]),
     ok = application:set_env(broker_proto_coap, enabled, true),
     ok = application:set_env(broker_proto_coap, listeners, [#{port => 0}]),
     Result = application:ensure_all_started(broker_proto_coap),
-    ?assertEqual({require_auth_unsupported, coap}, refusal(Result)),
+    ?assertEqual({require_auth_needs_oscore, coap}, refusal(Result)),
+    ?assertEqual(undefined, whereis(broker_proto_coap_sup)).
+
+%% The one way plain UDP keeps the `require_auth' promise: OSCORE proves a
+%% credential on every request, so an all-`required' listener set is accepted
+%% (ADR-037 D4). The store must come up with it (D5) -- the listener cannot
+%% accept a datagram without a replay window.
+require_auth_coap_is_accepted_when_every_udp_listener_is_oscore_required(Config) ->
+    ok = application:set_env(broker_security, require_auth, [<<"coap">>]),
+    ok = application:set_env(broker_security, users, oscore_users()),
+    ok = application:set_env(broker_proto_coap, enabled, true),
+    ok = application:set_env(broker_proto_coap, oscore_replay_mode, memory),
+    ok = application:set_env(broker_proto_coap, data_dir, ?config(priv_dir, Config)),
+    ok = application:set_env(broker_proto_coap, listeners,
+                             [#{port => 0, oscore => required}]),
+    {ok, _} = application:ensure_all_started(broker_proto_coap),
+    ?assertEqual(1, length([P || {Id, P, worker, _} <-
+                                       supervisor:which_children(broker_proto_coap_sup),
+                                   element(1, Id) =:= coap_listener])),
+    ?assertNotEqual(undefined, whereis(coap_oscore_store)).
+
+%% An `optional' listener still serves plaintext, so the anonymous surface is
+%% back. One such listener is enough to refuse the whole boot: "some requests
+%% are authenticated" is not the promise `require_auth' makes.
+require_auth_coap_is_refused_when_a_udp_listener_is_optional(_) ->
+    ok = application:set_env(broker_security, require_auth, [<<"coap">>]),
+    ok = application:set_env(broker_proto_coap, enabled, true),
+    ok = application:set_env(broker_proto_coap, listeners,
+                             [#{port => 0, oscore => required},
+                              #{port => 0, oscore => optional}]),
+    Result = application:ensure_all_started(broker_proto_coap),
+    ?assertEqual({require_auth_needs_oscore, coap}, refusal(Result)),
     ?assertEqual(undefined, whereis(broker_proto_coap_sup)).
 
 %% `coaps' is honoured -- but only because the listener really is DTLS. This is
@@ -162,6 +197,15 @@ unrelated_require_auth_still_starts(_) ->
     ?assertEqual(1, length(supervisor:which_children(broker_proto_coap_sup))).
 
 %%%_* Helpers --------------------------------------------------------------
+
+%% One device with an explicit OSCORE context (ADR-037 D2): the same `users'
+%% table entry every other credential lives in.
+oscore_users() ->
+    [{<<"dev-a">>, #{oscore => #{master_secret =>
+                                     "0102030405060708090a0b0c0d0e0f10",
+                                 master_salt => "9e7ca92223786340",
+                                 id_context => "", local_id => "01",
+                                 peer_id => "02", replay_window => 32}}}].
 
 %% The application controller reports a start failure as
 %% `{error, {App, Reason}}' the first time and `{error, {App, {Reason, MFA}}}'

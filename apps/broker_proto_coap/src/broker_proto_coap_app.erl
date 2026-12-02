@@ -14,10 +14,11 @@
 %% transport, so the guard is per protocol name rather than "is the list
 %% non-empty":
 %%
-%%   * `<<"coap">>' (plain UDP) is REFUSED. A UDP datagram has no credential
-%%     field, so the promise cannot be kept and the deployment would silently get
-%%     an anonymous front-end. The refusal names `coaps' so the operator knows the
-%%     fix.
+%%   * `<<"coap">>' (plain UDP) is REFUSED **unless every plaintext listener is
+%%     `oscore => required'**. A UDP datagram has no credential field, so plain
+%%     CoAP cannot keep the promise; OSCORE (S11-E) proves a credential on every
+%%     request, so an all-OSCORE configuration can. A listener that is only
+%%     `optional' still carries the anonymous surface, so it is refused too.
 %%   * `<<"coaps">>' (DTLS) is ACCEPTED, but only when EVERY enabled listener is
 %%     actually DTLS. One plain listener alongside a DTLS one would be the same
 %%     silent downgrade -- requests would arrive on the plain socket with no
@@ -52,24 +53,40 @@ stop(_State) ->
 enabled() ->
     application:get_env(broker_proto_coap, enabled, false) =:= true.
 
+%% `require_auth' naming `coap' is satisfiable only when every plaintext (UDP)
+%% listener refuses plaintext, i.e. is `oscore => required'. OSCORE proves a
+%% credential on every request, so the promise is kept; an `optional' or
+%% `disabled' listener is still the old anonymous surface, so a mixed
+%% configuration is refused. `coaps' keeps its own rule unchanged (S11-C).
 guard() ->
     Required = require_auth_list(),
     case lists:member(<<"coap">>, Required) of
         true ->
-            %% Plain UDP can never carry a credential, so `require_auth' for it
-            %% is unsatisfiable -- the honest answer is to refuse the boot.
-            {error, {require_auth_unsupported, coap}};
+            case lists:any(fun is_plain_unprotected/1, listeners()) of
+                true -> {error, {require_auth_needs_oscore, coap}};
+                false -> guard_coaps(Required)
+            end;
         false ->
-            case lists:member(<<"coaps">>, Required) of
-                false ->
-                    ok;
-                true ->
-                    case lists:all(fun is_dtls/1, listeners()) of
-                        true -> ok;
-                        false -> {error, {require_auth_needs_dtls, coaps}}
-                    end
+            guard_coaps(Required)
+    end.
+
+guard_coaps(Required) ->
+    case lists:member(<<"coaps">>, Required) of
+        false ->
+            ok;
+        true ->
+            case lists:all(fun is_dtls/1, listeners()) of
+                true -> ok;
+                false -> {error, {require_auth_needs_dtls, coaps}}
             end
     end.
+
+%% A DTLS listener proves an identity in the handshake, so it is `coaps'
+%% traffic, not plain `coap'. An OSCORE-required listener protects every
+%% request. Everything else is the anonymous datagram surface.
+is_plain_unprotected(#{transport := dtls}) -> false;
+is_plain_unprotected(#{oscore := required}) -> false;
+is_plain_unprotected(_) -> true.
 
 is_dtls(#{transport := dtls}) -> true;
 is_dtls(_Spec) -> false.
