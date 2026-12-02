@@ -71,5 +71,14 @@
            %% (high assurance, lower throughput); `64' caps restart replay at
            %% 63 accepted PIVs.
            {oscore_flush_ms, 1000},
-           {oscore_flush_advances, 64}]}
+           {oscore_flush_advances, 64},
+           %% Observe crash/restart recovery (S11-F). `observe_persistence' is
+           %% the master switch; `false' reproduces today's in-memory-only
+           %% behavior exactly. The store child only starts when persistence is
+           %% on AND the backend is durable; Phase 1 defaults the backend to
+           %% `memory' (no store process, zero change) so durable is opt-in
+           %% until the ra backend lands in Phase 2. Durable state lives under
+           %% `<data_dir>/observe/'.
+           {observe_persistence, true},
+           {observe_store_mode, memory}]}
 ]}.

@@ -22,7 +22,8 @@ start_link() ->
 init([]) ->
     Children = case enabled() of
                    false -> [];
-                   true -> oscore_children() ++ [listener_spec(S) || S <- listeners()]
+                   true -> oscore_children() ++ observe_children()
+                             ++ [listener_spec(S) || S <- listeners()]
                end,
     {ok, {#{strategy => one_for_all, intensity => 1, period => 5}, Children}}.
 
@@ -36,6 +37,33 @@ oscore_children() ->
         true ->
             [store_spec()]
     end.
+
+%% Observe-relationship store (S11-F). Started only when persistence is on AND
+%% the backend is durable; Phase 1 defaults the backend to `memory', so existing
+%% deployments get no store process and today's behavior byte-for-byte. An
+%% operator sets `observe_store_mode => durable' to opt into single-node
+%% crash/restart recovery; Phase 2 (ra) flips the default on.
+observe_children() ->
+    case observe_persistence() andalso observe_store_mode() =:= durable of
+        true -> [observe_store_spec()];
+        false -> []
+    end.
+
+observe_persistence() ->
+    application:get_env(broker_proto_coap, observe_persistence, true).
+
+observe_store_mode() ->
+    application:get_env(broker_proto_coap, observe_store_mode, memory).
+
+observe_store_spec() ->
+    DataDir = application:get_env(broker_proto_coap, data_dir, "data"),
+    Opts = #{mode => durable, dir => filename:join([DataDir, "observe"])},
+    #{id => coap_observe_store,
+      start => {coap_observe_store, start_link, [Opts]},
+      restart => permanent,
+      shutdown => 5000,
+      type => worker,
+      modules => [coap_observe_store]}.
 
 listener_posture(Spec) when is_map(Spec) ->
     maps:get(oscore, Spec, disabled).
