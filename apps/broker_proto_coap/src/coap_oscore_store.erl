@@ -316,26 +316,35 @@ write_all(#st{mode = memory} = St) ->
 write_all(#st{mode = durable, dir = Dir, contexts = Contexts,
               windows = Windows, dirty = Dirty} = St) ->
     ok = filelib:ensure_dir(filename:join(Dir, ".keep")),
-    lists:foreach(
-      fun({_Key, #ctx{name = Name, file = Path}}) ->
-              case maps:is_key(Name, Dirty) of
-                  false ->
-                      ok;
-                  true ->
-                      Bin = coap_oscore_replay:export(maps:get(Name, Windows)),
-                      case write_fsynced(Path, Bin) of
-                          ok ->
-                              ok;
-                          {error, Reason} ->
-                              %% A failed write must not silently degrade the
-                              %% context: the window stays dirty so the next flush
-                              %% retries, but the loss is visible in the log.
-                              error_logger:warning_msg(
-                                "coap_oscore: flush failed for ~s: ~p~n", [Name, Reason])
-                      end
-              end
-      end, Contexts),
-    St#st{dirty = #{}}.
+    %% Write each dirty context, then clear only the ones that got to disk:
+    %% `advances' measures accepts *since the last durable write*, so it must be
+    %% reset on success (otherwise every later accept is "due" and fsyncs), and
+    %% a failed write must stay dirty so the next accept retries it rather than
+    %% silently dropping the interval.
+    {Windows1, Dirty1} =
+        lists:foldl(
+          fun({_Key, #ctx{name = Name, file = Path}}, {Ws, Ds}) ->
+                  case maps:is_key(Name, Ds) of
+                      false ->
+                          {Ws, Ds};
+                      true ->
+                          W = maps:get(Name, Ws),
+                          Bin = coap_oscore_replay:export(W),
+                          case write_fsynced(Path, Bin) of
+                              ok ->
+                                  {Ws#{Name => coap_oscore_replay:reset_advances(W)},
+                                   maps:remove(Name, Ds)};
+                              {error, Reason} ->
+                                  %% Fail closed and retry: the window stays
+                                  %% dirty, and the loss is visible in the log.
+                                  error_logger:warning_msg(
+                                    "coap_oscore: flush failed for ~s: ~p~n",
+                                    [Name, Reason]),
+                                  {Ws, Ds}
+                          end
+                  end
+          end, {Windows, Dirty}, Contexts),
+    St#st{windows = Windows1, dirty = Dirty1}.
 
 %% Temp file, fsync, rename -- the same sequence `broker_subscription_files'
 %% uses for its session files, for the same reason: a torn window is

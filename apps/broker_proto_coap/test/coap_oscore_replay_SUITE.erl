@@ -15,7 +15,8 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -import(coap_oscore_replay, [new/1, accept/2, high/1, bits/1, window_size/1,
-                             advances/1, piv_value/1, export/1, import/2]).
+                             advances/1, reset_advances/1, piv_value/1,
+                             export/1, import/2]).
 
 -define(WINDOW, 32).
 
@@ -52,8 +53,10 @@ all() -> [sequential_pivs_are_accepted,
           the_window_is_sized_and_capped,
           a_five_byte_piv_parses_and_a_larger_one_does_not,
           export_import_round_trips,
+          reset_advances_clears_the_since_flush_counter,
           import_rejects_a_window_that_no_longer_fits,
           an_unflushed_tail_is_accepted_again_after_restart,
+          a_flush_resets_the_amortisation_counter,
           a_flushed_piv_is_not_accepted_again_after_restart,
           a_corrupt_window_file_makes_the_context_unavailable,
           a_corrupt_window_is_not_recreated_on_flush,
@@ -170,6 +173,17 @@ export_import_round_trips(_Config) ->
     ?assertEqual(bits(S2), bits(S3)),
     ?assertEqual(0, advances(S3)).
 
+reset_advances_clears_the_since_flush_counter(_Config) ->
+    S0 = new(?WINDOW),
+    {ok, S1} = accept(20, S0),
+    {ok, S2} = accept(21, S1),
+    ?assertEqual(2, advances(S2)),
+    %% The counter is "accepts since the last durable write", so a successful
+    %% write zeroes it and the next flush is due after another window's worth.
+    ?assertEqual(0, advances(reset_advances(S2))),
+    ?assertEqual(21, high(reset_advances(S2))),
+    ?assertEqual(bits(S2), bits(reset_advances(S2))).
+
 import_rejects_a_window_that_no_longer_fits(_Config) ->
     %% A file written for a 32-slot window, loaded into an 8-slot context, would
     %% claim to remember messages the new configuration cannot represent.
@@ -198,6 +212,29 @@ a_flushed_piv_is_not_accepted_again_after_restart(Config) ->
     ?assertEqual({error, replay}, accept_at(Dir, ?USER_A, <<"21">>)),
     %% 22 is new and is accepted.
     ?assertEqual(ok, accept_at(Dir, ?USER_A, <<"22">>)).
+
+%% The flush policy is "one durable write per `flush_advances' accepts", not
+%% "one per accept once the counter first trips". A cumulative counter would
+%% keep every later accept above the limit and fsync on each one -- ~5x slower
+%% at the default 64, measured in docs/benchmarks/2026-12-02-s11e-oscore-capacity.md.
+a_flush_resets_the_amortisation_counter(Config) ->
+    Dir = ?config(data_dir, Config),
+    restart_store(Config, #{mode => durable, flush_advances => 2}),
+    %% PIVs are big-endian integers, so <<"20">> is not 20 but 16#3230.
+    Piv21 = binary:decode_unsigned(<<"21">>),
+    Piv23 = binary:decode_unsigned(<<"23">>),
+    %% 20,21: the second accept reaches the limit, so both reach disk.
+    ok = accept_at(Dir, ?USER_A, <<"20">>),
+    ok = accept_at(Dir, ?USER_A, <<"21">>),
+    ?assertEqual(Piv21, disk_high(Dir, ?USER_A)),
+    %% 22 is the first accept after the flush: advances=1 < 2, so it must stay
+    %% in memory. With the old cumulative counter this would fsync and write 22.
+    ok = accept_at(Dir, ?USER_A, <<"22">>),
+    ?assertEqual(Piv21, disk_high(Dir, ?USER_A)),
+    %% 23 reaches 2 again and flushes both 22 and 23.
+    ok = accept_at(Dir, ?USER_A, <<"23">>),
+    ?assertEqual(Piv23, disk_high(Dir, ?USER_A)),
+    ok.
 
 a_corrupt_window_file_makes_the_context_unavailable(Config) ->
     Dir = ?config(data_dir, Config),
@@ -335,6 +372,13 @@ corrupt_windows(Dir) ->
 read_back(Dir, User) ->
     [Path] = filelib:wildcard(filename:join(Dir, b64url(User) ++ ".*.window")),
     file:read_file(Path).
+
+%% The `high' the durable file currently promises. A missing file means "nothing
+%% durably accepted yet", which the amortisation test never asks for.
+disk_high(Dir, User) ->
+    {ok, Bin} = read_back(Dir, User),
+    {oscore_window, 1, High, _Bits} = binary_to_term(Bin),
+    High.
 
 b64url(Bin) ->
     binary_to_list(base64:encode(Bin, #{character_mode => urlsafe64,

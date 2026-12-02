@@ -21,6 +21,7 @@
 -module(coap_oscore_replay).
 
 -export([new/1, accept/2, high/1, bits/1, window_size/1, advances/1,
+         reset_advances/1,
          piv_value/1,
          export/1, import/2]).
 
@@ -102,6 +103,15 @@ high(#{high := High}) -> High.
 bits(#{bits := Bits}) -> Bits.
 window_size(#{window := W}) -> W.
 advances(#{advances := N}) -> N.
+
+%% @doc Reset the "advances since the last durable write" counter. The store
+%% calls this after a successful write: the window on disk now covers exactly
+%% these accepts, so the next flush is due after another `flush_advances', not
+%% on the very next one. Without it the counter is cumulative and every request
+%% after the first flush fsyncs -- measured at ~300 req/s instead of ~2000 in
+%% `docs/benchmarks/2026-12-02-s11e-oscore-capacity.md'.
+-spec reset_advances(state()) -> state().
+reset_advances(State) -> State#{advances => 0}.
 
 %%%_* Persistence -----------------------------------------------------------
 
