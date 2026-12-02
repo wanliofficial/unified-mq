@@ -928,13 +928,13 @@ git commit -m "docs(coap): sync OSCORE capability, risks and evidence"
 
 ---
 
-## 收尾检查（Gate S11-E）
+## 收尾检查（Gate S11-E）— 全部通过（2026-12-02）
 
-- [ ] RFC 8613 C.1–C.7 向量逐字节通过；C.8 按 spec §9.1-5 记录处理方式
-- [ ] spec §9.2/§9.3 的窗口、耐久、管线、身份、门控用例全绿；CoAP 既有 141 例零回归
-- [ ] libcoap ≥ 8 例 PASS + `report.json`；发现的问题已修或如实记为限制
-- [ ] 四条变异各自只打红目标用例
-- [ ] dialyzer 0 新增 / xref 不变 / 全量 CT 绿 / `rebar3 release` 成功
-- [ ] 容量报告落盘（含 `flush_advances => 1` 的代价）
-- [ ] `docs/security.md` 的三句风险原文可查；能力矩阵逐行列出非目标
-- [ ] ADR-037 定稿、roadmap/todo/README/progress 同步
+- [x] RFC 8613 C.1–C.7 向量逐字节通过（`coap_oscore_SUITE` 19 例）；C.8 按 spec §9.1-5 记录处理方式（非目标，`seal_response` 永不产生带 PIV 的响应，用例断言比 C.8 短 2 字节）
+- [x] spec §9.2/§9.3 的窗口、耐久、管线、身份、门控用例全绿（`coap_oscore_replay_SUITE` 21 + `coap_oscore_listener_SUITE` 14 + `coap_app_SUITE` 9 = 44 例）；CoAP 既有零回归（全套 200 例）
+- [x] libcoop 8 例 PASS（`oscore-well-known`/`-put-get`/`-post`/`-delete`/`-wrong-key`/`-plaintext`/`-replay`/`-block2`）+ `report.json`（harness 重跑生成，run/ 为 gitignored）；CON 去重与 Observe 由 CT 覆盖，如实记为限制
+- [x] 四条变异各自只打红目标用例（nonce 少 S → 全部 nonce 依赖向量；重放先于去重 → `duplicate_con_gets_identical_protected_reply`；principal 退回 endpoint_identity → `identity_and_acl_apply`；重启装载忽略落盘窗口 → `a_flushed_piv_is_not_accepted_again_after_restart` + `contexts_are_isolated_by_kid`；均已还原，见 ADR-037 §落地证据 §4）
+- [x] dialyzer 0 新增（仅 `pulsar_conn.erl:238:9` 既有项，另清 S11-E 引入的 8 处告警 commit `07f17e1`）/ xref **413** 不变 / 全量 CT **2370/2370** / `rebar3 release` 装配成功
+- [x] 容量报告落盘 `docs/benchmarks/2026-12-02-s11e-oscore-capacity.md`（含 `flush_advances => 1` 高耐久档的代价，并修复 `advances` 累计不归零缺陷）
+- [x] `docs/security.md` 的三句风险原文逐字可查；能力矩阵 §4.24.11 + 矩阵 CoAP 行逐行列出非目标
+- [x] ADR-037 定稿并填「落地证据」；ADR-031「落地记录：S11-E」追加；roadmap §13.3 / todo P3 / README / progress 同步

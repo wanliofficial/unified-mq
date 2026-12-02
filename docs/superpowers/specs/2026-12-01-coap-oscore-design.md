@@ -1,6 +1,6 @@
 # CoAP OSCORE（RFC 8613）— 设计（S11-E，2026-12-01）
 
-> 状态：**实现中**（spec 已评审通过 2026-12-01；计划见 `docs/superpowers/plans/2026-12-01-coap-oscore.md`）。
+> 状态：**已交付**（2026-12-02；spec 评审通过 2026-12-01，计划见 `docs/superpowers/plans/2026-12-01-coap-oscore.md`，交付签认见 `docs/roadmap.md` §13.3，落地证据见 `docs/adr/037-coap-oscore.md`「落地证据」）。
 > 评审结论：§12 的四项开放选择按推荐方案定稿 —— ①重放窗口 `durable` + `flush_advances = 64`
 > （`1` 作为高保证部署选项写进运维文档与容量报告）；②`master_secret` **只允许显式配置**，
 > 缺省即启动失败；③`required` 对 `/.well-known/core` **不设例外**，一律 4.01；

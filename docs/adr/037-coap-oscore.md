@@ -161,8 +161,61 @@ RFC 7252 §5.4.1 只有「不认识该选项就拒绝」这一种正确回答；
 
 ## 落地证据
 
-> 交付后按 Task 10 填写：RFC 8613 C.1–C.7 字节向量、`coap_oscore_*` CT 例数、
-> libcoap v4.3.5（`-DENABLE_OSCORE=ON`）用例数与 `report.json` 路径、四条变异、
-> dialyzer/xref/release、容量报告路径。
+> 交付日期：2026-12-02。以下均为实测证据，命令与路径可复跑。
 
-（待填）
+### 1. RFC 8613 附录 B/C 字节向量（`coap_oscore_SUITE`）
+
+`context_matches_rfc8613_c1`、`context_matches_rfc8613_c2_without_salt`、
+`context_matches_rfc8613_c3_with_id_context` 逐字节核对 C.1–C.3；
+`protect_matches_rfc8613_c4`、`..._c5_with_one_byte_id`、`..._c6_with_kid_context`、
+`..._c7_response` 核对保护输出；`unprotect_reads_rfc8613_c4` 核对解密。
+套件另有 `rejects_a_tampered_tag`、`response_with_server_piv_is_out_of_scope`
+（断言保护响应比 C.8 带 PIV 的形态短 2 字节），CBOR 边界（空 bstr / nil / 长度≥24 /
+L=13、16）与配置校验（非法 hex / 长度错 / 重复 RID / `replay_window` 越界 → 启动失败）。
+`coap_oscore_SUITE` 共 **19** 例，全绿。
+
+### 2. CT 例数
+
+- CoAP OSCORE 相关四套件：OSCORE 19 + 重放窗口 21 + 管线/身份 14 + `coap_app` 9
+  = **63/63** 全绿（本轮 `rebar3 ct` 已复跑确认）。
+- 全量 `rebar3 ct`：**2370/2370**（本轮全量复跑确认；已知 flake
+  `broker_cluster_conn_fsm_takeover_dist_SUITE:live_connection_zero_reconnect_on_owner_crash`
+  未失败）。
+
+### 3. 第三方客户端互操作（`test/protocol-compatibility/s11e/libcoap/`）
+
+libcoop 的 `coap-client` **v4.3.5**（`-DENABLE_OSCORE=ON`），驱动一个
+`oscore => required` 的 UDP 监听器，共享 RFC 8613 C.2 向量。**8/8 通过**：
+`oscore-well-known` / `-put-get` / `-post` / `-delete` / `-wrong-key` / `-plaintext` /
+`-replay` / `-block2`。报告落 `run/report.json`（`run/` 为 gitignored 产物，由该
+harness 重跑生成）。CON 去重与 Observe 两项 libcoap 无法确定性驱动，已由
+`coap_oscore_listener_SUITE` 覆盖（README「What this client cannot cover」如实说明）。
+
+### 4. 四条源码级变异（各只打红目标用例，均已还原）
+
+| # | 变异 | 打红的用例 |
+|---|---|---|
+| 1 | `coap_oscore_context:nonce/3` 去掉 `S` 字节 | `coap_oscore_SUITE` 里全部依赖 nonce 的向量（C.1–C.7 + tampered-tag + C.8-shape）；CBOR/HKDF/配置用例仍绿 |
+| 2 | CON 去重短路由被跳过（重放裁决挪到去重之前） | `coap_oscore_listener_SUITE:duplicate_con_gets_identical_protected_reply`（唯一红） |
+| 3 | `request_identity/3` 忽略 OSCORE 证明、回退 `endpoint_identity/2` | `coap_oscore_listener_SUITE:identity_and_acl_apply`（唯一红，`revoked` 仍绿） |
+| 4 | `load_windows` 重启时忽略已落盘窗口（从空窗口重装） | `coap_oscore_replay_SUITE:a_flushed_piv_is_not_accepted_again_after_restart`（§9.2-10 目标）+ `contexts_are_isolated_by_kid`（同样依赖重启装载） |
+
+> 变异 4 的 spec 简写是「刷盘阈值改成永不刷」，但该字面变异打红的是
+> §9.2-9（`a_flush_resets_the_amortisation_counter`），不打红 §9.2-10。故改用
+> 「重启装载忽略已落盘窗口」，它直接打红 §9.2-10 的重启装载用例；如实记录。
+
+### 5. 门禁
+
+- **dialyzer**：**0 新增**，仅剩 pre-existing 的 `apps/broker_proto_pulsar/src/pulsar_conn.erl:238`。
+  清理了 S11-E 引入的 8 处新告警（`coap_codec` 的 `oscore` map key + `coap_oscore_store`
+  的类型/`b64url` OTP-29 拼写），见 commit `07f17e1`。
+- **xref**：**413** unused-export，与 clean HEAD 完全不变，无新增类别。
+- **release**：`rebar3 release` 装配成功（`unified_mq-0.1.0`）。
+
+### 6. 容量报告
+
+`docs/benchmarks/2026-12-02-s11e-oscore-capacity.md`（原始 JSON：
+`test/protocol-compatibility/s11e/bench/results/oscore_capacity.json` +
+`oscore_flush_capacity.json`，归档第 3 次运行，`generated_at = 2026-12-02T07:53:44Z`）。
+本机 Ryzen 7 4800U / 16 线程 / 16 GiB / Linux 6.18.48，OTP 29，3 次矩阵中位数，
+4 类传输 × 3 并发档 + 1 个 `flush_advances => 1` 高耐久档，错误数全为 0。

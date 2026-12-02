@@ -83,7 +83,7 @@ Stated here rather than glossed over in the doc:
 | `verify_none` encryption-only | a different server posture (no client certificate requested), so it cannot run against this mTLS node — `coap_dtls_cert_SUITE:verify_none_is_encryption_only` |
 | ACL allow/deny, tenant isolation over certs | needs a node whose policy differs per case; `coap_dtls_cert_SUITE` (`acl_denies_on_cert`, `tenant_isolation_on_cert`) |
 | Observe notifications | `coap_observe_SUITE` with a byte-level client |
-| OSCORE | not implemented (ADR-031 non-goal; a separate future spec) |
+| OSCORE | not covered here (a DTLS-only node); delivered separately in `test/protocol-compatibility/s11e/libcoap/` (S11-E) |
 | DTLS session resumption | not a goal of S11-D; every connection handshakes from scratch |
 
 This is evidence, not a CI gate: it needs a built libcoap and a free UDP port,

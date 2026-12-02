@@ -1,6 +1,6 @@
 # 运维手册（S6）
 
-- **状态**：S6 交付事实文档 v1.0（2026-11-09）；S8-B/S8-C/S8-D 追加 §1 的 8083、UDP 1884 与 UDP 14567；S9-A/B/C/D/E 追加 §1.3~§1.5；S10-A 追加 §1.6 与端口表的 WebRTC 信令行（出厂 `listeners => []`，零端口）；S10-B 把 §1.6 补成连接层 + 房间/事件/`to` 转发/ACL；**S10-C 追加 §1.7（`broker_ice`，3478/UDP + relay 段 + 防火墙与 `iceServers` 示例，出厂 `enabled => false`，零 socket）；S10-D D.1/D.2 交付真实第三方 aiortc 证据与不落盘证明，D.3 交付安全专项（8 冻结用例 + 缺口/不可达留痕），D.4 交付结构化脱敏日志（`webrtc_conn`/`turn_allocation`，永不记 data/口令/SDP，`broker_metrics` 冻结键集不扩容），D.5 更新 §2 能力矩阵两行口径 + 追加 §4.23 S10 能力/限制清单与 ADR-028/029 一致性；S11-A/B/C 追加 §1.8 与端口表两行（CoAP 明文 UDP 5683 与 `coaps` DTLS 1.2/PSK 5684，同一 app、逐 listener `transport => dtls` 开启，出厂 `enabled => false` 零 socket；含 PSK 派生与 realm 绑定、`require_auth` 分协议门控、串行握手 ~41/s 的冷启动错峰、诱饵密钥挡用户名枚举、九张表关闭清理，以及 §9 容量报告指针与 §10 四条真实症状）**。2026-11-16 追加：`test/protocol-compatibility/s11c/libcoap/` 落盘 **libcoap v4.3.5 真实客户端证据**，并据其修正两条 Block1 互操作缺陷（`2.31` 回收到的块号、重组流键改用 `Request-Tag`）；**Block2 未实现，因此单个响应实际上限约 1 KB**（§1.8 已改写旧的「65535」措辞）。
+- **状态**：S6 交付事实文档 v1.0（2026-11-09）；S8-B/S8-C/S8-D 追加 §1 的 8083、UDP 1884 与 UDP 14567；S9-A/B/C/D/E 追加 §1.3~§1.5；S10-A 追加 §1.6 与端口表的 WebRTC 信令行（出厂 `listeners => []`，零端口）；S10-B 把 §1.6 补成连接层 + 房间/事件/`to` 转发/ACL；**S10-C 追加 §1.7（`broker_ice`，3478/UDP + relay 段 + 防火墙与 `iceServers` 示例，出厂 `enabled => false`，零 socket）；S10-D D.1/D.2 交付真实第三方 aiortc 证据与不落盘证明，D.3 交付安全专项（8 冻结用例 + 缺口/不可达留痕），D.4 交付结构化脱敏日志（`webrtc_conn`/`turn_allocation`，永不记 data/口令/SDP，`broker_metrics` 冻结键集不扩容），D.5 更新 §2 能力矩阵两行口径 + 追加 §4.23 S10 能力/限制清单与 ADR-028/029 一致性；S11-A/B/C 追加 §1.8 与端口表两行（CoAP 明文 UDP 5683 与 `coaps` DTLS 1.2/PSK 5684，同一 app、逐 listener `transport => dtls` 开启，出厂 `enabled => false` 零 socket；含 PSK 派生与 realm 绑定、`require_auth` 分协议门控、串行握手 ~41/s 的冷启动错峰、诱饵密钥挡用户名枚举、九张表关闭清理，以及 §9 容量报告指针与 §10 四条真实症状）**。2026-11-16 追加：`test/protocol-compatibility/s11c/libcoap/` 落盘 **libcoap v4.3.5 真实客户端证据**，并据其修正两条 Block1 互操作缺陷（`2.31` 回收到的块号、重组流键改用 `Request-Tag`）；**Block2 未实现，因此单个响应实际上限约 1 KB**（§1.8 已改写旧的「65535」措辞）。**S11-E（2026-12-02）追加 §1.8 的 OSCORE 段**：`oscore => disabled|optional|required` 三态、`users[].oscore` 上下文（`master_secret`/`master_salt`/`id_context`/`local_id`/`peer_id`/`replay_window`，全 hex 字符串、需 `openssl rand -hex 16`）、`local_id`/`peer_id` 配反警告、窗口文件路径 `<data_dir>/oscore/` 与删文件的后果、`oscore_flush_advances` 的耐久/吞吐权衡、`memory` 模式的显式风险、错误应答不加密、v1 不叠加 Observe/Block-wise（`required` 无通知、>单数据报表示不可分块读），并追加端口表两行口径、§9 容量指针与 §10 四条 OSCORE 症状。
 - **对应**：`docs/roadmap.md` §8.2；Gate S6 第 4 项（运维手册与告警规则）
 - **实现**：`apps/broker_admin/`（`broker_admin_http`、`broker_admin_listener`、`broker_backup`、`broker_config_audit`、`broker_version`）
 - **告警规则**：[`config/alerts.yml`](../config/alerts.yml)
@@ -28,15 +28,15 @@
 | ACP (v1) | **无（仅 stdio，无 listener）** | 子进程管道（无网络） | `broker_proto_acp`（S9-E）。出厂 `agents => []`，不跑任何 agent；语义是 Broker 作 Client、agent 是本地子进程。见 §1.5 |
 | WebRTC 信令 (WSS) | **无（默认不监听）** | WebSocket（明文可 TLS，wss） | `broker_proto_webrtc`（S10-A/B）。示例部署端口 8084，`listeners => []` 是出厂值。连接层（子协议 `webrtc.v1`、认证窗口、保活、帧上限）+ 房间注册表 + 五类事件 + `to` 进程直投 + 房间隔离/ACL；**媒体面不做**。见 §1.6 |
 | STUN / TURN | **无（默认不监听）** | STUN/TURN over **UDP**（无 TLS、无 DTLS） | `broker_ice`（S10-C）。出厂 `enabled => false`，**零 socket**；开了之后是 `3478/UDP`（STUN Binding + TURN）+ relay 段 `49152-65535/UDP`（可配窄区间）。TURN over TCP / 5349/TLS 与 DTLS **不做**（ADR-029 §D2）。见 §1.7 |
-| CoAP（明文 UDP） | **无（默认不监听）** | **UDP**（无 TLS；CON 去重 + Block1） | `broker_proto_coap`（S11-A/B）。出厂 `enabled => false` **零 socket**；开了之后 `5683/UDP`。明文方向没有 TLS 路径（见下行 coaps）。见 §1.8 |
-| CoAP over DTLS（coaps） | **无（默认不监听）** | **DTLS 1.2，PSK 或证书/mTLS（S11-D 起可选）** | `broker_proto_coap`（S11-C/D，同一 app）。listener 用 `transport => dtls` 逐个开启，建议端口 5684。配了证书走 mTLS、否则 PSK，`broker_security.coaps.credential_mode` 可覆盖；**无 OSCORE**。见 §1.8 |
+| CoAP（明文 UDP） | **无（默认不监听）** | **UDP**（无 TLS；CON 去重 + Block1；**可选 OSCORE 端到端保护**）。见 §1.8 | `broker_proto_coap`（S11-A/B/E）。出厂 `enabled => false` **零 socket**；开了之后 `5683/UDP`。明文方向没有 TLS 路径（见下行 coaps），但**可用 `oscore => required` 提供应用层保护**（S11-E）。见 §1.8 |
+| CoAP over DTLS（coaps） | **无（默认不监听）** | **DTLS 1.2，PSK 或证书/mTLS（S11-D 起可选）** | `broker_proto_coap`（S11-C/D/E，同一 app）。listener 用 `transport => dtls` 逐个开启，建议端口 5684。配了证书走 mTLS、否则 PSK，`broker_security.coaps.credential_mode` 可覆盖；**可叠加 OSCORE**（`transport => dtls` + `oscore => required`，双层）。见 §1.8 |
 | 管理 API | 8090 | HTTP | `broker_admin`，默认只绑 `127.0.0.1` |
 
 TLS 由 `broker_security.tls.enabled` 一个开关统一控制，所有协议 listener 共用同一份证书配置同时切换（含 S10-A 起的 WebRTC 信令 listener）。见 `docs/security.md` §9。两个例外是 MQTT-SN（UDP 无 TLS，见下）与 MQTT over QUIC（只读证书，开关不是开关）。
 
 **例外是 MQTT-SN**：它的 payload 走 **UDP**，TLS 在这里不适用（需要 DTLS）。`broker_security.tls.enabled` **不影响 1884**，1884 永远是明文 UDP，DTLS 列为后续待办（`docs/security.md` §12 第 8 条）。**它不再是唯一**「明文且没有 TLS 路径」的端口——CoAP 的明文 UDP listener（5683）同样如此（见下一段）。
 
-**CoAP 是 UDP，但两个方向都有**：明文 UDP listener（默认 5683）与 `coaps`（DTLS 1.2，默认建议 5684）由**同一个** `broker_proto_coap` 提供。明文 UDP 这条和 MQTT-SN 一样没有 TLS 路径，但 CoAP 整体不算「只有明文」——它另有 DTLS 方向。`coaps` 自 S11-D 起支持**证书 / mTLS**：`broker_security.tls` 配了服务器证书就走 cert 模式（复用同一份证书与 CA，客户端证书 subject CN 查 `users` 表），否则走 PSK（由 `users` 表派生、realm 绑定），`broker_security.coaps.credential_mode => auto|psk|cert` 可显式覆盖（见 §1.8）。**请求方向支持 Block1 分块，响应方向不支持 Block2，故单个响应上限约 1 KB**（见 §1.8）。
+**CoAP 是 UDP，但两个方向都有**：明文 UDP listener（默认 5683）与 `coaps`（DTLS 1.2，默认建议 5684）由**同一个** `broker_proto_coap` 提供。明文 UDP 这条和 MQTT-SN 一样没有 TLS 路径，但 CoAP 整体不算「只有明文」——它另有 DTLS 方向，**并且任意 listener 都可以叠加 OSCORE**（S11-E）：`oscore => required` 时拒绝一切未保护报文（含 `/.well-known/core`），可单独跑在明文 UDP 上，也可与 DTLS 叠成双层保护。`coaps` 自 S11-D 起支持**证书 / mTLS**：`broker_security.tls` 配了服务器证书就走 cert 模式（复用同一份证书与 CA，客户端证书 subject CN 查 `users` 表），否则走 PSK（由 `users` 表派生、realm 绑定），`broker_security.coaps.credential_mode => auto|psk|cert` 可显式覆盖（见 §1.8）。**请求方向支持 Block1 分块，响应方向支持 Block2 分块**（不带 `block2` 时整条一个数据报，受客户端默认 1500 B 接收上限约束，实际约 1 KB——见 §1.8）。
 
 **QUIC 是另一个方向的例外**：它**没有明文模式**，握手本身就是 TLS 1.3，所以 `broker_security.tls.enabled` 对它不是「开关」而是「证书来源」——关掉这个开关不会让 14567 变明文，只会让 listener 找不到证书而**拒绝启动**（`{quic_requires_tls, Key}`，只影响这一个 app）。
 
@@ -509,9 +509,9 @@ const pc = new RTCPeerConnection({
 
 **日志（S10-D D.4，生命周期）**：`turn_allocation` 发两条 `?LOG_INFO`——`allocated`（`client` 5-tuple + `relay_port` + `username`）与 `released`（同上 + 粗粒度 `reason`：`normal`/`shutdown`/`abnormal`）。**永不记 key / 口令**（key 只在进程状态里）。排查 allocation 为何消失看 `released` 的 `reason`；排查建立速率看 `allocated` 的频率。`turn_auth` 仍是零 `logger` 调用（认证失败照旧纯状态转移）。
 
-### 1.8 CoAP / coaps（UDP 5683 明文 · 5684 DTLS：PSK 或证书/mTLS，默认关闭，S11-A/B/C/D）
+### 1.8 CoAP / coaps（UDP 5683 明文 · 5684 DTLS：PSK 或证书/mTLS · OSCORE，默认关闭，S11-A/B/C/D/E）
 
-`broker_proto_coap` 是 CoAP（RFC 7252）的 UDP 前端，同一 app 提供两个方向：**明文 UDP**（S11-A，5683）与 **`coaps`（DTLS 1.2 / PSK，S11-C，建议 5684）**。资源路径**就是** `broker_router` 的 destination，没有第二套命名空间；`/.well-known/core` 由 retain / router / event 自动汇聚。出厂 `enabled => false` **零 socket**，装配进 release 但 `listeners => []` 时不开任何端口。
+`broker_proto_coap` 是 CoAP（RFC 7252）的 UDP 前端，同一 app 提供三个方向：**明文 UDP**（S11-A，5683）、**`coaps`（DTLS 1.2 / PSK 或证书，S11-C/D，建议 5684）**、以及**OSCORE 端到端保护**（S11-E，RFC 8613，可单独跑在明文 UDP 上，也可叠在 DTLS 之上）。资源路径**就是** `broker_router` 的 destination，没有第二套命名空间；`/.well-known/core` 由 retain / router / event 自动汇聚。出厂 `enabled => false` **零 socket**，装配进 release 但 `listeners => []` 时不开任何端口。
 
 **配置**（出厂值在 `broker_proto_coap.app.src`；`config/sys.config.src` 里**没有这一段**，要开就自己加，最小形态是 `{enabled, true}, {listeners, [#{port => 5683}]}`）：
 
@@ -539,14 +539,44 @@ const pc = new RTCPeerConnection({
   {dtls_transport_accept_timeout_ms, 1000},               %% accept 超时
   {dtls_handshake_timeout_ms, 2000},                      %% 握手超时
   {max_dtls_sessions, 1024},                              %% DTLS 会话表上限
-  {dtls_max_sessions_per_principal, 16}                   %% 每身份会话上限
+  {dtls_max_sessions_per_principal, 16},                  %% 每身份会话上限
+  %% OSCORE（S11-E，RFC 8613）
+  {oscore_replay_mode, durable},                          %% durable | memory（memory 重启后旧 PIV 可重放，默认不选）
+  {data_dir, "data"},                                     %% 重放窗口落在 <data_dir>/oscore/
+  {oscore_flush_ms, 1000},                                %% 定时刷盘上界
+  {oscore_flush_advances, 64}                             %% 每 N 次前进写一次；=1 每请求 fsync（高保证）
 ]}.
 ```
+
+OSCORE 的**上下文与密钥**不在上面这段 app env 里——它们在 `broker_security.users` 的每条用户记录的 `oscore` 子 map 里（`master_secret` / `master_salt` / `id_context` / `local_id` / `peer_id` / `replay_window`），因为一个 `users` 条目就是一个主体，OSCORE 上下文是主体的属性：
+
+```erlang
+{broker_security, [
+  {users, [
+    {<<"sensor-1">>, #{password => <<"unused-for-oscore">>,
+       oscore => #{master_secret => <<"0102030405060708090a0b0c0d0e0f10">>,
+                   master_salt   => <<"9e7ca92223786340">>,
+                   id_context    => <<"">>,
+                   local_id      => <<"01">>,          %% 服务端自己的 sender id（hex 字符串）
+                   peer_id       => <<"07">>,          %% 客户端 sender id（hex 字符串，与 local_id 互换）
+                   replay_window => 32}}}
+  ]}
+]}.
+```
+
+- **生成密钥**：`master_secret` 必须是 **16 字节（32 个 hex 字符）**；用 `openssl rand -hex 16` 生成。**只允许显式配置**——缺失或长度不对直接启动失败（`{error, {oscore_config, {bad_length, master_secret, _}}}`），不会从 `password` 派生（RFC 8613 §12.3 的熵要求）。`master_salt` 同理（8 字节 / 16 hex），`local_id` / `peer_id` / `id_context` 全部是 **hex 字符串**（裸二进制被拒，`{bad_hex, local_id}`）。
+- **`local_id` 与 `peer_id` 最容易配反**：`local_id` 是**服务端**自己的 sender id，`peer_id` 是**客户端**的。客户端的上下文里两者正好互换——客户端把 `local_id` 设成服务端的 `peer_id`、把 `peer_id` 设成服务端的 `local_id`。配反的后果是**每一帧都解保护失败（4.01）**，客户端看起来「密钥错了」，其实是 sender id 反了。这是唯一需要跨两端对齐的两处之一（另一处是 `master_secret`/`master_salt`/`id_context` 三件套必须完全一致）。
+- **`id_context` 可以共享**：多个设备可以用同一个 `master_secret` + `master_salt`，靠不同的 `peer_id`（sender id）区分——这样轮换一台设备的密钥不必动全部。想彻底隔离就每个用户一份独立的 `master_secret`。
 
 - **两个方向由 listener spec 决定**：`listeners` 里一条 spec 就是一个 socket，`transport => dtls` 的走 DTLS、其余走明文 UDP。想只开明文、只开 coaps、或都开都行；**默认 `[]` 一个都不开**。
 - **`coaps` 的 PSK 来自 `users` 表，realm 绑定**：`broker_security:psk_for_identity/1` 对 identity 查 `users` 的 `password`，派生 `SHA-256("unifiedmq-coaps-psk" ‖0‖ identity ‖0‖ realm ‖0‖ password)`（域分隔，含 0 分隔符防拼接歧义）。**realm 取自 `broker_security.coaps.realm`（默认 `<<"unifiedmq">>`，与 `broker_security.tls` 那份证书配置完全无关）**；realm 一旦上线不要改——改了等于让所有客户端手里的 PSK 失效（realm 是 key 的一部分）。
 - **`require_auth` 对两个方向分别校验**（`broker_proto_coap_app:guard/0`）：`coap`（明文）**不可能携带凭据**，出现在 `require_auth` 里直接启动失败 `{error, {require_auth_unsupported, coap}}`；`coaps` 要求认证时，**所有** enabled listener 必须都是 DTLS，否则 `{error, {require_auth_needs_dtls, coaps}}`。想强制认证就只开 coaps、并把 `coaps` 放进 `broker_security.require_auth`。
-- **PSK 或证书/mTLS 二选一（按配置自动分叉，S11-D）**：`broker_security.tls` 配了服务器证书（`enabled => true` + `certfile` + `keyfile`）时 `coaps` 走 cert/mTLS——复用与 MQTT/WSS **同一份**证书与 CA，客户端证书 subject CN 作为 username 查 `users` 表（`principal = CN`、`tenant = tenant_id(CN)`），`verify_peer` + `fail_if_no_peer_cert` 控制是否强制 mTLS；否则（`tls` 未启用 / 无证书）走现有 PSK。`broker_security.coaps.credential_mode => auto | psk | cert`（默认 `auto`）可显式钉死模式——例如 MQTT 开 TLS 但想 `coaps` 留 PSK 就设 `psk`。`verify_none` 为加密-only（无客户端身份、`principal = undefined`、ACL 无法拒绝，与明文 UDP 同口径）。**不默认自签**：生产走既有 CA 链。OSCORE、CoAP over TCP/WebSocket **仍不做**（ADR-031 非目标；OSCORE 单列后续 spec，见 `docs/security.md` §12.6）。
+- **PSK 或证书/mTLS 二选一（按配置自动分叉，S11-D）**：`broker_security.tls` 配了服务器证书（`enabled => true` + `certfile` + `keyfile`）时 `coaps` 走 cert/mTLS——复用与 MQTT/WSS **同一份**证书与 CA，客户端证书 subject CN 作为 username 查 `users` 表（`principal = CN`、`tenant = tenant_id(CN)`），`verify_peer` + `fail_if_no_peer_cert` 控制是否强制 mTLS；否则（`tls` 未启用 / 无证书）走现有 PSK。`broker_security.coaps.credential_mode => auto | psk | cert`（默认 `auto`）可显式钉死模式——例如 MQTT 开 TLS 但想 `coaps` 留 PSK 就设 `psk`。`verify_none` 为加密-only（无客户端身份、`principal = undefined`、ACL 无法拒绝，与明文 UDP 同口径）。**不默认自签**：生产走既有 CA 链。CoAP over TCP/WebSocket **仍不做**（ADR-031 非目标）。
+- **OSCORE 是独立的安全姿态（S11-E，RFC 8613）**：每条 listener spec 加 `oscore => disabled | optional | required`（**默认 `disabled`**）——`disabled` 的监听器对带 OSCORE option（9，关键选项）的报文回 **4.02**（不假装能忽略它）；`optional` 同时接受保护与明文；`required` **拒绝一切未保护的报文**（含 `/.well-known/core`，回 4.01）。与 DTLS **正交**：`transport => udp` + `oscore => required` 是「纯应用层保护」，`transport => dtls` + `oscore => required` 是「DTLS 先握手、OSCORE 再端到端」两层。一旦有 listener 是 `optional | required`，app 启动时会先起**一个** `coap_oscore_store`（单进程，持有全部上下文与重放窗口、负责 fsync）。
+- **重放窗口是唯一持久状态**：接收方向的窗口写在 `<data_dir>/oscore/<user>.<kid>.window`（默认 `data/oscore/`）。**删掉这个文件 = 该上下文的窗口清零 = 旧 PIV 在重启后可能被重放**；窗口文件损坏则**上下文不可用**（fail-closed，回 4.01，不会当新窗口放行）。**nonce 唯一性 ⇔ 同一 `(kid, PIV)` 至多被接受一次；崩溃最多丢 `oscore_flush_advances - 1` 次前进**——默认 64，即崩溃前最多 63 个已接受 PIV 可能重放；要一条都不丢就设 `oscore_flush_advances => 1`（每请求一次 fsync，吞吐降到约 390 req/s，见容量报告）。`oscore_replay_mode => memory` **重启后任一旧 PIV 可被重放，默认不选**（只有 `durable` 写盘）。
+- **轮换 `master_secret`**：换钥需要客户端与服务端**同步**换成新的 `master_secret`/`master_salt`/`local_id`/`peer_id`，并删掉该用户旧的窗口文件（否则旧窗口对不上新上下文）。**没有**在线轮换 API、没有 KMS 集成；`master_secret` 泄露时应视为该 `(id_context, peer_id)` 下的历史流量全部失守，换钥后旧密文不再可解（因为 nonce 由 PIV 派生，换钥不重放 PIV）。
+- **错误应答一律明文、不带 OSCORE option**（RFC 8613 §6）：4.02（option 9 不被 `disabled` 监听器理解 / 非规范内部报文 / 关键选项无法处理）、4.01（未知上下文 / 解密失败 / 内部带 OSCORE option / 重放 / 上下文不可用 / 主体不在 `users` / `required` 下收到明文）、5.03（主体 ACL 拒绝）全部**不加密**——失败应答不能依赖一个调用方可能已经丢失的上下文。排查时看到「带 OSCORE 的请求回了一个明文 4.01」是**预期行为**，不是配置错误。
+- **v1 不叠加 OSCORE 与 Observe / Block-wise**：**OSCORE + Observe/Block-wise v1 不叠加；`required` 部署没有通知能力，大于单数据报的表示无法分块读取**。Inner Observe 被忽略（响应不带 Observe，不注册），Inner Block1/Block2 回 4.02，Outer Block1/Block2 与 Size1/Size2 透传/忽略，Proxy-* 回 4.02。需要推送或大表示读回的部署，请把 `Observe`/`Block2` 放在**明文 / DTLS** listener 上做（那些 listener 不受本条限制），而不是 `required` 的纯 OSCORE 端口。group OSCORE、附录 B.1.2 Echo、OSCORE over TCP、AES-CCM 以外的 COSE 算法均不做。
 - **Block1 与 Block2 均已支持（2026-11-20 更新）**：请求方向按 RFC 7959 分块重组（流键优先 `Request-Tag`、缺省 token；`2.31` 回**收到的**块号）。**响应方向支持 Block2 分块**：GET 带 `block2:{Num,_,ReqSize}` 时按客户端请求的块大小切片回送，末块 `More=false`；块大小完全由客户端 `ReqSize` 决定。**不带 `block2` 的 GET 行为不变**——整条响应一个数据报发出，此时真实客户端（libcoap v4.3.5，默认接收 PDU 1500 B）仍会丢弃超过约 1.1 KB 的响应（`coap_pdu_resize: pdu too big`），这是**非分块客户端的**限制，不是服务端上限：`max_message_bytes`（65535）也不是。**要想读回 >1.1 KB 的 retained 表示，请让客户端带 `block2` 选项**。**仍不做**：跨块响应缓存/重传（每块是当前 retained 状态的自包含投影）、Observe 通知的分块推送（通知仍是单数据报）。Block1 实测证据见 `test/protocol-compatibility/s11c/libcoap/`；Block2 见 `apps/broker_proto_coap/test/coap_block2_SUITE.erl`。
 - **串行握手是硬约束，不是可调旋钮**：PSK identity 只能被同步 `user_lookup_fun` 观察到，并发握手会串身份，因此 DTLS acceptor **单进程串行**跑 `accept → handshake → drain identity → offer → controlling_process → 移交`。代价是**握手速率约 41 次/秒**（p50 ~22 ms）——**冷启动时大批设备必须错峰上线**（见下「排查」与容量报告）。
 - **会话有界**：DTLS 会话表（`{IP,Port}` → socket）与每主体计数（`principal`/`tenant` → 会话数）都是**硬上限**（`max_dtls_sessions` / `dtls_max_sessions_per_principal`），超限拒绝新会话而非驱逐；关闭即释放（`terminate` 先关 listen socket 再关每条 peer）。九张运行期表里，随 peer 存活而存在的那**六张**（`peers`/`socks`/`idents`/`principal_sessions`/`observes`/`pending`）在关闭后归零（`dtls_close_cleans_up` 断言），其余三张（`dedup`/`endpoints`/`block1`）由 1 s tick 清扫。
@@ -555,14 +585,17 @@ const pc = new RTCPeerConnection({
 
 **防火墙**：只开 UDP。明文 5683 与 coaps 5684 按需放行；`ss -lunp | grep 5683` / `grep 5684` 确认在听。coaps 的握手与重传走同一 UDP 端口。
 
-**指标**：CoAP 不写专属指标（ADR-016 冻结键集），只 inc 既有 `bytes_in` / `frame_decode_errors` / `protocol_errors`；DTLS 握手超时、会话上限拒绝目前**没有独立计数**——排查主要看进程存活与 `logger`。容量/握手延迟以 `docs/benchmarks/2026-11-16-s11c-dtls-capacity.md` 为准（握手 41/s、RTT p50 347µs / p95 447µs、稳态 ~4.4k req/s 零错误、DTLS ≈ 明文 1.8×）。
+**指标**：CoAP 不写专属指标（ADR-016 冻结键集），只 inc 既有 `bytes_in` / `frame_decode_errors` / `protocol_errors`；DTLS 握手超时、会话上限拒绝、**OSCORE 解密失败/重放拒绝**目前**都没有独立计数**——排查主要看进程存活与 `logger`。容量/延迟以 `docs/benchmarks/2026-11-16-s11c-dtls-capacity.md`（DTLS：握手 41/s、RTT p50 347µs / p95 447µs、稳态 ~4.4k req/s 零错误、DTLS ≈ 明文 1.8×）与 `docs/benchmarks/2026-12-02-s11e-oscore-capacity.md`（OSCORE：RTT ≈ 明文 2.3×、单 listener ~1.9k req/s 见顶、`flush_advances=1` ≈ 390 req/s）为准。
 
 **排查**：
 - 客户端连不上先确认是 **UDP** 且端口对得上（5683 明文 / 5684 coaps）；TCP 连必然超时。coaps 握手失败先查 identity 是否在 `users` 表、realm 是否与客户端一致。
 - **冷启动大批设备同时上线，只有少数握手成功**：这是串行握手 ~41/s 的硬上界 + DTLS 客户端重传退避（1/3/7/15 s）叠加的表现，**不是故障**。让客户端错峰（≥150 ms）上线即可全成功；容量报告 §3.5 有对照数据。
 - `require_auth` 配了 `coap`（明文）导致 app 拒绝启动：把 `coap` 从 `require_auth` 移除，或改用只开 coaps 的方向。
 - DTLS 握手后立刻断、且日志有移交相关错误：检查 `dtls_handshake_timeout_ms`（默认 2000）是否够客户端完成；`{active,N}` 只能在移交后 arm，非 owner 调用返回 `ok` 但会静默错投（内部约束，一般无需运维介入）。
-- 压测吞吐数字异常低：确认已把 `max_requests_per_second` 抬高（默认 100），否则请求在第 100 个处被静默拒绝。
+- **OSCORE 请求全回 4.01**：先查两端 `master_secret`/`master_salt`/`id_context` 是否完全一致，再查 **`local_id`/`peer_id` 是否配反**（客户端两者与服务端互换）——这是最常见的原因。若只有某个用户失败，查它的窗口文件 `<data_dir>/oscore/<user>.<kid>.window` 是否损坏（损坏即 fail-closed）；删掉它等于把该用户窗口清零（旧 PIV 可能重放）。
+- **OSCORE 请求回 4.02**：该 listener 的 `oscore => disabled`（默认），收到带 option 9 的报文一律 4.02——要么把该 listener 改成 `optional`/`required`，要么让客户端别发 OSCORE。若 4.02 来自「关键选项无法处理」，检查客户端是否发了 Proxy-* / Inner Block 之类 v1 不支持的选项。
+- **`required` 的端口收不到通知、读不回大表示**：这是 v1 已知功能缺口（OSCORE + Observe/Block-wise 不叠加），不是故障。需要推送或大表示请改用带 Observe/Block2 的明文或 DTLS listener。
+- 压测吞吐数字异常低：确认已把 `max_requests_per_second` 抬高（默认 100），否则请求在第 100 个处被静默拒绝。OSCORE 单 listener 约 1.9k req/s 见顶（单进程串行 + 单 store 进程），`oscore_flush_advances=1` 约 390 req/s，均属预期。
 
 ---
 
@@ -1116,6 +1149,7 @@ whereis(ssl_dist_sup).                %% 是个 pid
 - 容量估算以「持久化 msg/s × 消息大小 ÷ 副本因子 × 安全系数」为起点，必须用目标硬件复测，不要直接外推本机数字。
 - **WebRTC 信令与 ICE 的容量基准**（不落盘路径，与上面持久化口径不可直接比较）：`docs/benchmarks/2026-11-14-s10-capacity.md`，复跑 `test/protocol-compatibility/s10/bench/run_bench.sh`（自带内存守卫与断点续跑，只绑回环临时端口）。快速结论：信令 32 连接并发 1498.7/s（p50 1.6 ms）、ICE allocation 顺序 p50 893 µs、relay 中继约 5.2k datagrams/s。**信令与 ICE 都不写 WAL**，它们的容量不受磁盘 fsync 约束，受 CPU/调度与 socket 缓冲约束；relay 在无上层流控的突发下会丢包（实测送达率 0.77），容量规划必须留余量。
 - **CoAP / coaps（DTLS-PSK）的容量基准**：`docs/benchmarks/2026-11-16-s11c-dtls-capacity.md`，复跑 `test/protocol-compatibility/s11c/bench/run_bench.sh`（只绑回环临时端口，会覆写 `results/dtls_capacity.json`，跑完 `git checkout --` 还原）。快速结论：**握手串行约 41/s**（p50 ~22 ms，冷启动大批设备须错峰 ≥150 ms）、**DTLS 单次往返 ≈ 明文 1.8×**、稳态单 listener **约 4.4k req/s 零错误**（单进程瓶颈）、冷启动风暴 32 并发仅 5 成功 vs 错峰 32/32。吞吐须「先顺序建会话、再并发打请求」，与持久化口径不可直接比较。
+- **OSCORE 的容量基准**：`docs/benchmarks/2026-12-02-s11e-oscore-capacity.md`，复跑 `test/protocol-compatibility/s11e/bench/run_bench.sh`（同样只绑回环、会覆写 `results/`）。快速结论：**RTT ≈ 明文 2.3×**（p50 430 vs 188 µs）、**单 listener 约 1.9k req/s 见顶**（conc 8→32 不升反降，单进程 + 单 store 进程串行）、**DTLS+OSCORE 叠加 ≈ 2.4k req/s**（代价相加不是相乘）、**`flush_advances=1` 高耐久档 ≈ 390 req/s**（ext4/NVMe 上约 1.9 ms/次 fsync，是默认档的约 23%）。成分：解保护 + 两次 store 同步调用 + 回包保护。
 
 ### 9.1 节点级连接上限（`max_connections`，S12-B / ADR-032 D7）
 
@@ -1173,5 +1207,8 @@ broker_admission:snapshot().
 | 管理 API 401 | `broker_admin.token` | 未带 Bearer 或 token 不符 |
 | CoAP 连不上 | `ss -lunp \| grep 5683` / `5684` | 用 TCP 连、或 `enabled => false` / `listeners => []` 未开 |
 | coaps 握手失败 | `users` 表、`broker_security.coaps.realm` | identity 不在表、口令错、realm 与客户端不一致 |
+| OSCORE 全回 4.01 | 两端 `master_secret`/`master_salt`/`id_context`、**`local_id`/`peer_id` 是否配反**（客户端互换）、窗口文件是否损坏 | 密钥不一致、sender id 配反（最常见）、窗口文件损坏导致 fail-closed |
+| OSCORE 回 4.02 | 该 listener 的 `oscore => disabled`（默认），或客户端发了 v1 不支持的选项（Proxy-* / Inner Block） | 把 listener 改 `optional`/`required`，或让客户端别发 OSCORE/该选项 |
+| OSCORE 端口无通知 / 读不回大表示 | `oscore => required` 的 listener | v1 不叠加 OSCORE+Observe/Block-wise，属已知缺口；改用明文/DTLS listener |
+| CoAP 压测吞吐异常低 | `max_requests_per_second`、`oscore_flush_advances` | 默认 100/端点未抬高；OSCORE 单 listener ~1.9k req/s 见顶、`flush=1` ~390 req/s 属预期 |
 | 冷启动大批 DTLS 设备仅少数连上 | 容量报告 §3.5 | 串行握手 ~41/s 上界 + 客户端重传退避；错峰 ≥150 ms |
-| CoAP 压测吞吐异常低 | `max_requests_per_second` | 默认 100/端点，未抬高则第 100 个请求起被静默拒绝 |
