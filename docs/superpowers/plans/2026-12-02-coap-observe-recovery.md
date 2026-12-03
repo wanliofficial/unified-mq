@@ -679,7 +679,7 @@ git commit -m "test(coap): cross-node Observe failover evidence"
 
 ## Task 10: 双栈键 + 文档同步 + 全量门禁
 
-- [ ] **Step 1: 文档同步**（照 spec §10 表）
+- [x] **Step 1: 文档同步**（照 spec §10 表）
 
 `docs/adr/038`（新 ADR，解冻 + D1–D7 + at-most-once 合约 + LB 假设）；
 `docs/adr/031` 指链；`docs/protocol-compatibility.md` §4.24 Observe 行 + 去掉「无跨
@@ -687,7 +687,7 @@ git commit -m "test(coap): cross-node Observe failover evidence"
 `docs/roadmap.md` S11 子阶段表加 S11-F；`docs/todo.md` P3 标已交付；
 `progress.md` / `README.md`。
 
-- [ ] **Step 2: 全量门禁**
+- [x] **Step 2: 全量门禁**
 
 ```bash
 rebar3 ct && rebar3 dialyzer && rebar3 xref && rebar3 release
@@ -695,12 +695,29 @@ git checkout rebar.lock 2>/dev/null || true
 ```
 Expected: 全绿、0 新增 dialyzer、xref 不变、release 成功。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add -A docs && git add apps/
 git commit -m "feat(coap): cross-node Observe recovery (S11-F) + docs"
 ```
+
+### Task 10 as-built（2026-12-02）
+
+- **文档**：新建 `docs/adr/038-coap-observe-recovery.md`（解冻 P3、D1–D8、at-most-once
+  合约、LB 假设、principal/`pending` 边界、`#{}`-pattern bug 教训、落地证据）；ADR-031
+  追加「落地记录：S11-F」+ D2 非目标处指链；`docs/protocol-compatibility.md` 新增
+  §4.24.12 并把 §4.24.4「Observe 没有跨节点 / 崩溃恢复」改为已交付指针；
+  `docs/security.md` 新增 §12.6.2；`docs/roadmap.md` S11 表加 S11-F 行 + §13.4 签认 +
+  状态口径更新；`docs/todo.md` P3 标 S11-F 已交付；`progress.md` / `README.md` 追加 S11-F。
+- **D1 双栈键**：`observe_key/4` 已在 Phase 1 落地；principal 键关系的「只持久化、不自动
+  重 attach」作为诚实边界写进 ADR-038（非缺陷）。
+- **全量门禁实跑**：`rebar3 ct` **2389/2389** 全绿（S11-E 基线 2370 + Phase 1/2）；
+  `rebar3 dialyzer` **1 条 pre-existing**（仅 `pulsar_conn.erl:238`；扫出并修掉
+  `coap_listener:observe_ra_all/0` 的一处不可达子句——`coap_observe_ra:all/0` 规格是
+  `map()`，`_ -> #{}` 死代码）；`rebar3 xref` **431** 条全 unused-export（S11-E 413 +
+  新模块 18，无 undefined/unreachable）；`rebar3 release` 装配成功（`unified_mq-0.1.0`）。
+- **提交**：见本分支 Task 10 提交（docs + `coap_listener` 不可达子句修复）。
 
 ---
 

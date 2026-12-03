@@ -467,6 +467,18 @@ S11-E 交付了 CoAP over OSCORE：AEAD 端到端保护（AES-CCM-16-64-128，RF
 
 **容量与实测**：RTT p50 ≈ 明文 2.3×（+242 µs）、并发吞吐在单 listener 上约 1.9k req/s 见顶（瓶颈是单进程串行 + 单 `coap_oscore_store`，不是 AEAD）；`flush_advances = 1` 高耐久档 ≈ 390 req/s（约 1.9 ms/次 fsync）。数字全部来自本机实测，见 [`docs/benchmarks/2026-12-02-s11e-oscore-capacity.md`](benchmarks/2026-12-02-s11e-oscore-capacity.md)。
 
+### 12.6.2 S11-F CoAP Observe 跨节点与崩溃恢复的安全/边界（2026-12-02 立）
+
+S11-F 让 Observe 关系 survive 崩溃/重启并跨节点故障转移，扩展了一条**既有**的持久面与节点间复制面。它**不改变**协议侧的身份/ACL 语义（判定仍在前端、恢复出的关系不携带也不提升 `principal`/`tenant`），但有几条必须如实留痕的边界：
+
+1. **跨故障间隙是 at-most-once，不是 exactly-once**：`pending`（未确认 CON 重传表）**不持久、不复制**，恢复/故障转移后丢弃。故障间隙内在途的一条通知**可能丢失**；恢复后**不补发、不重复、不回退序列**。不要把 Observe 通知当业务级可靠投递（要可靠走 MQTT QoS 1/2 或内核 cursor 重放）。
+2. **principal 键关系不自动重 attach**：DTLS/OSCORE 关系的持久键是 `{principal, P}`，Phase 1 **只持久化记录、不重建 transport**（会话密钥/握手状态不在 registry 里）。这意味着重启后 principal 关系不会自己复活，客户端必须重连并重新 `Observe=0`。端点键（明文 UDP）才可完整重建，但见第 3 条。
+3. **明文端点键依赖 LB 的源保持 + 重钉**：`{endpoint, {IP,Port,Token}}` 在跨节点后仍指向正确客户端，前提是 LB 保留客户端源 `IP:port` 并把同一流重钉到新节点（理想 floating VIP）。**本实现不做 LB、不做客户端重定向**；LB 不满足源保持时，恢复出的关系会指向错误端点——这是部署形态问题，不是实现缺陷。DTLS/OSCORE 走 principal 键，不受此条约束（但受第 2 条约束）。
+4. **注册表复制走既有 ra / 节点间信任面**：`coap_observe_ra` 复用 `broker_cluster_meta` 的 ra 系统与 `<data_dir>/ra`。它的信任边界与 §12.7 第 1 条相同——**节点间 RPC 没有应用层鉴权，信任边界是 Erlang distribution**（开 `broker_cluster.dist_tls` 可加密/双向准入，见 §12.7 第 5 条）。能连上 distribution 的节点可写注册表；开启跨节点复制前请确认 distribution 端口只在受信网络可达。
+5. **恢复只恢复「关系」，不恢复「已发生但未送达的通知」**：`checkpointed_seq` 是恢复起点，客户端对 `seq <= 已见` 的通知本就丢弃（RFC 7641 §4.4），所以重启从检查点续号是安全的；两次检查点之间（默认 ≤ 64 次通知或 ≤ 1000 ms）的丢失属第 1 条。**没有**跨节点共享 `pending`、没有集群级通知去重。
+
+**仍未关闭/不适用**：本阶段不做 exactly-once 通知、不做 `pending` 持久化、不做 principal transport 重建、不做 LB；这些是契约边界而非缺陷，决策见 [`ADR-038`](adr/038-coap-observe-recovery.md)。
+
 ### 12.7 S12-D 跨节点投递的安全边界（2026-11-19 立）
 
 S12-D（ADR-034）多加了一类**节点间**调用：非 owner 上的 publish/read/subscribe 经 `rpc:call` 交给 owner。它**不改变任何协议侧的身份/ACL 语义**（判定仍在前端、转发不携带也不提升 `principal`/`tenant`），但确实扩大了一条**既有**的信任面，因此单独留痕：

@@ -174,7 +174,7 @@ ADR-030 §D1 把 CoAP 定为 S11 唯一进入实现评审的协议。`s11-coap.m
    - 为什么：这不是实现偏差，是**分期**——ACL 需要一个可识别的主体，而主体要等 S11-C 的 DTLS 客户端身份（D5）。把用例名和文档口径改成现状，好过留一条永远绿的假用例。
    - 留痕：`coap_listener_SUITE` 的 `observe_plain_udp_principal_is_allowed`、`observe_bounded_table_refuses`；`coap_app_SUITE` 的 `require_auth_for_coap_is_refused` / `require_auth_for_coaps_is_refused`；§4.24.4、§4.24.7、`docs/security.md` §12.5 第 5 条。
 
-- **对照结论**：D2（Observe 归订阅层、adapter 不写第二套内核）、D3（CON 通知是 datagram 级重传、NON 至多一次、**都不提供恰好一次**）、D4（filter 即 destination）在 S11-B 成立；D6（metrics 不扩容、有界簿记）从三张表扩到五张表但姿态不变。**D5（DTLS）与跨节点/崩溃恢复仍不在本期**，D7 的 Block2 也未做。**冻结文本未改**，本节只追加落地事实。
+- **对照结论**：D2（Observe 归订阅层、adapter 不写第二套内核）、D3（CON 通知是 datagram 级重传、NON 至多一次、**都不提供恰好一次**）、D4（filter 即 destination）在 S11-B 成立；D6（metrics 不扩容、有界簿记）从三张表扩到五张表但姿态不变。**D5（DTLS）与跨节点/崩溃恢复仍不在本期**，D7 的 Block2 也未做。**冻结文本未改**，本节只追加落地事实。 **（2026-12-02 更新：跨节点与崩溃恢复已由 S11-F 交付，见文末「落地记录：S11-F」与 [ADR-038](038-coap-observe-recovery.md)。）**
 
 ### S11-C 首个安全交付（2026-11-16）
 
@@ -283,3 +283,28 @@ S11-C / S11-D 把 OSCORE（RFC 8613）冻结为「紧随其后的独立 spec」�
 - **仍不做**：OSCORE 与 Observe / Block-wise 叠加、组 OSCORE、附录 B.1.2 Echo 恢复、
   OSCORE over TCP。`required` 部署因此没有通知能力，大于单数据报的表示无法分块读取。
 - 本节只追加落地事实，**冻结文本未改**。
+
+### 落地记录：S11-F Observe 跨节点与崩溃恢复（2026-12-02）
+
+S11-B 把「Observe 跨节点 / 崩溃恢复」冻结为非目标（关系表与 `pending` 都在进程内存，
+重启即空）。S11-F 推翻该非目标，**拆两阶段**交付，冻结文本（D1–D7）未改，本节只追加事实：
+
+- **Phase 1（单节点崩溃/重启恢复）**：durable 节点本地 store（`coap_observe_store`，整表
+  temp/fsync/rename）+ listener 启动 `reload_observes/1` 重 attach（`persist=true` 订阅 +
+  从 `checkpointed_seq` 续号）+ seq 摊销检查点。出厂 `observe_store_mode => memory`，
+  单节点行为逐字节不变。
+- **Phase 2（跨节点故障转移）**：`coap_observe_registry` 纯核心 + `coap_observe_ra` facade +
+  `coap_observe_ra_machine`（ra 组 `coap_observe` + 本地 ETS 镜像；读走镜像、写走
+  `ra:process_command({?SERVER, node()}, ...)`）；listener 的 `store_put/store_delete` 在
+  facade 运行时**同时**镜像进 ra，`reload_observes` 启动时**并集**本地 store 与 ra 镜像
+  （本地胜）。supervisor 仅当 `broker_cluster, members` 长度 > 1 才起 facade（`transient`），
+  单节点子进程列表不变。
+- **D2（Observe 归订阅层）继续成立**：注册表只解决「关系在哪、怎么找回」，通知热路径
+  仍是内存 map + socket，**没有第二套消息内核**、没有 `pg2` 扇出。
+- **D3（不是 QoS 1）继续成立，并扩展为跨故障间隙的 at-most-once**：`pending` **不持久**
+  （D5），恢复后不补发、不重复、不回退序列。
+- **边界**：principal 键（DTLS/OSCORE）关系 Phase 1 只持久化、**不自动重 attach**（transport
+  无法确定性重建）；明文端点键的跨节点稳定依赖**源保持 + 重钉** LB（D7）。
+- 决策与代价见 [`ADR-038`](038-coap-observe-recovery.md)；协议面与限制见
+  [`docs/protocol-compatibility.md`](../protocol-compatibility.md) §4.24.12；安全面见
+  [`docs/security.md`](../security.md) §12.6。

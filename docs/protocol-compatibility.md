@@ -2028,7 +2028,7 @@ S10-D D.3 对信令面与 ICE 面做了一轮「先探测真实行为、再冻�
 ### 4.24.4 已声明的限制 / 边界
 
 - ~~无 DTLS~~：**已由 S11-C 交付**（§4.24.8）。明文 UDP listener 上 `principal` 仍恒 `undefined`、ACL 只在 `acl => allow` 下有意义；要身份与 ACL 生效必须用 `transport => dtls` 的 listener（`coaps`）。**DTLS 本身仍无**：OSCORE、会话票据与会话恢复、一个 listener 多 realm（证书 / mTLS **已由 S11-D 交付**，见 §4.24.10）。
-- **Observe 没有跨节点 / 崩溃恢复**（S11-B）：观察关系表 `observes` 与未确认通知表 `pending` 都在 `coap_listener` 进程内存里，listener 重启即空；对端**不会**收到错误，只会在 `Max-Age` 内收不到通知，需自己重新 `Observe=0`。跨节点（多节点部署下客户端被负载均衡到另一节点）同理。
+- ~~**Observe 没有跨节点 / 崩溃恢复**（S11-B）~~：~~观察关系表 `observes` 与未确认通知表 `pending` 都在 `coap_listener` 进程内存里，listener 重启即空；对端**不会**收到错误，只会在 `Max-Age` 内收不到通知，需自己重新 `Observe=0`。跨节点（多节点部署下客户端被负载均衡到另一节点）同理。~~ **2026-12-02 S11-F 已交付**（§4.24.12）：这曾是 S11-B 的真实上限，现已由 durable registry + ra 复制 + 启动重 attach 关闭；`pending` 仍不持久（跨故障间隙 at-most-once，见 §4.24.12）。
 - **通知不是 QoS 1**（S11-B，ADR-031 §D3）：CON 通知只有 **datagram 级**重传（`ACK_TIMEOUT` × `MAX_RETX`，默认 2000 ms × 3），NON 通知**至多一次**。不落盘、不在内核重投、不跨重启、不提供「恰好一次」。要业务级可靠投递请走 MQTT QoS 1/2 前端或内核 cursor 重放，不要指望 Observe 通知。
 - **Block2 服务端分块（2026-11-20 落地）**：服务端**支持 Block2 分块响应**（RFC 7959 §3）——GET 带 `block2:{Num,_,ReqSize}` 时按客户端请求的块大小切片回送，末块 `More=false`，不带该选项则整条一个数据报（**零回归**，非分块客户端无感知）。块大小完全由客户端 `ReqSize` 决定，故 >1.1 KB 的 retained 表示现在**能写也能分块读回**。仍**不做**的是：跨块响应缓存/重传（每块是当前 retained 状态的自包含投影，无 per-transfer 表）、**Observe 通知的分块推送**（`coap_observe:notify_message/4` 仍单数据报，>1.1 KB 的通知受单报文约束；后续通知的块大小由客户端另发 GET+block2 协商）。见 `docs/superpowers/specs/2026-11-20-coap-server-block2-design.md`。
 - **Block-wise 的实测口径**（ADR-031 §D7 的答复）：Block1 已与 **libcoap v4.3.5 互通**，且按 RFC 7959 修正了 `2.31` 的块号语义、按 RFC 9175 用 `Request-Tag` 建流（§4.24.9），**不再是 draft-18 的旧语义**。~~Block2 **未实现**，是上面那条真实上限。~~ **2026-11-20 已交付服务端 Block2 分块响应**（见上一条），原来的「约 1 KB 响应上限」对带 `block2` 选项的 GET 不再成立；Block1 证据在 `test/protocol-compatibility/s11c/libcoap/`，Block2 证据在 `apps/broker_proto_coap/test/coap_block2_SUITE.erl`（5 例，真实 UDP）。
@@ -2172,6 +2172,30 @@ ADR-031 §D7 把「与 libcoap 的分块往返」留给真实第三方证据裁�
 **容量与「代价落在哪里」**：OSCORE 把明文往返从 ~188 µs 抬到 ~430 µs（+242 µs），并发吞吐约为明文的 1/3；叠加在 DTLS 之上再加 ~166 µs（`2026-12-02-s11e-oscore-capacity.md`）。瓶颈是**单进程串行**（listener + store 两次同步调用），不是 AEAD；conc 8→32 吞吐不升反降。测量本身抓到一个真实缺陷（`advances` 累计不归零，致第 64 个请求之后每请求 fsync），已修复并加回归（见容量报告 §4）。
 
 **非目标（含行为，不只是文字）**：**OSCORE + Observe/Block-wise v1 不叠加；`required` 部署没有通知能力，大于单数据报的表示无法分块读取**（Inner Observe 按 elective 规则忽略、Inner Block1/Block2 回 4.02、Outer Block1/Block2 与 Size1/Size2 透传/忽略、Proxy-* 回 4.02）；group OSCORE、附录 B.1.2 Echo 恢复、OSCORE over TCP、AES-CCM 以外的 COSE 算法均不做。`oscore_replay_mode => memory` 重启后任一旧 PIV 可被重放，默认不选；nonce 唯一性 ⇔ 同一 `(kid, PIV)` 至多被接受一次，崩溃最多丢 `oscore_flush_advances - 1` 次前进（默认 64 即最多 63 个已接受 PIV 可能重放，要一条不丢就设 1）。这些在 `docs/security.md` §12.6.1 逐条留痕。
+
+### 4.24.12 S11-F 追加（2026-12-02）：Observe 跨节点与崩溃恢复（RFC 7641）
+
+**是什么**：S11-B 把 Observe 映射到订阅层，但观察关系表在 `coap_listener` 进程内存里，listener 重启即空、跨节点不可见（S11-B 收口时如实冻结为非目标）。S11-F 关闭它，**拆两阶段**：**Phase 1 = 单节点崩溃/重启恢复**（节点本地 durable store + 启动重 attach），**Phase 2 = 跨节点故障转移**（ra 复制注册表 + 本地 ETS 镜像 + 并集重载）。出厂默认不变：`observe_store_mode => memory`（不起 store 进程），`broker_cluster, members` 单节点（不起 ra facade），**逐字节零回归**。
+
+| 项 | 行为 |
+|---|---|
+| 持久键（D1） | `Key = {key_kind, key}`：有 binary `principal`（DTLS/OSCORE）用 `{principal, P}`；否则 `{endpoint, {IP,Port,Token}}`（明文 UDP）。运行时热路径仍按 `{IP,Port,Token}` 索引，持久键只用于 registry 寻址 |
+| 节点本地 store（Phase 1） | `coap_observe_store`：整表 temp/fsync/rename 到 `<data_dir>/observe/observes.ber`，每次 `put/3` 落盘（不只 `terminate/2`，真 crash 不会跑 terminate）；读不出的文件降级为空而非拒启。`memory` 模式只持内存 |
+| ra 注册表（Phase 2，D2） | `coap_observe_registry`（纯核心）+ `coap_observe_ra`（facade，ctl 名 `coap_observe_ra_ctl`）+ `coap_observe_ra_machine`（`ra_machine`）。ra 组 `coap_observe`、server id `{coap_observe_ra, Node}`，与 `broker_cluster_meta` 共用 `<data_dir>/ra`；`register`/`deregister`/`checkpoint` 是 ra Op，**读全走本地 ETS 镜像** `coap_observe_ra_mirror`（ADR-010，数据路径不碰 ra） |
+| 写路径 | `ra:process_command({?SERVER, node()}, Op, Timeout)`——**不能**用 `{local, ServerId}`（ra 不接受）。这是唯一共识往返，只在低频事件发生 |
+| 重 attach（Phase 1+2） | `reload_observes/1` = `maps:merge(ra_all(), local_all())`（本地键冲突时本地胜），逐条 `reload_one/6`：`broker_subscription:subscribe(<<"coap">>, Filter, 0, Tenant)` 拿回同一 SubRef（`persist=true`，D4）+ `attach/3` 幂等 + 从 `checkpointed_seq` 续号 |
+| seq 检查点（D6） | 每 `observe_seq_checkpoint_advances`（默认 64）次通知**或** `observe_seq_checkpoint_ms`（默认 1000）取先到者落一次；`= 1` 为每通知一次的高保证档。**只有存在节点本地 store 时才触发**，否则 seq 前进不进镜像/盘 |
+| 诚实合约 | 关系 survive 并恢复；跨故障间隙**at-most-once**（可能丢一条，绝不损坏/乱序/重复/回退序列）；**不是** QoS 1 |
+| `pending`（D5） | **不持久、不复制**；恢复/故障转移后丢弃。代价是间隙内在途通知丢失，正是 at-most-once 的来源 |
+| 故障转移（D7） | 明文 UDP 的 `{IP,Port}` 跨节点稳定**依赖源保持 + 重钉的 LB**（理想 floating VIP）；DTLS/OSCORE 走 principal 键、不依赖此假设。本实现不做 LB、不做客户端重定向 |
+| principal 键边界 | DTLS/OSCORE 关系 Phase 1 **只持久化、不自动重 attach**（transport 无法确定性重建）；客户端重连重新 `Observe=0` 即恢复。如实声明，非缺陷 |
+| 门控 | store 子进程：`observe_persistence=true`（默认）且 `observe_store_mode=durable`（默认 `memory`）；ra facade 子进程：`members` 长度 > 1，`restart => transient`（组起不来不拖垮 `one_for_all`） |
+
+**证据**：CoAP **九套 111 例全绿**——`coap_listener` 25 / `coap_observe` 10 / `coap_observe_store` **6** / `coap_observe_registry` **7** / `coap_observe_dist` **4** / `coap_dtls` 17 / `coap_oscore` 19 / `coap_oscore_listener` 14 / `coap_app` 9。跨节点故障转移用例 `cross_node_failover_continues_observe` 在**两个真实 peer 节点**上跑：A 的真实 listener 观察并通知（`advances=1` → 每次通知检查点进 ra 镜像），停 A、B 起全新 listener（B 本地 store 为空 → 唯一来源是复制镜像），publish 重钉到 B 后继续向**同一客户端 socket** 发通知，`Seq2 > Seq1`、同 token。`coap_observe_dist` 单套件连跑 4/4 稳定。变异：facade 退化为本地 stub → `cross_node_mirror_converges` 红；单节点重载禁用 → `observe_survives_listener_restart` 红。决策与 bug 记录见 [ADR-038](adr/038-coap-observe-recovery.md)；安全面见 [`docs/security.md`](security.md) §12.6。
+
+**踩到并修掉的真 bug**：`reload_observes` 最初写 `case Merged of #{} -> St; _ -> fold`——Erlang 的**空 map 模式 `#{}` 匹配任意 map**，对非空注册表永远命中、fold 成死代码，单节点恢复被静默禁用（`observe_survives_listener_restart` 变红）。改成直接 `lists:foldl`（空 fold 出 `St` 不变）。教训：判空用 `map_size/1`，别用 `#{}` case。
+
+**非目标（不变）**：exactly-once 通知、`pending` 持久化、principal 关系的自动重 attach、Observe 通知分块（S11-E 非目标）、Observe + OSCORE 叠加、group Observe。
 
 ## 4.25 S12-C 追加（2026-11-19）：4 仓 `F-` 裁剪项逐行留痕（R-N8）
 

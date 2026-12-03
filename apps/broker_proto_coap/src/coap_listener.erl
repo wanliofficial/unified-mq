@@ -1684,11 +1684,7 @@ reload_observes(#st{} = St) ->
 observe_ra_all() ->
     try
         case coap_observe_ra:running() of
-            true ->
-                case coap_observe_ra:all() of
-                    M when is_map(M) -> M;
-                    _ -> #{}
-                end;
+            true -> coap_observe_ra:all();
             false -> #{}
         end
     catch
