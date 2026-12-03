@@ -476,52 +476,40 @@ git commit -m "feat(coap): restore Observe relations on listener restart"
 
 ---
 
-## Task 5: seq 摊销检查点
+## Task 5: seq 摊销检查点（as-built）
 
 **Files:**
-- Modify: `apps/broker_proto_coap/src/coap_listener.erl`（dispatch_notifications 的 seq 推进处）
+- Modify: `apps/broker_proto_coap/src/coap_listener.erl`
+- Modify: `apps/broker_proto_coap/src/broker_proto_coap.app.src`（两个阈值默认值）
+- Modify: `apps/broker_proto_coap/test/coap_listener_SUITE.erl`
 
-- [ ] **Step 1: 写失败测试（检查点推进 seq）**
+**设计（as-built，替代原稿的 `maybe_checkpoint/4`）**
+- `#st` 新增 `observe_ckpt = #{} :: map()`，键为关系键 `{IP,Port,Token}`，值为
+  `{AdvancesSinceCheckpoint, LastCheckpointMs}`。该计数**不进关系 map**，因此不会被
+  `reload_observes` 序列化进 store。
+- `config/1` 新增 `observe_seq_checkpoint_advances`（默认 64）、
+  `observe_seq_checkpoint_ms`（默认 1000）；`app.src` 同名 env 默认值。
+- `notify_one/5` 末尾把原来的**无条件** `store_put(...)` 换成 `observe_checkpoint(ObsKey, St1)`。
+- `observe_checkpoint/2`：无 store 时原样返回；否则计数 +1，达 `advances` 阈值
+  **或** 距上次检查点 ≥ `ms` 阈值才 `store_put(observe_key(...), Rel, Store)` 并把窗口
+  复位为 `{0, Now}`，否则只累加计数（`Now - T0` 为单调时钟正增量）。
+  `advances=1` 时每通知必写，阈值 0 退化为 write-through。
+- `forget_ckpt/2`：在 `deregister_observe/4`（两分支）、`sweep_observes/1` 过期分支、
+  `give_up_relationship/2` 关系分支拆除关系时清掉该键窗口。
+- 检查点**只**写已推进的 `seq`（即 `store_put` 当前 `rel_to_record`），不调
+  `coap_observe_registry:checkpoint/4`。检查点之间 durable `checkpointed_seq` 故意滞后于
+  实时 seq；重启从检查点续，客户端丢弃 `seq <= 上一条所见`（at-most-once，永不损坏）。
 
-```erlang
-observe_seq_checkpoints_to_store(Config) ->
-    %% 发 N（=observe_seq_checkpoint_advances）条通知 → store 里 checkpointed_seq
-    %% 已推进；重启后从检查点续（不从头）。
-    ...
-```
-
-- [ ] **Step 2: 跑红**
-
-Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_seq_checkpoints_to_store`
-Expected: FAIL（checkpointed_seq 恒 0）。
-
-- [ ] **Step 3: 实现摊销检查点**
-
-在 `dispatch_notifications` 推进 seq 后计数，达 `observe_seq_checkpoint_advances`
-或距上次 `observe_seq_checkpoint_ms` 时写 store：
-
-```erlang
-%% 每次 seq 前进后：
-St2 = maybe_checkpoint(observe_key(...), NewSeq, NowMs, St),
-```
-
-`maybe_checkpoint/4`：维护 `since_ckpt` 计数 + `last_ckpt_at` 时间戳（存 `#st`），
-到阈值则 `coap_observe_store:put(... coap_observe_registry:checkpoint(Key, NewSeq, Rec, NowMs))`
-并复位计数。阈值取 0 时退化为每条都写（等价 write-through）。
-
-- [ ] **Step 4: 跑绿 + 全 CoAP 套零回归**
-
-Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE,apps/broker_proto_coap/test/coap_observe_SUITE,apps/broker_proto_coap/test/coap_oscore_SUITE`
-Expected: PASS（既有观察/OSCORE 用例零回归）。
-
-- [ ] **Step 5: 提交**
-
-```bash
-git checkout rebar.lock 2>/dev/null || true
-git add apps/broker_proto_coap/src/coap_listener.erl \
-        apps/broker_proto_coap/test/coap_listener_SUITE.erl
-git commit -m "feat(coap): amortised Observe sequence checkpointing"
-```
+**Steps**
+- [x] **Step 1: 测试** — 新增 `observe_checkpoint_is_amortised`（`advances=3`、`ms` 钉大）：
+  两条通知后 store 的 `checkpointed_seq` 仍为 0（首次 register 检查点），第三条推进到 3。
+  同时把 Task 4 的 `observe_survives_listener_restart` 用例钉 `advances=1` 以保证 seq 续发断言
+  确定性，并改用独立 `observe_data` 目录。
+- [x] **Step 2: 环境 save/restore** — `Saved`/`restore_env/1` 增加
+  `observe_seq_checkpoint_advances`、`observe_seq_checkpoint_ms`，防跨套泄漏。
+- [x] **Step 3: 实现** — 见上「设计」。
+- [x] **Step 4: 跑绿** — 全 CoAP 套零回归（见 Task 6 Step 4）。
+- [x] **Step 5: 提交** — `feat(coap): amortised Observe sequence checkpointing`。
 
 ---
 
@@ -529,22 +517,23 @@ git commit -m "feat(coap): amortised Observe sequence checkpointing"
 
 - [ ] **Step 1: 变异 A —— 检查点从不推进**
 
-把 `maybe_checkpoint` 改成永远不写（`St` 原样返回）。
-Run: 崩溃恢复 + checkpoint 两例。
-Expected: `observe_seq_checkpoints_to_store` 红、`observe_survives_listener_restart`
-的「重启后续发」断言红。记录后 `git checkout HEAD -- apps/broker_proto_coap/src/coap_listener.erl`。
+把 `observe_checkpoint/2` 改为永远 `St` 原样返回（不写 store）。
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_checkpoint_is_amortised,observe_survives_listener_restart`
+Expected: `observe_checkpoint_is_amortised` 红（`checkpointed_seq` 恒 0，第三条 = 3 断言失败）；
+`observe_survives_listener_restart` 红（重启后无 checkpointed seq 可续）。
+记录后 `git checkout HEAD -- apps/broker_proto_coap/src/coap_listener.erl`。
 
 - [ ] **Step 2: 变异 B —— boot 不读 store**
 
-把 `reload_observes()` 返回 `#{}`。
-Run: `observe_survives_listener_restart`。
+把 `reload_observes/1` 改为返回 `#st{}` 原样（等价 `#{}` 效果）。
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_survives_listener_restart`
 Expected: 红（重启后观察为空）。还原。
 
 - [ ] **Step 3: 变异 C —— persist 改回 false**
 
-把 `attach(..., observe_persistence(Cfg))` 改 `attach(..., false)`。
-Run: `observe_survives_listener_restart`。
-Expected: 红（订阅不持久，重启后订阅不在，重新 attach 无对象）。还原。
+把 `Persist = observe_persistence() andalso observe_store() =/= undefined` 改 `Persist = false`。
+Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_survives_listener_restart`
+Expected: 红（订阅未持久，重启后订阅不在）。还原。
 
 - [ ] **Step 4: 跑全量门禁（Phase 1 结束）**
 
@@ -574,6 +563,16 @@ git commit -m "docs(coap): Phase 1 (single-node Observe recovery) gate evidence"
 > `dispatch_local` 通知本节点 attach 的 listener。**无需新增跨节点通知路由。**
 
 ## Task 7: 确认 qos0_fanout 路径（spike，不改代码）
+
+> **spike 结论（已核对源码，2026-12-03）**：`broker_subscription:dispatch/2` =
+> `dispatch_local/2` + `maybe_fanout_qos0/1`；fan-out 钩子由 `broker_cluster:install_hooks/0`
+> 仅在 `cross_node_delivery=true` 时装 `persistent_term`（关闭时是精确 no-op，即今日单节点路径）。
+> `broker_cluster:qos0_fanout/1` 对每个其它成员 `rpc:cast(Node, broker_subscription,
+> dispatch_qos0, [Msg])`；`cluster_members/0` 在控制进程未运行时回落 `[node()]`（裸测试节点不外发）。
+> 远端 `dispatch_qos0/1` 用 `broker_router:route/2` 重解析本地订阅后**直接** `dispatch_local/2`
+> （绝不走 `dispatch/2`，故无回声/递归）。**结论**：CoAP Observe 订阅是 QoS0 ⇒ 复用此路径，
+> Phase 2 **不需新增跨节点通知路由**；唯一前置是订阅附件在目标节点存在（session replication，
+> `persist=true` 已启用）+ `cross_node_delivery` 开启。
 
 - [ ] **Step 1: 读路径核对**
 
