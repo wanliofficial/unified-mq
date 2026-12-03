@@ -630,6 +630,31 @@ Expected: PASS。
 git commit -m "feat(coap): replicate the Observe registry via ra"
 ```
 
+### Task 8 as-built（`d521f66` + 集成 `9e74de2`）
+
+ra 路线**已跑通并落地**（不是 cache-mirror）：`coap_observe_ra`（facade）+ `coap_observe_ra_machine`
+（`ra_machine`，`apply/3` 把每次提交镜像进本地 ETS `coap_observe_ra_mirror`）+ 2 节点
+`coap_observe_dist_SUITE`。照 `broker_cluster_meta` 套路：`ensure_ra_system/0`、
+`local_first([{?SERVER,N}||N<-members])`、`ra:start_or_restart_cluster`；写走
+`ra:process_command({?SERVER,node()},Op,Timeout)`，读走本地 ETS 镜像（**不在 ra 热路径**，ADR-008/010）。
+启动时用 `ra:local_query/2` 把已提交状态水合进镜像。
+
+集成（本会话新增，`9e74de2`）：
+- `coap_listener` 的 `store_put/store_delete` 在 facade 运行时**同时**镜像进复制注册表
+  （`observe_ra_put/observe_ra_delete`），否则 no-op —— Phase 1 单节点字节级不变。
+- `reload_observes` 启动时**并集**本地 durable store 与 ra 镜像（`observe_ra_all`，本地键冲突时本地胜），
+  使重启后的监听器能重 attach 对端注册的观察。ra 出错绝不拖垮 boot（`try/_ -> #{}`）。
+- `broker_proto_coap_sup` 仅当 `broker_cluster, members` 长度 > 1（`clustered/0`）才起 facade 子进程，
+  `restart => transient`（组起不来不拖垮 `one_for_all` 前端）。单节点保持原子节点列表不变（`coap_app_SUITE` 仍是一位）。
+
+**踩到并修掉的真 bug**：`reload_observes` 里我最初写 `case Merged of #{} -> St; _ -> fold`。
+Erlang 里**空 map 模式 `#{}` 匹配任意 map**（它只要求「是 map、无必需键」），所以对非空注册表该分支永远命中，
+fold 成了死代码 —— 单节点重启恢复被静默禁用，`observe_survives_listener_restart` 立刻变红
+（`timeout_waiting_for,con,{response,2,5}`）。改成直接 `lists:foldl`（空 map fold 出 `{#{},St}` → `St` 不变），
+语义正确且无该陷阱。**教训：判定 map 空勿用 `case M of #{} ->`，用 `map_size(M) =:= 0`。**
+
+变异证据：facade 退化为 Phase-1 本地 stub → `cross_node_mirror_converges` 红（B 看不到 A 的写）。
+
 ## Task 9: 跨节点故障转移用例（真实 dist + LB 模拟）
 
 **Files:**
