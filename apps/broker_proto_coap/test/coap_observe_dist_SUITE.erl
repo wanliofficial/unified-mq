@@ -24,10 +24,14 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-define(HOST, {127, 0, 0, 1}).
+-define(POLL_BUDGET_MS, 4000).
+
 all() ->
     [cross_node_mirror_converges,
      lone_node_ra_group_round_trips,
-     single_node_store_still_round_trips].
+     single_node_store_still_round_trips,
+     cross_node_failover_continues_observe].
 
 %%%_* Fixtures --------------------------------------------------------------
 
@@ -66,6 +70,14 @@ init_per_testcase(Case, Config) ->
         false ->
             ok
     end,
+    %% The failover case runs a real listener on each peer, so it needs the data
+    %% plane (storage/router/queue/subscription/retain/event/security) up first.
+    case Case of
+        cross_node_failover_continues_observe ->
+            [ok = rpc(N, ?MODULE, start_data_plane, []) || N <- Nodes];
+        _ ->
+            ok
+    end,
     [{peers, Peers}, {nodes, Nodes} | Config].
 
 end_per_testcase(_Case, Config) ->
@@ -73,11 +85,13 @@ end_per_testcase(_Case, Config) ->
     ok.
 
 group_cases() ->
-    [cross_node_mirror_converges, lone_node_ra_group_round_trips].
+    [cross_node_mirror_converges, lone_node_ra_group_round_trips,
+     cross_node_failover_continues_observe].
 
 nodes_per_case(Case) ->
     case Case of
         cross_node_mirror_converges -> 2;
+        cross_node_failover_continues_observe -> 2;
         _ -> 1
     end.
 
@@ -141,6 +155,61 @@ single_node_store_still_round_trips(Config) ->
     ?assertEqual(error,
                  rpc(N, coap_observe_store, lookup, [coap_observe_store, Key])),
     ?assertEqual(#{}, rpc(N, coap_observe_store, all, [coap_observe_store])).
+
+%% Task 9 -- the real failover spine. A client pins an observation to node A; A's
+%% listener then crashes (the LB re-pins the same {IP,Port} to B). B, which only
+%% knows the observation through the REPLICATED ra registry (its local store is
+%% empty), re-attaches on boot and continues notifying the SAME client socket with
+%% a MONOTONIC sequence. This is the cross-node half the mirror-convergence case
+%% does not exercise: the recovered relationship is actually usable end-to-end.
+cross_node_failover_continues_observe(Config) ->
+    [A, B] = ?config(nodes, Config),
+    Port = 15690,
+    Token = <<"failover">>,
+    %% A local store on each peer makes observe_checkpoint actually fire (it is a
+    %% no-op without one), so each notification checkpoint -- and therefore the ra
+    %% mirror -- carries the advanced seq. advances=1 => every notify checkpoints.
+    ok = rpc(A, ?MODULE, set_observe_env, []),
+    ok = rpc(B, ?MODULE, set_observe_env, []),
+    DirA = filename:join([?config(priv_dir, Config), "failover", "a"]),
+    DirB = filename:join([?config(priv_dir, Config), "failover", "b"]),
+    {ok, _} = rpc(A, ?MODULE, start_store, [DirA]),
+    {ok, _} = rpc(B, ?MODULE, start_store, [DirB]),
+    %% 1. A's listener; a fresh client socket observes.
+    L1 = rpc(A, ?MODULE, start_listener, [Port]),
+    S = open(),
+    send(S, Port, request(con, put, 1, [{uri_path, <<"rc">>}], <<"v0">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    send(S, Port, (request(con, get, 2, [{uri_path, <<"rc">>}, {observe, 0}]))
+                   #{token => Token}),
+    First = expect(S, ack, {response, 2, 5}),
+    ?assertEqual(Token, coap_codec:token(First)),
+    ?assertEqual(0, coap_codec:option(observe, First)),
+    %% 2. A notification on A advances + checkpoints the seq into the ra mirror.
+    send(S, Port, request(con, put, 3, [{uri_path, <<"rc">>}], <<"v1">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    Note1 = expect(S, con, {response, 2, 5}),
+    ?assertEqual(Token, coap_codec:token(Note1)),
+    Seq1 = coap_codec:option(observe, Note1),
+    ?assert(Seq1 > 0),
+    send(S, Port, ack_of(Note1)),
+    %% 3. The record has replicated: B's mirror holds exactly one observation.
+    ok = wait_until(fun() -> map_size(rpc(B, coap_observe_ra, all, [])) >= 1 end),
+    %% 4. A's listener dies; the LB re-pins the client to B on the same port.
+    ok = rpc(A, coap_listener, stop, [L1]),
+    L2 = rpc(B, ?MODULE, start_listener, [Port]),
+    %% 5. B reloaded the observation from the replicated registry on boot (its own
+    %% store is empty -- the only source is A's replicated record). A publish now
+    %% CONTINUES the sequence to the same client socket.
+    send(S, Port, request(con, put, 4, [{uri_path, <<"rc">>}], <<"v2">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    Note2 = expect(S, con, {response, 2, 5}),
+    ?assertEqual(Token, coap_codec:token(Note2)),
+    Seq2 = coap_codec:option(observe, Note2),
+    ?assert(Seq2 > Seq1),
+    send(S, Port, ack_of(Note2)),
+    ok = rpc(B, coap_listener, stop, [L2]),
+    close(S).
 
 %%%_* Peers ----------------------------------------------------------------
 
@@ -210,11 +279,118 @@ prepare_peer(DataDir) ->
 %% Start the Phase 1 store for the fallback case, unlinked from the transient
 %% rpc worker that runs this function.
 start_store(Dir) ->
-    {ok, Pid} = coap_observe_store:start_link(#{dir => Dir, mode => memory}),
+    case whereis(coap_observe_store) of
+        undefined ->
+            {ok, Pid} = coap_observe_store:start_link(#{dir => Dir, mode => memory}),
+            unlink(Pid),
+            {ok, Pid};
+        Pid ->
+            {ok, Pid}
+    end.
+
+%% The CoAP front-end's data plane on one peer, no listener: storage, router,
+%% queue, subscription, retain, event and security, with partitions created. The
+%% listener is started separately on the specific peer/port the failover case
+%% needs, so this never opens a socket.
+start_data_plane() ->
+    {ok, RaDir} = application:get_env(broker_cluster, data_dir),
+    DataDir = filename:join(RaDir, "data"),
+    ok = filelib:ensure_dir(filename:join([DataDir, "x"])),
+    _ = [application:load(Ap)
+         || Ap <- [broker_metrics, broker_core, broker_storage, broker_router,
+                   broker_queue, broker_subscription, broker_retain,
+                   broker_event, broker_security]],
+    ok = application:set_env(broker_storage, backend, broker_storage_wal),
+    ok = application:set_env(broker_storage, data_dir, DataDir),
+    ok = application:set_env(broker_storage, wal, #{require_durable_fs => false}),
+    ok = application:set_env(broker_queue, partitions, 2),
+    ok = application:set_env(broker_router, partitions, 2),
+    ok = application:set_env(broker_subscription, data_dir, DataDir),
+    ok = application:set_env(broker_retain, data_dir, DataDir),
+    ok = application:set_env(broker_event, policy, pass_through),
+    ok = application:set_env(broker_event, policies, []),
+    ok = application:set_env(broker_event, quarantine, []),
+    ok = application:set_env(broker_event, trace_context, off),
+    ok = application:set_env(broker_security, users, []),
+    ok = application:set_env(broker_security, acl, allow),
+    ok = application:set_env(broker_security, require_auth, []),
+    {ok, _} = application:ensure_all_started(broker_storage),
+    [case broker_queue:create_partition(P) of
+         ok -> ok;
+         {error, {already_exists, _}} -> ok;
+         _ -> ok
+     end || P <- broker_queue:partition_ids()],
+    {ok, _} = application:ensure_all_started(broker_router),
+    {ok, _} = application:ensure_all_started(broker_queue),
+    {ok, _} = application:ensure_all_started(broker_subscription),
+    {ok, _} = application:ensure_all_started(broker_retain),
+    {ok, _} = application:ensure_all_started(broker_event),
+    {ok, _} = application:ensure_all_started(broker_security),
+    ok.
+
+%% Checkpoint every notification (advances=1) and pin a short ACK budget, so the
+%% mirror tracks the live seq and the failover notification is not lost to a slow
+%% retransmit. Read by `coap_listener:config/1' when the listener boots.
+set_observe_env() ->
+    ok = application:set_env(broker_proto_coap, observe_seq_checkpoint_advances, 1),
+    ok = application:set_env(broker_proto_coap, observe_seq_checkpoint_ms, 1000),
+    ok = application:set_env(broker_proto_coap, observe_ack_timeout_ms, 300),
+    ok = application:set_env(broker_proto_coap, observe_max_retrans, 2),
+    ok.
+
+%% Start a listener directly on this peer, unlinked from the transient rpc worker.
+%% `init/1' reloads observations from the store/ra mirror before returning.
+start_listener(Port) ->
+    {ok, Pid} = coap_listener:start_link(#{port => Port}),
     unlink(Pid),
-    {ok, Pid}.
+    Pid.
 
 %%%_* Helpers --------------------------------------------------------------
+
+%%% Client (UDP) -----------------------------------------------------------
+
+open() ->
+    {ok, S} = gen_udp:open(0, [binary, {active, false}]),
+    S.
+
+close(S) ->
+    gen_udp:close(S).
+
+send(S, Port, Msg) ->
+    ok = gen_udp:send(S, ?HOST, Port, coap_codec:encode(Msg)).
+
+recv(S, Timeout) ->
+    case gen_udp:recv(S, 0, Timeout) of
+        {ok, {_IP, _Port, Bin}} ->
+            {ok, Msg} = coap_codec:decode(Bin),
+            Msg;
+        {error, timeout} ->
+            timeout
+    end.
+
+expect(S, Type, Code) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?POLL_BUDGET_MS,
+    expect(S, Type, Code, Deadline).
+
+expect(S, Type, Code, Deadline) ->
+    Left = Deadline - erlang:monotonic_time(millisecond),
+    case Left > 0 andalso recv(S, Left) of
+        timeout -> exit({timeout_waiting_for, Type, Code});
+        false -> exit({timeout_waiting_for, Type, Code});
+        #{type := Type, code := Code} = Msg -> Msg;
+        _Other -> expect(S, Type, Code, Deadline)
+    end.
+
+request(Type, Method, Id, Options) ->
+    coap_codec:request(Type, Method, Id, Options).
+
+request(Type, Method, Id, Options, Payload) ->
+    (coap_codec:request(Type, Method, Id, Options))#{payload => Payload}.
+
+ack_of(Note) ->
+    coap_codec:ack(Note).
+
+%%% Peer/poll helpers ------------------------------------------------------
 
 wait_until(Pred) -> wait_until(Pred, 5000, 50).
 
