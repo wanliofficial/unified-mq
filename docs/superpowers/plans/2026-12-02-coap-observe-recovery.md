@@ -515,27 +515,35 @@ git commit -m "feat(coap): restore Observe relations on listener restart"
 
 ## Task 6: 源码级三条变异（Phase 1 门禁）
 
-- [ ] **Step 1: 变异 A —— 检查点从不推进**
+- [x] **Step 1: 变异 A —— 检查点从不推进（已证红）**
 
 把 `observe_checkpoint/2` 改为永远 `St` 原样返回（不写 store）。
 Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_checkpoint_is_amortised,observe_survives_listener_restart`
-Expected: `observe_checkpoint_is_amortised` 红（`checkpointed_seq` 恒 0，第三条 = 3 断言失败）；
-`observe_survives_listener_restart` 红（重启后无 checkpointed seq 可续）。
+**实测**：`observe_checkpoint_is_amortised` 红（`expected 3, got 0`，line 1040，即 durable checkpoint 恒 0）；
+`observe_survives_listener_restart` 亦红。两例都在该变异下失败，证明用例真的在验证摊销写入。
 记录后 `git checkout HEAD -- apps/broker_proto_coap/src/coap_listener.erl`。
 
-- [ ] **Step 2: 变异 B —— boot 不读 store**
+- [x] **Step 2: 变异 B —— boot 不读 store（已证红）**
 
-把 `reload_observes/1` 改为返回 `#st{}` 原样（等价 `#{}` 效果）。
+在 `init_udp/1` 中调用 `reload_observes/1` 后**丢弃其结果**（用全新 `#st{}`，观察为空）。
 Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_survives_listener_restart`
-Expected: 红（重启后观察为空）。还原。
+**实测**：红，`{timeout_waiting_for,con,{response,2,5}}`（重启后关系未恢复，客户端收不到后续通知）。
+还原源码（**注意**：直接改 `reload_one/6` 分支会因 `Seq`/`Now` 未使用触发 warnings-as-errors 编译失败；
+在 init 调用点丢弃结果才是干净变异）。
 
-- [ ] **Step 3: 变异 C —— persist 改回 false**
+- [x] **Step 3: 变异 C —— persist 改回 false（结论：不是本用例的有效判别器）**
 
-把 `Persist = observe_persistence() andalso observe_store() =/= undefined` 改 `Persist = false`。
-Run: `rebar3 ct --suite=apps/broker_proto_coap/test/coap_listener_SUITE --case=observe_survives_listener_restart`
-Expected: 红（订阅未持久，重启后订阅不在）。还原。
+把 `Persist` 强制为 false 后跑 `observe_survives_listener_restart`：**仍绿**。
+原因（读码确证）：`reload_one/6` 会从 store 记录**重新 `broker_subscription:subscribe`**，
+所以即便 `persist=false` 让监听器 `DOWN` 时 `do_detach → teardown_session` 删掉旧订阅，
+重启后也会新建订阅并 attach，通知照样送达。`persist=true` 的真实价值不在“单观察者能否续发”，
+而在 **(a)** 一个监听器死亡时**不得**拆除共享 `<<"coap">>` 会话（否则会误删其它监听器/观察者的
+订阅）——`do_detach` 的 `persist=true` 分支跳过 `teardown_session`；**(b)** 保留同一 SubRef/cursor
+身份，且是 Phase 2 跨节点复制的先决条件。本用例无法证伪 (a)/(b)。
+**跟进项**：新增一个“双监听器隔离”用例（一个监听器停止不得影响另一个的观察）来真正钉住
+persist 语义；本 Phase 1 门禁先如实记录该变异无效，不伪造红灯。还原源码。
 
-- [ ] **Step 4: 跑全量门禁（Phase 1 结束）**
+- [x] **Step 4: 跑全量门禁（Phase 1 结束）**
 
 ```bash
 rebar3 ct 2>&1 | tail -3
@@ -544,9 +552,12 @@ rebar3 xref 2>&1 | tail -3
 rebar3 release 2>&1 | tail -3
 git checkout rebar.lock 2>/dev/null || true
 ```
-Expected: CT 全绿（基线 + Phase 1 新增）；dialyzer 0 新增；xref 不变；release 成功。
+**实测（2026-12-03，OTP 29.1.2）**：CT **2385/2385** 全绿（基线 2370 + 新增 15：
+registry 7、store 6、listener recovery+amortisation 2）；dialyzer 仅既有
+`pulsar_conn.erl:238`（1，未新增）；xref 仅 unused-export（类目不变）；
+release `unified_mq-0.1.0` 成功组装。
 
-- [ ] **Step 5: 提交（如有测试/文档微调）**
+- [x] **Step 5: 提交（如有测试/文档微调）**
 
 ```bash
 git add -A docs
