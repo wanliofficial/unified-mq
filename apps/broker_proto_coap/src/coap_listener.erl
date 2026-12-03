@@ -1284,15 +1284,38 @@ observe_store() ->
 
 %% Persist one relationship under its durable key (endpoint or principal). A no-op
 %% when no durable store is running. Called on register and on every seq advance.
-store_put(Key, Rel, Store) when Store =/= undefined ->
-    _ = coap_observe_store:put(Store, Key, rel_to_record(Rel)),
-    ok;
-store_put(_Key, _Rel, undefined) -> ok.
-
-store_delete(_Key, undefined) -> ok;
-store_delete(Key, Store) when Store =/= undefined ->
-    _ = coap_observe_store:delete(Store, Key),
+%% When the ra facade runs (clustered / Phase 2) the same record is ALSO written to
+%% the replicated registry, so another node can re-attach this observation.
+store_put(Key, Rel, Store) ->
+    Rec = rel_to_record(Rel),
+    _ = case Store of
+            undefined -> ok;
+            _ -> coap_observe_store:put(Store, Key, Rec)
+        end,
+    observe_ra_put(Key, Rec),
     ok.
+
+store_delete(Key, Store) ->
+    _ = case Store of
+            undefined -> ok;
+            _ -> coap_observe_store:delete(Store, Key)
+        end,
+    observe_ra_delete(Key),
+    ok.
+
+%% Best-effort replication into the cluster registry; a no-op when no facade runs
+%% (Phase 1 / single node), so single-node behaviour is byte-for-byte unchanged.
+observe_ra_put(Key, Rec) ->
+    case coap_observe_ra:running() of
+        true -> _ = coap_observe_ra:put(Key, Rec), ok;
+        false -> ok
+    end.
+
+observe_ra_delete(Key) ->
+    case coap_observe_ra:running() of
+        true -> _ = coap_observe_ra:delete(Key), ok;
+        false -> ok
+    end.
 
 %% Amortised durable checkpoint (S11-F D6 / spec §8.5). Persist the advanced seq
 %% no more often than every `observe_seq_checkpoint_advances' notifications
@@ -1629,21 +1652,47 @@ next_id() -> erlang:unique_integer([positive]) rem 65536.
 %% Phase 2 and are left out here on purpose. With no durable store this returns the
 %% state unchanged.
 reload_observes(#st{} = St) ->
-    case observe_store() of
-        undefined -> St;
-        Store ->
-            {Obs, St1} =
-                lists:foldl(
-                  fun({{endpoint, {IP, Port, Token}}, Rec}, {Acc, StAcc}) ->
-                          reload_one(IP, Port, Token, Rec, Acc, StAcc);
-                     ({_PrincipalKey, _Rec}, {Acc, StAcc}) ->
-                          %% Phase 1 limitation: principal-keyed observations are
-                          %% persisted but not re-attached on reload (the transport
-                          %% cannot be reconstructed deterministically). Phase 2
-                          %% wires the cross-node path. Skipped here.
-                          {Acc, StAcc}
-                  end, {#{}, St}, maps:to_list(coap_observe_store:all(Store))),
-            St1#st{observes = Obs}
+    Local =
+        case observe_store() of
+            undefined -> #{};
+            Store -> coap_observe_store:all(Store)
+        end,
+    %% Cross-node half (Phase 2 / S11-F D4): union the replicated ra mirror so a
+    %% restarted listener on THIS node re-attaches observations the OTHER node's
+    %% listener registered. `Local' wins on a key clash (this node's own durable
+    %% record is fresher than a possibly-stale replicated copy). With no facade
+    %% running the union is a no-op and Phase 1 behaviour is byte-for-byte unchanged.
+    Merged = maps:merge(observe_ra_all(), Local),
+    %% Fold every endpoint-keyed record (local + replicated) into the live table.
+    %% An empty `Merged' folds to `{#{}, St}' -> `St' unchanged, so no explicit
+    %% emptiness guard is needed (and a `case ... of #{}' guard would be WRONG:
+    %% the `#{}' map pattern matches ANY map, not just the empty one).
+    {Obs, St1} =
+        lists:foldl(
+          fun({{endpoint, {IP, Port, Token}}, Rec}, {Acc, StAcc}) ->
+                  reload_one(IP, Port, Token, Rec, Acc, StAcc);
+             ({_PrincipalKey, _Rec}, {Acc, StAcc}) ->
+                  %% Principal-keyed observations (DTLS/OSCORE) are replicated
+                  %% but not re-attached on reload: the transport cannot be
+                  %% reconstructed deterministically. Skipped here.
+                  {Acc, StAcc}
+          end, {#{}, St}, maps:to_list(Merged)),
+    St1#st{observes = Obs}.
+
+%% The replicated registry mirrored on this node, or `#{}' when no facade runs.
+%% Best-effort: a ra error must never break boot.
+observe_ra_all() ->
+    try
+        case coap_observe_ra:running() of
+            true ->
+                case coap_observe_ra:all() of
+                    M when is_map(M) -> M;
+                    _ -> #{}
+                end;
+            false -> #{}
+        end
+    catch
+        _:_ -> #{}
     end.
 
 %% Re-subscribe a single recovered observation and re-attach to its persisted

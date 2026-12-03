@@ -44,9 +44,25 @@ oscore_children() ->
 %% operator sets `observe_store_mode => durable' to opt into single-node
 %% crash/restart recovery; Phase 2 (ra) flips the default on.
 observe_children() ->
-    case observe_persistence() andalso observe_store_mode() =:= durable of
-        true -> [observe_store_spec()];
-        false -> []
+    Children =
+        case observe_persistence() andalso observe_store_mode() =:= durable of
+            true -> [observe_store_spec()];
+            false -> []
+        end,
+    %% Cross-node replication (Phase 2 / S11-F D4): the ra facade starts only when
+    %% the node is actually clustered (a members list of >1), so a single-node
+    %% deployment keeps exactly today's child list and Phase 1 stays byte-for-byte.
+    case clustered() of
+        true -> Children ++ [observe_ra_spec()];
+        false -> Children
+    end.
+
+%% True when `broker_cluster, members' names more than one node. Reads the env
+%% directly (no meta process dependency) so it is safe during `init/1'.
+clustered() ->
+    case application:get_env(broker_cluster, members, [node()]) of
+        Members when is_list(Members) -> length(Members) > 1;
+        _ -> false
     end.
 
 observe_persistence() ->
@@ -64,6 +80,19 @@ observe_store_spec() ->
       shutdown => 5000,
       type => worker,
       modules => [coap_observe_store]}.
+
+%% Cross-node Observe registry replication (Phase 2 / S11-F D4). `transient'
+%% (not permanent): a ra facade that cannot form its group must not crash the
+%% whole front-end under `one_for_all'; the listener's store seam stays a no-op
+%% and Phase 1 semantics hold. The members list drives group formation, so the
+%% same `clustered()' gate decides whether this child is present at all.
+observe_ra_spec() ->
+    #{id => coap_observe_ra,
+      start => {coap_observe_ra, start_link, []},
+      restart => transient,
+      shutdown => 5000,
+      type => worker,
+      modules => [coap_observe_ra]}.
 
 listener_posture(Spec) when is_map(Spec) ->
     maps:get(oscore, Spec, disabled).
