@@ -80,5 +80,11 @@
            %% until the ra backend lands in Phase 2. Durable state lives under
            %% `<data_dir>/observe/'.
            {observe_persistence, true},
-           {observe_store_mode, memory}]}
+           {observe_store_mode, memory},
+           %% S11-F D6: amortise the durable Observe seq checkpoint. The active
+           %% notifier advances `seq` in memory every notification but writes the
+           %% durable `checkpointed_seq` at most once per this many advances OR
+           %% this many ms. 0 degenerates to write-through (one write per notify).
+           {observe_seq_checkpoint_advances, 64},
+           {observe_seq_checkpoint_ms, 1000}]}
 ]}.

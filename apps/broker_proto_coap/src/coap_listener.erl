@@ -112,7 +112,14 @@
     %% S12-B (ADR-032 D7): established DTLS socket -> its node-level admission
     %% lease. Kept beside `peers' rather than inside it because `peers' is read
     %% on the datagram path, where the lease is of no interest.
-    admissions = #{} :: map()
+    admissions = #{} :: map(),
+    %% Observe seq checkpoint amortisation (S11-F D6): ObsKey ->
+    %% {AdvancesSinceCheckpoint, LastCheckpointMs}. Only used when a durable store
+    %% runs; kept OUT of the relationship map so it never leaks into a reload.
+    %% Appended LAST on purpose: coap_dtls_SUITE reads #st fields by position
+    %% (`element(N, sys:get_state(Pid))'), so a mid-record insert would shift the
+    %% DTLS tables and break those cases.
+    observe_ckpt = #{} :: map()
 }).
 
 start_link(Spec) ->
@@ -368,6 +375,9 @@ config(Spec) ->
                  observe_ack_timeout_ms => env(observe_ack_timeout_ms, 2000),
                  observe_max_retrans => env(observe_max_retrans, 3),
                  observe_max_age_s => env(observe_max_age_s, 30),
+                 observe_seq_checkpoint_advances =>
+                     env(observe_seq_checkpoint_advances, 64),
+                 observe_seq_checkpoint_ms => env(observe_seq_checkpoint_ms, 1000),
                  dtls_transport_accept_timeout_ms =>
                      env(dtls_transport_accept_timeout_ms, 1000),
                  dtls_handshake_timeout_ms => env(dtls_handshake_timeout_ms, 2000),
@@ -1284,6 +1294,38 @@ store_delete(Key, Store) when Store =/= undefined ->
     _ = coap_observe_store:delete(Store, Key),
     ok.
 
+%% Amortised durable checkpoint (S11-F D6 / spec §8.5). Persist the advanced seq
+%% no more often than every `observe_seq_checkpoint_advances' notifications
+%% (default 64) or `observe_seq_checkpoint_ms' (default 1000). Between checkpoints
+%% the durable `checkpointed_seq' lags the live seq on purpose: a restart resumes
+%% from the checkpoint and the client drops any re-sent/overlapping seq <= the last
+%% it saw (documented at-most-once, never corruption). No-op with no durable store.
+observe_checkpoint(ObsKey, #st{observes = Obs, cfg = Cfg, observe_ckpt = Ckpt} = St) ->
+    case observe_store() of
+        undefined ->
+            St;
+        Store ->
+            Rel = maps:get(ObsKey, Obs),
+            Now = now_ms(),
+            {N0, T0} = maps:get(ObsKey, Ckpt, {0, Now}),
+            N1 = N0 + 1,
+            MaxN = maps:get(observe_seq_checkpoint_advances, Cfg, 64),
+            MaxMs = maps:get(observe_seq_checkpoint_ms, Cfg, 1000),
+            case N1 >= MaxN orelse (Now - T0) >= MaxMs of
+                true ->
+                    {IP, Port, Token} = ObsKey,
+                    ok = store_put(observe_key(IP, Port, Token, St), Rel, Store),
+                    St#st{observe_ckpt = maps:put(ObsKey, {0, Now}, Ckpt)};
+                false ->
+                    St#st{observe_ckpt = maps:put(ObsKey, {N1, T0}, Ckpt)}
+            end
+    end.
+
+%% Drop a relationship's checkpoint bookkeeping when it is torn down, so a later
+%% re-register under the same key starts a fresh window.
+forget_ckpt(ObsKey, #st{observe_ckpt = Ckpt} = St) ->
+    St#st{observe_ckpt = maps:remove(ObsKey, Ckpt)}.
+
 %% The durable registry key for a relationship. Plain UDP has no principal, so the
 %% key is the {IP,Port,Token} endpoint (D1). A real principal (DTLS/OSCORE) keys
 %% on the principal; Phase 1 persists those but does not re-attach them on reload.
@@ -1403,13 +1445,13 @@ deregister_observe(IP, Port, Token, St) ->
     Key = {IP, Port, Token},
     case coap_observe:deregister(Key, St#st.observes) of
         {undefined, Obs1} ->
-            cancel_pending_for(Key, St#st{observes = Obs1});
+            forget_ckpt(Key, cancel_pending_for(Key, St#st{observes = Obs1}));
         {Rel, Obs1} ->
             St1 = maybe_unsubscribe(maps:get(dest, Rel),
                                     St#st{observes = Obs1}),
             St2 = cancel_pending_for(Key, St1),
             store_delete(observe_key(IP, Port, Token, St), observe_store()),
-            maybe_detach(St2)
+            forget_ckpt(Key, maybe_detach(St2))
     end.
 
 %% The kernel delivered a message to an attached subscription (ADR-031 §D2:
@@ -1460,13 +1502,7 @@ notify_one({IP, Port, Token} = ObsKey, Rel, Msg, Cfg,
                 %% At-most-once: no retransmit state at all (RFC 7641 §4.5).
                 St#st{observes = maps:put(ObsKey, Rel1#{req_id => Id}, Obs)}
         end,
-    %% Mirror the advanced seq + notify time into the durable store so a reload
-    %% continues from the same checkpoint (S11-F). Reads the value just committed
-    %% to `observes', so the store and the listener hold the same seq. No-op when
-    %% no durable store is running.
-    store_put(observe_key(IP, Port, Token, St),
-              maps:get(ObsKey, St1#st.observes), observe_store()),
-    St1.
+    observe_checkpoint(ObsKey, St1).
 
 %% Arm the retransmit timer for one pending notification. The timer message carries
 %% its `pending' key so a firing timer acts on exactly that entry, never on the
@@ -1506,7 +1542,7 @@ sweep_observes(#st{observes = Obs, cfg = Cfg} = St) ->
                       St2 = cancel_pending_for(Key, St1),
                       store_delete(observe_key(IP, Port, Token, Acc),
                                    observe_store()),
-                      maybe_detach(St2);
+                      forget_ckpt(Key, maybe_detach(St2));
                   false ->
                       Acc
               end
@@ -1546,7 +1582,7 @@ give_up_relationship({IP, Port, Token} = ObsKey, #st{observes = Obs} = St) ->
         {Rel, Obs1} ->
             St2 = maybe_unsubscribe(maps:get(dest, Rel), St1#st{observes = Obs1}),
             store_delete(observe_key(IP, Port, Token, St), observe_store()),
-            maybe_detach(St2);
+            forget_ckpt(ObsKey, maybe_detach(St2));
         error ->
             %% Already gone (e.g. deregistered by an RST in the meantime).
             St1

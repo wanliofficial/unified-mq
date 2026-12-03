@@ -54,7 +54,8 @@ all() ->
      observe_max_age_expires_relationship,
      observe_max_age_renews_on_notification,
      observe_two_observers_same_dest_both_notified,
-     observe_survives_listener_restart].
+     observe_survives_listener_restart,
+     observe_checkpoint_is_amortised].
 
 %%%_* Fixtures --------------------------------------------------------------
 
@@ -92,6 +93,10 @@ init_per_testcase(Case, Config0) ->
               %% data_dir) makes the next suite boot an extra child.
               observe_store_mode => env(broker_proto_coap, observe_store_mode),
               observe_persistence => env(broker_proto_coap, observe_persistence),
+              observe_seq_checkpoint_advances =>
+                  env(broker_proto_coap, observe_seq_checkpoint_advances),
+              observe_seq_checkpoint_ms =>
+                  env(broker_proto_coap, observe_seq_checkpoint_ms),
               coap_data_dir => env(broker_proto_coap, data_dir),
               policy => env(broker_event, policy),
               policies => env(broker_event, policies),
@@ -164,13 +169,28 @@ case_env(observe_max_age_expires_relationship, _Config) ->
 case_env(observe_max_age_renews_on_notification, _Config) ->
     ok = application:set_env(broker_proto_coap, observe_max_age_s, 3);
 case_env(observe_survives_listener_restart, Config) ->
-    DataDir = filename:join([?config(priv_dir, Config), "observe_data"]),
+    DataDir = filename:join([?config(priv_dir, Config),
+                             atom_to_list(observe_survives_listener_restart), "observe_data"]),
     ok = filelib:ensure_dir(filename:join([DataDir, "x"])),
     ok = application:set_env(broker_proto_coap, observe_store_mode, durable),
     ok = application:set_env(broker_proto_coap, data_dir, DataDir),
     ok = application:set_env(broker_subscription, data_dir, DataDir),
     ok = application:set_env(broker_storage, data_dir, DataDir),
     ok = application:set_env(broker_retain, data_dir, DataDir),
+    ok = application:set_env(broker_proto_coap, observe_seq_checkpoint_advances, 1),
+    ok = application:set_env(broker_proto_coap, observe_ack_timeout_ms, 300),
+    ok = application:set_env(broker_proto_coap, observe_max_retrans, 2);
+case_env(observe_checkpoint_is_amortised, Config) ->
+    DataDir = filename:join([?config(priv_dir, Config),
+                             atom_to_list(observe_checkpoint_is_amortised), "observe_data"]),
+    ok = filelib:ensure_dir(filename:join([DataDir, "x"])),
+    ok = application:set_env(broker_proto_coap, observe_store_mode, durable),
+    ok = application:set_env(broker_proto_coap, data_dir, DataDir),
+    ok = application:set_env(broker_subscription, data_dir, DataDir),
+    ok = application:set_env(broker_storage, data_dir, DataDir),
+    ok = application:set_env(broker_retain, data_dir, DataDir),
+    ok = application:set_env(broker_proto_coap, observe_seq_checkpoint_advances, 3),
+    ok = application:set_env(broker_proto_coap, observe_seq_checkpoint_ms, 60000),
     ok = application:set_env(broker_proto_coap, observe_ack_timeout_ms, 300),
     ok = application:set_env(broker_proto_coap, observe_max_retrans, 2);
 case_env(_Case, _Config) ->
@@ -185,6 +205,8 @@ restore_env(#{acl := Acl, require_auth := Auth, users := Users,
               max_retrans := MaxRetrans, max_age := MaxAge,
               observe_store_mode := StoreMode,
               observe_persistence := Persist,
+              observe_seq_checkpoint_advances := CkptAdv,
+              observe_seq_checkpoint_ms := CkptMs,
               coap_data_dir := CoapDataDir,
               policy := Policy, policies := Policies, quarantine := Quarantine,
               trace_context := Trace}) ->
@@ -199,6 +221,8 @@ restore_env(#{acl := Acl, require_auth := Auth, users := Users,
     set_or_unset(broker_proto_coap, observe_max_age_s, MaxAge),
     set_or_unset(broker_proto_coap, observe_store_mode, StoreMode),
     set_or_unset(broker_proto_coap, observe_persistence, Persist),
+    set_or_unset(broker_proto_coap, observe_seq_checkpoint_advances, CkptAdv),
+    set_or_unset(broker_proto_coap, observe_seq_checkpoint_ms, CkptMs),
     set_or_unset(broker_proto_coap, data_dir, CoapDataDir),
     set_or_unset(broker_event, policy, Policy),
     set_or_unset(broker_event, policies, Policies),
@@ -975,4 +999,44 @@ observe_survives_listener_restart(_Config) ->
     ?assert(Seq2 > Seq1),
     send(S, Port, ack_of(Note2)),
     ok = coap_listener:stop(L2),
+    close(S).
+
+%% S11-F D6: the durable seq checkpoint is AMORTISED, not written per notification.
+%% With the advance threshold pinned to 3: two notifications leave the store's
+%% `checkpointed_seq' at 0 (the register checkpoint), and the third advances it to
+%% the live seq. The millisecond threshold is pinned huge so only the count matters.
+observe_checkpoint_is_amortised(_Config) ->
+    ?assert(is_pid(whereis(coap_observe_store))),
+    Port = 15684,
+    Token = <<"ckpt">>,
+    {ok, L} = coap_listener:start_link(#{port => Port}),
+    S = open(),
+    %% seed the representation and subscribe.
+    send(S, Port, request(con, put, 1, [{uri_path, <<"ck">>}], <<"v0">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    send(S, Port, (request(con, get, 2, [{uri_path, <<"ck">>}, {observe, 0}]))
+                   #{token => Token}),
+    _ = expect(S, ack, {response, 2, 5}),
+    Ckpt = fun() ->
+                   [Rec] = [R || {_K, R} <- maps:to_list(
+                                               coap_observe_store:all(coap_observe_store))],
+                   maps:get(checkpointed_seq, Rec)
+           end,
+    ?assertEqual(0, Ckpt()),
+    %% Two notifications stay below the 3-advance threshold: the durable checkpoint
+    %% must NOT move (this is the amortisation; a write-through impl would fail here).
+    [begin
+         send(S, Port, request(con, put, 100 + I, [{uri_path, <<"ck">>}], <<"v">>)),
+         _ = expect(S, ack, {response, 2, 4}),
+         N = expect(S, con, {response, 2, 5}),
+         send(S, Port, ack_of(N))
+     end || I <- [1, 2]],
+    ?assertEqual(0, Ckpt()),
+    %% The third notification reaches the threshold and the durable checkpoint moves.
+    send(S, Port, request(con, put, 103, [{uri_path, <<"ck">>}], <<"v">>)),
+    _ = expect(S, ack, {response, 2, 4}),
+    N3 = expect(S, con, {response, 2, 5}),
+    send(S, Port, ack_of(N3)),
+    ?assertEqual(3, Ckpt()),
+    ok = coap_listener:stop(L),
     close(S).
