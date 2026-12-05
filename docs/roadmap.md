@@ -589,7 +589,51 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 ---
 
-## 15. 附录
+## 15. S13 — 行业遥测协议前端（进行中，SL651-2014 已交付模板）
+
+> 目标：为 UnifiedMQ 增加 5 个行业遥测协议族（6 个协议规范）的**非串口**前端，复用既有 `broker_router` destination + `broker_queue` WAL + `broker_subscription` 投递语义。总控计划与各子计划在 `docs/superpowers/plans/2026-12-05-*`。
+
+### 15.1 范围裁决
+
+| 协议族 | 纳入 | 传输 | 明确排除 |
+|---|---|---|---|
+| SL651-2014 水文遥测 | ✅ **已交付（S13-A 模板）** | TCP（HEX + ASCII 两种编码） | — |
+| HJ 212-2017 污染源 | ✅ 待做（P1） | TCP | — |
+| DL/T 376.1 用电采集 | ✅ 待做（P2） | TCP | — |
+| DL/T 645-2007 电能表 | ✅ 待做（P3，**仅 TCP**） | TCP | 串口 RTU 主/从 |
+| JT/T 808 车联网 | ✅ 待做（P4） | TCP（服务端） | 区域/苏标/粤标主动安全业务逻辑 |
+| JT/T 1078 音视频 | ✅ 待做（P5，**只收流落地**） | TCP | 转码 / RTP / FLV / HLS / WS 分发 |
+
+### 15.2 分期
+
+| 期 | 协议族 | 前置 |
+|---|---|---|
+| **P0** | SL651-2014（**模板，已交付**） | — |
+| P1 | HJ 212-2017（文本键值段 + ASCII 帧） | P0 验收通过 |
+| P2 | DL/T 376.1（二进制帧 + 控制域） | P0 验收通过 |
+| P3 | DL/T 645-2007 TCP（`+0x33` 数据域、前导 FE） | P0 验收通过 |
+| P4 | JT/T 808（0x7E 转义 + XOR + BCD 手机号 + 分包） | P0 验收通过 |
+| P5 | JT/T 1078（复用 JT808 信令 + 媒体连接聚合落地） | P4 验收通过 |
+
+### 15.3 已交付：SL651-2014（S13-A，2026-12-05）
+
+- **app**：`apps/broker_proto_sl651/`（app/sup/listener/conn + `sl651_codec`/`sl651_frame`/`sl651_reassembly`/`sl651_publish`），出厂 `enabled => false` 零 socket。
+- **ADR**：`docs/adr/039-sl651-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.27。
+- **测试**：6 套件（app 4 / codec 11 / frame 5 / reassembly 6 / publish 3 / listener 5 = 34 例），覆盖出厂零 socket、逐字节线格式与 CRC、粘包拆包噪声、M3 重组、真实 WAL 发布与真实 TCP 确认。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例。
+
+### 15.4 每期验收门禁
+
+- `rebar3 ct` 全量通过；
+- `rebar3 dialyzer` 无新增告警；
+- `rebar3 xref` 无新增 unused export；
+- `rebar3 release` 成功且默认 release 启动时该前端零 socket；
+- 新 app 的 `enabled=false` 零子进程用例、`enabled=true` 真实 socket 用例均通过；
+- `docs/protocol-compatibility.md` 与 `docs/roadmap.md` 已更新。
+
+---
+
+## 16. 附录
 
 ### 15.1 关键 ADR 索引
 
@@ -621,6 +665,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | ADR-024 | MQTT over QUIC：连接/流两层、profile 门控依赖与流信用 | S8-D（已采纳） |
 | ADR-025 | A2A Task 状态机到统一消息内核的映射（事件溯源、可靠性档、retention 契约） | S9-0（已采纳） |
 | ADR-026 | Agent 接入前端：应用拆分、HTTP/SSE 选型、Agent Card 落点与边界 | S9-0（已采纳） |
+| ADR-039 | SL651-2014 水文遥测前端边界：自写编解码、只发布上行、确认帧在连接内 | S13-A（已采纳） |
 
 ### 15.2 文档产出物
 

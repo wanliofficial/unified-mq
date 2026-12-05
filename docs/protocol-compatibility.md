@@ -61,6 +61,8 @@ S5 为每个协议交付「一份独立测试套件 + 能力矩阵的一行」�
 | STUN / TURN（UDP） | **已支持**（S10-C；STUN + TURN over UDP，独立 app `broker_ice`，出厂 `enabled => false`） | STUN Binding（RFC 8489）：`XOR-MAPPED-ADDRESS`、`MESSAGE-INTEGRITY`（SHA-1 长期凭据）、`ERROR-CODE`、`FINGERPRINT`、`UNKNOWN-ATTRIBUTES`/420；TURN over UDP（RFC 5766）：`Allocate` / `Refresh` / `CreatePermission` / `ChannelBind` / `ChannelData` / `Send` / `Data`；每 allocation 一进程；relay 端口从 `relay_port_range` 环绕分配；长期凭据 = `MD5(user ":" realm ":" password)`，与信令**共用同一张 `users` 表**（`broker_security:long_term_key/2`），ACL 走 `authorize/2`（`turn_*` action）；channel number 闭区间 `0x4000-0x7FFF`（已钉边界） | **只 UDP**：`REQUESTED-TRANSPORT ≠ 17` → **442**；TURN over TCP / 5349/TLS / DTLS **不做**；**无 IPv6**（`turn_ip` 非 IPv4 → 启动失败）；无 ICE-lite、无候选配对（本 app 不是 ICE agent）；单节点语义（无跨节点 allocation）；无速率限制（只有 `max_allocations` / `max_permissions` / `max_channels`）；**不写 `broker_metrics`**（ADR-016 冻结键集）；链路无加密（`MESSAGE-INTEGRITY` 只保完整性）；畸形 LIFETIME（非 4 字节）→ 400 且 allocation 存活（健壮性探针）；**aiortc 第三方 TURN 证据**（非浏览器）；**容量见 D.6 报告**；默认 `enabled => false`；见 §4.22、§4.23 与 `docs/security.md` §12.3 | `apps/broker_ice/test/`（CT **76 例** = `stun_codec_SUITE` 22 + `turn_auth_SUITE` 16 + `stun_server_SUITE` 13 + `turn_allocation_SUITE` 25（S10-C 22 + D.3 加 2 + D.6 relay 多帧回归 1），全部真实 UDP socket 且 `port => 0`；对手方是手写字节的 `ice_test_client` + aiortc） |
 | CoAP（UDP / DTLS / OSCORE） | **已支持（S11-A：GET/PUT/POST/DELETE + `/.well-known/core`；S11-B：Observe；S11-C：DTLS-PSK〔`coaps`〕；S11-D：DTLS 证书/mTLS〔`coaps` 复用 `broker_security_tls` 证书〕；S11-E：OSCORE〔RFC 8613，端到端保护，可单独或叠在 DTLS 上〕；出厂 `enabled => false` 零 socket）** | RFC 7252 over UDP（默认 5683，CT 用 `port => 0`）：4 字节头 + TKL 0-8 + 全部 option 的 delta/length 两种扩展编码 + payload marker；报文类型 CON/NON/ACK/RST；方法 GET/PUT/POST/DELETE；CON 请求回 piggybacked ACK（回显 Message ID 与 token），NON 请求回 separate NON 响应；CON 去重（同 `{IP,Port,Id}` 在 `dedup_window_ms` 内重发缓存 ACK、不重复执行）；资源路径**直接**是 `broker_router` destination（`a/b/c`，不新开 `$coap/` 命名空间）；PUT=retain+2.04、POST=不 retain+2.01、GET 只读 retained、DELETE 幂等；CoRE Link Format 的 `/.well-known/core` 列出**经 `subscribe` ACL 过滤后的** retained 目的地 + 静态 `resources`（2026-11-27：发现面不再绕过 ACL——见下）；Block1 重组（RFC 7959，2.31 Continue 回**收到的**块号 / 4.13 / 4.08；流键优先 `Request-Tag`〔RFC 9175 §3.1〕、缺省 token）；每端点令牌桶 + `max_endpoints` 上限 + `max_message_bytes` 上限；**Observe（RFC 7641，S11-B）**：`Observe=0` 注册 → piggybacked 2.05 带 `Observe:0` + 当前表示，内核 publish 命中 destination 即发通知（序列 +1，2^24 回绕）；`Observe=1` 注销、空 RST 注销；**CON 通知 = datagram 级重传**（`ACK_TIMEOUT` × `MAX_RETX` 上界、**不落盘、不是 QoS 1**）、**NON 通知 = 至多一次**；空 ACK/RST（TKL=0，无 token）按 **Message ID** 关联；NSTART=1（同关系新通知替换未确认旧通知）；`Max-Age` 作为非确认兜底窗口（按关系、钳制在 `[1 s, observe_max_age_s]`）；`max_observes` 上限；`broker_metrics` 只 inc 既有键（`bytes_in` / `frame_decode_errors` / `protocol_errors`）；**DTLS（S11-C/D，`transport => dtls`，默认 `coaps` 5684）**：RFC 7252 + DTLS 1.2。凭据模式按配置**自动分叉**（S11-D）：`broker_security.tls` 配了服务器证书即走 **cert/mTLS**（复用与 MQTT/WSS **同一份** `certfile`/`keyfile`/`cacertfile`，套件限于 DTLS 1.2 的 ECDHE+AEAD），否则走 **PSK**（PSK 套件 `aes_*_gcm`/`aes_*_ccm`(+`_8`)、`verify_none`、cert-free）；`broker_security.coaps.credential_mode => auto | psk | cert`（默认 `auto`）可显式钉死。cert 模式下已验证客户端证书的 **subject CN** 作为 username 查同一张 `users` 表（`principal` = CN、`tenant` = `tenant_id(CN)`），`verify_peer`+`fail_if_no_peer_cert` 控制是否强制 mTLS，`verify_none` 为**加密-only**（无客户端身份、`principal = undefined`、ACL 无法拒绝，与明文 UDP 同口径）；**不默认自签**，生产走既有 CA 链。PSK = `SHA-256("unifiedmq-coaps-psk" ‖0‖ Identity ‖0‖ Realm ‖0‖ Password)`，服务端派生不落口令（新导出 `broker_security:psk_for_identity/1`，realm 在 `broker_security.coaps`，缺省 `unifiedmq`）；握手成功后 `principal` = PSK identity、`tenant` 取自同一张 `users` 表，**ACL（`authorize/2`）因此真正生效**（`acl_denies_on_dtls` / `tenant_isolation_on_dtls` 钉住）；**串行握手**（一个 acceptor 进程，身份在 `user_lookup_fun` 同步回调里观察、并发会串身份）+ 会话数与**每主体**会话数双上限（`max_dtls_sessions` / `dtls_max_sessions_per_principal`）；未知身份回**诱饵密钥**（不发 TLS alert——两者时延/错误形态可区分会构成用户名枚举 oracle，设计 §4.4）；关闭时六张表（`peers`/`socks`/`idents`/`principal_sessions`/`observes`/`pending`）归零；**OSCORE（S11-E，RFC 8613，逐 listener `oscore => disabled|optional|required`）**：AEAD 端到端保护（AES-CCM-16-64-128）+ 发送方 ID / Partial IV 编解码 + `master_secret`/`master_salt` 的 HKDF 派生 + 单进程重放窗口（`high`+位图，RFC 8613 §7.4）+ 窗口持久化（temp-file/fsync/rename）+ 管线（解码 → 解保护〔先认证〕→ 重放窗口 → 资源层 → 保护回包）；`disabled` 对 option 9 回 4.02、`required` 拒绝一切明文（含 `/.well-known/core`），与 DTLS **正交可叠加**。 | **明文 UDP listener 仍无身份**：DTLS 只在 `transport => dtls` 的 listener 上；`transport => udp` 的 listener `principal` 仍恒 `undefined`、ACL 无法拒绝一条 datagram（两者可同进程共存，明文 listener 不会因此升级）。**DTLS 不配证书时仍是 cert-free PSK**（S11-C 行为不变）：无服务器证书、无 mTLS；~~无 OSCORE~~（**2026-12-02 S11-E 已交付**，见本行能力列与 §4.24.11）、**无 DTLS 会话恢复 / 重放窗口外的会话票据**；每个 `coaps` listener 一份 realm，per-identity PSK 由同一张 `users` 表派生；cert 模式下「证书 CN 不在 `users` 表」即 `unknown_principal` 拒绝而非静默放行。**串行握手**：同时上线的设备必须错峰（实测同时 32 个仅 5 个在 20 s 内成功、错开 150 ms 则 32/32，见容量报告 §3.5；**cert 模式同样串行**），这是身份归属的决定性代价；**Observe 无跨节点 / 崩溃恢复**（观察关系与 `pending` 都在 listener 进程内存里，重启即空）；**通知不是 QoS 1**（CON 只有 datagram 级重传上限，NON 至多一次，两者都**不保证**送达）；**Block2 服务端分块（RFC 7959 §3，2026-11-20 落地）**：GET 带 `block2` 选项时按客户端请求块大小切片回送（末块 `More=false`），不带则整条单数据报（零回归）；**无跨块缓存 / 无 Observe 通知分块**；**无 multicast、无 CoAP over TCP/WebSocket**（RFC 8323 非目标）；**Block1 已按 RFC 7959 校正并通过 libcoap 实测**（`draft-ietf-core-block-18` 的编号对齐说法不再成立，见 §4.24.9.1）；无 `If-Match`/`ETag` 条件请求、~~无 OSCORE~~（**2026-12-02 S11-E 已交付，见 §4.24.11**）；**OSCORE v1 不叠加 Observe/Block-wise**（`required` 无通知、>单数据报表示不可分块读）、不叠加 group OSCORE / Echo / OSCORE over TCP、非 AES-CCM 算法不做；畸形报文静默丢弃（UDP 上回错误只会放大攻击面）；见 §4.24 | `apps/broker_proto_coap/test/`（CT **200 例** = `coap_codec_SUITE` 52 + `coap_resource_SUITE` 22 + `coap_observe_SUITE` 10 + `coap_listener_SUITE` 23 + `coap_app_SUITE` 9 + `coap_dtls_SUITE` 17 + `coap_dtls_cert_SUITE` 8 + `coap_block2_SUITE` 5 + `coap_oscore_SUITE` 19 + `coap_oscore_replay_SUITE` 21 + `coap_oscore_listener_SUITE` 14）。DTLS 用例使用**真实客户端**：PSK 例走 Erlang `ssl` + `user_lookup_fun`（与容量 bench 同一条路径）打真实 `ssl:listen`；cert 例走**真实 DTLS 1.2 双向证书**（openssl 临时 CA/服务端/客户端，显式 SAN/EKU 扩展文件，客户端 `verify_peer`+SNI 校验服务端），覆盖接受/无证书拒/未知 CN 拒/ACL allow-deny/租户隔离/`verify_none` 加密-only/PSK 回退；OSCORE 例逐字节比对 RFC 8613 附录 C.1–C.7 向量，并覆盖窗口/持久化/管线/身份/门控；**另加外部证据：`test/protocol-compatibility/s11c/libcoap/` 用 libcoap v4.3.5 `coap-client` 打 PSK 8/8 PASS；`test/protocol-compatibility/s11d/libcoap/` 用同一个 `coap-client` 打 cert/mTLS 7/7 PASS（含未被 `users` 收录的 CN、无客户端证书、异 CA 三个负例，均断言服务端 `unknown_principal` 日志而非只看客户端超时）；`test/protocol-compatibility/s11e/libcoap/` 用同一版本、`-DENABLE_OSCORE=ON` 构建的 `coap-client` 打 OSCORE **8/8 PASS**（`-E` conf 走真实 OSCORE 会话，含重放拒绝与明文被拒）**；`coap_codec`/`coap_observe` 是纯函数，`coap_resource` 打真实 retain/queue/event 内核，`coap_listener` 用真实 UDP socket 且 `port => 0`，`coap_app` 是 app 启动姿态（零 socket、`require_auth` 门控与负控）） |
 
+| SL651-2014（水文遥测，S13-A 模板） | **已支持（只收上行；TCP HEX + ASCII 两种编码；M1/M2/M3；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `sl651_codec` 解码 `SOH 7E7E`（HEX）或单字节 `0x01`（ASCII）+ 中心站 1 + 遥测站 5 + 密码 2 + 功能码 1 + 标识及长度 2（高 4 位方向：上行 0/下行 8，低 12 位正文长度）+ `STX 02`（M1/M2/M4）或 `SYN 16`（M3，后跟总包数 12 位 + 包序号 12 位 = 3 字节）+ 正文 + 结束符（ETX 03/ETB 17/EOT 04/ACK 06/NAK 15/ENQ 05/ESC 1B）+ CRC16（MODBUS init `0xFFFF` poly `0xA001`，覆盖除末 2 字节外整帧，大端）；ASCII 模式每字节写成两个十六进制字符、CRC 覆盖原始 ASCII 字节；`sl651_frame` 处理粘包/拆包/噪声重同步与缓冲上限；`sl651_reassembly` 有界 M3 多包按 `{中心站,遥测站,功能码}` 重组；只发布 `direction => up` 的完整报（ETX）或重组完成的 M3，destination = `sl651/<station-hex>/<function-hex>`，走与 `coap_resource` **同一** publish 缝隙（`broker_event:apply_policy/2` → `broker_queue:append/3` → `broker_subscription:dispatch/2`），原始正文进 payload、解析头进 `proto_meta`（**不含密码**）；连接内回确认：ETB→ACK、完整 ETX→EOT（`confirm_uplink` 可关）、M3 缺包→NAK；凭据 2 字节密码不是身份，`require_auth` 命名 `sl651` 时拒绝启动 | **仅上行**（下行/M4 查询/控制未做）；**不做业务层解析**（元素字典/告警/单位换算在平台侧）；M3 重组是单连接内状态（跨连接/跨节点不共享）；明文 TCP、无 ACL 身份（依赖网络隔离 + `broker_security` 全局姿态）；TCP 坏帧丢弃后从下一起始符重扫，无法区分「坏帧」与「噪声里的伪起始符」；见 ADR-039 与 §4.27 | `apps/broker_proto_sl651/test/`（CT 6 套件：app/codec/frame/reassembly/publish/listener） |
+
 **S9-F（2026-11-12）真实第三方客户端验证**：三个 agent 协议各用**上游官方 SDK** 跑过端到端证据——
 MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）、A2A `a2a-sdk 1.3.0`
 （§4.19），原始输出与跑法在 [`test/protocol-compatibility/s9f/`](../test/protocol-compatibility/s9f/)。
@@ -2325,6 +2327,61 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 **M3 追加（2026-11-18 第四批，边界项推进）**：JetStream MVP 落地（NATS-JS-001~003 最小切片，范围与边界见 §4.6 JetStream 小节）——`nats_jetstream.erl` 订阅 `$JS/API/#` 与 `$JS/ACK/#` 内部主题（复用通用路由零改动），流数据落 `js/<stream>` 目的地、每流 seq 计数器与消费者 refs/游标随 term 文件持久化恢复；Pull consumer 是单成员 shared 组，DeliverPolicy `all` 复用 M1 的 `anchor => earliest`。CT：`nats_jetstream_SUITE` 9/9、`nats_conn_SUITE` 回归 20/20、真实 nats.go 14/14（+3）。**测试暴露并修复的三个真实服务端缺陷**：(1) ack 分支把 gen_server 返回形状 `{noreply, _}` 直接写进了进程状态，首个 `+ACK` 之后所有 `{managed, _}` 调用落入 catch-all 回 `{error, unsupported}`，连接进程随之崩溃（暴露为 fetch 用例 socket closed）；(2) ack 主题被点号化后传给按 `/` 切分的 `ack_tokens`，**所有 `+ACK`/`-NAK` 一直被静默丢弃**（fetch_ack 用例因「已投递未 ack 的 offset 不再被 claim」而假绿，靠重启恢复用例暴露）；(3) `fetch_serve` 的 fold 丢弃 `fetch_deliver` 的状态返回，投递登记的 refs 从未进入进程状态，ack/NAK 永远查不到 seq→offset 映射。另修正测试客户端两处契约错误：`pub/4` 曾丢失 PING 发送（等待服务端根本不会发的 PONG）、`recv_msg` 的 stash 弹出与 socket 读取返回形状不一致。
 
 **整改中明确不改的行为（按文档口径是设计选择，不是缺陷）**：QoS 2 跨崩溃至少一次（MQ-08）、共享订阅单节点（MQ-15）、QoS 0 睡眠丢弃（SN）、`ce-` 前缀与 CloudEvents 百分号编码的既有决策（NATS/Kafka/Pulsar 文档已标注为内部约定）。（2026-11-22：MQ-16 MQTT 3.1 已落地，原「MQTT 3.1 拒绝」不再是设计选择——3.1 CONNECT 现被接受，见 §4.6 与 `docs/mqtt-feature-comparison.md`。）
+
+---
+
+## 4.27 S13-A 追加（2026-12-05）：SL651-2014 水文遥测前端（ADR-039）
+
+> 本节记录第一个**行业遥测协议前端**的边界与实现口径（模板）。后续 HJ 212-2017、DL/T 376.1、DL/T 645-2007(TCP)、JT/T 808、JT/T 1078 复用同一骨架，见总控计划 `docs/superpowers/plans/2026-12-05-industry-protocol-frontends-roadmap.md`。
+
+### 4.27.1 线格式与编码
+
+- **HEX 模式**：`SOH 7E 7E | 中心站1 | 遥测站5 | 密码2 | 功能码1 | 标识及长度2 | STX/SYN | [M3 3 字节] | 正文L | 结束符1 | CRC16 2`。
+- **ASCII 模式**：同样的字段，每字节两字符十六进制，单字节 `SOH 0x01`；CRC 覆盖原始 ASCII 字节。
+- **标识及长度**：高 4 位方向（上行 `0`/下行 `8`），低 12 位**正文长度**；`STX 02` = M1/M2/M4，`SYN 16` = M3（后跟总包数 12 位 + 包序号 12 位 = 3 字节）。
+- **结束符**：ETX `03` / ETB `17` / EOT `04` / ACK `06` / NAK `15` / ENQ `05` / ESC `1B`；未知结束符拒绝。
+- **CRC16**：MODBUS（init `0xFFFF`、poly `0xA001`），覆盖除末 2 字节外整帧，大端。
+- 结论以参考仓库**解码器/规范**为准：`FrameEncoderImpl` 把测站地址写在中心站之前与解码器相反，本实现**中心站 1 字节在前**。
+
+### 4.27.2 连接、分帧与重组
+
+- `sl651_listener`（ranch_protocol）+ `sl651_conn`：每连接一个进程，`ranch:handshake/1` 取 socket 后 `{active, once}` 循环；超出 `idle_timeout_ms` 主动关连接。
+- `sl651_frame:push/3`：粘包一拆多、拆包续接、噪声重同步；**CRC 通过才前进**，坏帧丢弃一字节后重扫；头部声称的长度超 `max_frame_bytes` 立即报错；缓冲超 `max_buffer_bytes` 报错并关连接。
+- `sl651_reassembly`：纯函数、有界 M3 重组，键 `{中心站,遥测站,功能码}`，按包序号存正文，ETB 继续、ETX 收齐拼接、缺包返回缺失包号；上限 `max_multipart_packets` / `max_multipart_bytes`。
+
+### 4.27.3 发布与确认
+
+- **只发布上行**：ETX 完整报直接发布；M3 重组完成才发布（正文替换为拼接结果）；`direction => down` 忽略。
+- destination = `sl651/<station-hex>/<function-hex>`（前缀可配 `destination_prefix`）；`payload` = 原始正文，`payload_encoding => binary`，`persistence => durable`，`reliability => broker_queue:reliability()`；`proto_meta` 含 `client/station/function/function_name/direction/transmission/packet/end_of_text`，**不含密码**。
+- publish 缝隙与 `coap_resource.erl` **完全同构**：`broker_event:apply_policy/2` → `broker_router_hash:route/3` → 每分区 `broker_queue:append/3` → `broker_subscription:dispatch/2`。未新造任何订阅/游标机制。
+- 确认帧由 `sl651_codec:confirm/2` 纯函数构造，连接进程只负责 IO：ETB → ACK；完整 ETX → EOT（`confirm_uplink` 可关）；M3 缺包 → NAK。这是协议级确认，不推进内核游标，也不是 QoS ACK。
+
+### 4.27.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`：supervisor **零子进程、零 socket**（`sl651_app_SUITE:disabled_starts_with_no_children` 钉住）。
+- 2 字节密码是明文、可重放、无绑定，**不是可证明身份**；`broker_security.require_auth` 命名 `sl651` 时本 app **拒绝启动**（`{error, {require_auth_unsupported, sl651}}`），其它协议名不影响本 app。
+- 明文 TCP、无 ACL 身份；需要身份时在网关层做，不在这个协议里假装有。
+
+### 4.27.5 已知限制（与 ADR-039 D7 对齐）
+
+- **仅上行**：下行/M4 查询/控制未做。
+- **不做业务解析**：元素字典、告警、单位换算在平台侧；`payload` 是原始正文。
+- **M3 重组是单连接内状态**：跨连接/跨节点不共享。
+- **坏帧与伪起始符不可区分**：坏帧丢弃后从下一起始符重扫。
+- **未做外部第三方客户端证据**：参考仓库为 Java/Netty 实现，非可直连的终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+
+### 4.27.6 证据路径
+
+`apps/broker_proto_sl651/test/` 六个 CT 套件：
+
+| 套件 | 例数 | 覆盖 |
+|---|---|---|
+| `sl651_app_SUITE` | 4 | 出厂零子进程、`enabled` 起 listener、`require_auth` 外科式门控 |
+| `sl651_codec_SUITE` | 11 | CRC 已知向量、HEX/ASCII 解码、M3 包信息、坏 CRC/未知起始/未知结束、编码往返、确认帧逐字节 |
+| `sl651_frame_SUITE` | 5 | 粘包、拆包、噪声重同步、超长帧、缓冲超限 |
+| `sl651_reassembly_SUITE` | 6 | ETB 继续、乱序完成、缺包报告、重复包不重复计数、上限拒绝、完成后清理 |
+| `sl651_publish_SUITE` | 3 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 不含密码 |
+| `sl651_listener_SUITE` | 5 | 真实 TCP：单报发布+EOT、M3 两包重组+ACK/EOT、坏 CRC 后连接存活、ASCII 发布、空闲超时关连接 |
 
 ---
 
