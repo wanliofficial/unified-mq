@@ -1,0 +1,33 @@
+{application, broker_proto_sl651, [
+    {description, "SL651-2014 hydrological telemetry front-end: TCP listener, own codec, report routing"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {mod, {broker_proto_sl651_app, []}},
+    %% Same app family as CoAP: message kernel facades + broker_security. `ranch'
+    %% is here because SL651 is TCP, not UDP.
+    {applications, [kernel, stdlib, sasl, ssl, ranch,
+                    broker_core, broker_metrics, broker_router, broker_queue,
+                    broker_subscription, broker_event, broker_security,
+                    broker_retain]},
+    {env, [
+        %% Ship default: no socket at all.
+        {enabled, false},
+        %% `[#{port => 5000}]'; CT uses `#{port => 0}' so the kernel picks.
+        {listeners, []},
+        %% Single frame ceiling, enforced while framing.
+        {max_frame_bytes, 65535},
+        %% Connection read-buffer ceiling (half-frames, noise).
+        {max_buffer_bytes, 262144},
+        {idle_timeout_ms, 300000},
+        {max_connections, 1024},
+        %% Destination prefix: `sl651/<station-hex>/<function-hex>'.
+        {destination_prefix, <<"sl651">>},
+        %% Confirm an uplink ETX with EOT; ETB always gets ACK.
+        {confirm_uplink, true},
+        %% M3 reassembly bounds.
+        {max_multipart_packets, 4096},
+        {max_multipart_bytes, 1048576},
+        %% Publish tenant; undefined means broker_security:default_tenant/0.
+        {tenant_id, undefined}
+    ]}
+]}.
