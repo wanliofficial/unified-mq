@@ -13,7 +13,7 @@
 -module(sl651_codec).
 
 -export([crc16/1, frame_size/1, decode/1, encode/1, confirm/2,
-         end_byte/1, end_atom/1, function_name/1]).
+         function_name/1]).
 
 -type mode() :: hex | ascii.
 -type end_sym() :: etx | etb | eot | ack | nak | enq | esc.
