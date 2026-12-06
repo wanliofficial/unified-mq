@@ -66,6 +66,7 @@ S5 为每个协议交付「一份独立测试套件 + 能力矩阵的一行」�
 | DL/T 376.1（用电信息采集，S13 P2） | **已支持（只收上行；TCP 二进制定界帧；逐帧独立发布；不做 AFN 业务与协议确认；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `dlt376_codec` 解码 `68` + 长度域 4 字节（两组相同 2 字节小端 `L16`，`FLen = L16 bsr 2`，低 2 位 `length_flags`）+ `68` + 控制域 1 + 地址域 `A1`(2 BE) + `A2`(2 BE) + `A3`(1) + 用户数据 `FLen-6` + 算术校验和 1（控制域到用户数据末模 256，含 5 字节地址）+ `16`；`UserData` 首两字节按结构位置读作 `afn`/`seq`，其余不透明；`dlt376_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 16391 / `max_buffer_bytes` 65536）；destination = `dlt376/<addr-hex>`（5 字节地址大写十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始 `userData`、`proto_meta` 含 `control/a1/a2/a3/address/afn/seq/length/length_flags/checksum`；**不回任何确认**（376.1 确认属 AFN 应用层，超出上行落地范围）；凭据 5 字节地址不是身份，`require_auth` 命名 `dlt376` 时拒绝启动 | **仅上行**（下行命令与 AFN 业务解析未做）；**不做协议确认**（终端若要求应用层确认需平台侧另实现）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `68` 重扫，无法区分「坏帧」与「噪声里的伪 `68`」；长度域解释以 `go3761` 源码与真实样例为准，遇终端变体需抓包复核；见 ADR-041 与 §4.29 | `apps/broker_proto_dlt376/test/`（CT 5 套件，共 30 例：app/codec/frame/publish/listener） |
 | DL/T 645-2007（电能表，S13 P3，**仅 TCP**） | **已支持（只收上行；TCP 二进制转义帧；逐帧独立发布；不做任何应答；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `dlt645_codec` 解码 `[前导 FE*]` + `68` + 地址域 6（BCD，低字节先发）+ `68` + 控制码 1 + 数据长度 1 + 数据域（线上每字节 `+0x33`，解码 `-0x33`）+ 算术校验和 1（第一个 `68` 到数据域末模 256，含地址/第二 `68`/控制/长度/编码数据，**不含前导**）+ `16`；`dlt645_frame` 处理粘包/拆包/噪声/前导重同步与缓冲上限（`max_frame_bytes` 267 / `max_buffer_bytes` 65536）；destination = `dlt645/<addr-bcd-hex>`（显示序 6 字节地址大写十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 解码后的数据域、`proto_meta` 含 `addr/addr_bcd/control/func_code/is_response/abnormal/data_len/checksum/preamble_len`；**不回任何字节**（主从问答的协议侧留给平台）；凭据 6 字节地址不是身份，`require_auth` 命名 `dlt645` 时拒绝启动 | **仅 TCP**（串口 RTU 主/从全部排除）；**仅上行**（不充当主站发请求、也不回响应）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `68` 重扫，无法区分「坏帧」与「噪声里的伪 `68`」；流式路径不保留前导计数；见 ADR-042 与 §4.30 | `apps/broker_proto_dlt645/test/`（CT 5 套件，共 32 例：app/codec/frame/publish/listener） |
 | JT/T 808（车联网，S13 P4） | **已支持（只收上行；TCP `0x7E` 定界 + 转义 + XOR；分包重组；逐消息独立发布；不回任何字节；不做主动安全业务；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt808_codec` 解码 `7E` + MsgID 2（BE）+ 消息体属性 2（BE）+ `[版本 1 = 0x01 + 手机号 10（BCD）]` 或 `手机号 6（BCD）` + 流水号 2（BE）+ `[总包数 2 | 包序号 2]`（分包项共 4 字节，无 pkg id）+ 消息体（BodyLen）+ XOR 校验 1 + `7E`；正文 `7D 01`→`7D`、`7D 02`→`7E` 转义还原（裸 `7E` 只在边界）；消息体属性低 10 位（`0x03FF`）= BodyLen、bit13（`0x2000`）= 分包、bit14（`0x4000`）= 2019 版、bit10（`0x0400`）= RSA；头长（不含 CS/定界）2013 不分包 12 / 2013 分包 16 / 2019 不分包 17 / 2019 分包 21；`jt808_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 8192 / `max_buffer_bytes` 65536）；`jt808_reassembly` 按 `{手机号,消息ID,流水号}` 有界重组分包、集齐后清分包位并拼接消息体；destination = `jt808/<phone-hex>/<msg-id-hex>`（手机号原始字节大写十六进制 + 4 位消息 ID 十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始消息体（不含帧头/属性/手机号/流水号/分包项/校验/定界）、`proto_meta` 含 `phone/phone_hex/msg_id/msg_id_name/version2019/seq/has_pkg/pkg_total/pkg_seq/pkg_pieces/body_attr/body_len/checksum/reassembled`；凭据 6/10 字节 BCD 手机号不是身份，`require_auth` 命名 `jt808` 时拒绝启动 | **仅上行**（下行业务命令未做）；**不做平台应答**（`0x8001`/`0x8100`/`0x9105` 等应答需平台侧另实现，与 SL651/HJ 212 的链路/命令应答不同）；**不做主动安全业务**（区域/苏标/粤标报警判定、驾驶行为分析留平台）；**不做消息体业务解析**（`payload` 是原始字节）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `7E` 重扫，无法区分「坏帧」与「噪声里的伪 `7E`」；分包键 `{手机号,消息ID,流水号}` 在终端复用时理论上有串键风险；见 ADR-043 与 §4.31 | `apps/broker_proto_jt808/test/`（CT 6 套件，共 39 例：app/codec/frame/reassembly/publish/listener） |
+| JT/T 1078（音视频，S13 P5，**只收流落地**） | **已支持（只收上行媒体流；TCP `30 31 63 64` 魔法字定界；按 `{sim,channel,pt}` 帧聚合为不透明 blob；逐帧独立发布；不转码/不重封装/不分发；不回任何字节；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt1078_codec` 解码 `30 31 63 64` + V/P/X/CC（`0x81`）+ M/PT + 包序号 2（BE）+ SIM（BCD[`sim_bytes`]，2016 为 6、粤标为 10）+ 逻辑通道 1 + 数据类型/分包标记 1（DataType 0=I/1=P/2=B/3=音频/4=透传；Subpackage 0=原子/1=首/2=中/3=末）+ `[时间戳 8]`（透传无）+ `[LastI 2 + LastF 2]`（仅视频）+ 数据体长度 2（BE）+ 数据体；头长（`sim_bytes=6`，含魔法）视频 30 / 音频 26 / 透传 18，长度字偏移视频 28 / 音频 24 / 透传 16；无转义、无校验、无填充，靠魔法字与长度字分帧；`jt1078_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_packet_bytes` 2048 / `max_buffer_bytes` 65536）；`jt1078_aggregate` 按 `{sim,channel,pt}` 把媒体体按到达顺序聚合、在帧边界（`M=1` 或原子/末包）emit 一个 blob、超 `max_stream_bytes` 截断并标 `truncated`、关闭/空闲时 flush 半帧、`max_streams` 限并发累加器；destination = `jt1078/<sim-hex>/<channel-hex>`（SIM 原始字节大写十六进制 + 2 位通道十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 该帧原始媒体体（不含魔法/固定头/长度字）、`proto_meta` 含 `sim/sim_hex/channel/payload_type/payload_type_name/data_type/data_type_name/stream_type/sn_first/sn_last/packet_count/bytes/truncated/frame_boundary/timestamp/last_iframe_interval/last_frame_interval`；凭据 6/10 字节 BCD SIM 不是身份，`require_auth` 命名 `jt1078` 时拒绝启动 | **只收流落地**（不转码、不重封装 FLV/HLS/PS、不做 RTP/WS 分发、不解析媒体负载语义）；**不回任何字节**（媒体连接无应答；控制信令 `0x9101`/`0x9102`/`0x9105` 由 P4 的 JT/T 808 通道负责）；明文 TCP、无 ACL 身份；坏包头丢弃一字节后重扫，无法区分「坏帧」与「噪声里的伪 `30 31 63 64`」；同通道同 PT 交错发多帧而未置位边界标志时理论上有跨帧拼接；仅支持 `sim_bytes=6`（2016）与 `10`（粤标）；见 ADR-044 与 §4.32 | `apps/broker_proto_jt1078/test/`（CT 6 套件，共 39 例：app/codec/frame/aggregate/publish/listener） |
 
 **S9-F（2026-11-12）真实第三方客户端验证**：三个 agent 协议各用**上游官方 SDK** 跑过端到端证据——
 MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）、A2A `a2a-sdk 1.3.0`
@@ -2601,6 +2602,66 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 | `jt808_reassembly_SUITE` | 7 | 不分包透传、两片按序/乱序重组、独立键不混、超片数、坏片号、超字节 |
 | `jt808_publish_SUITE` | 4 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 字段、重组包 meta 标记 |
 | `jt808_listener_SUITE` | 5 | 真实 TCP：单帧发布、一次发送两帧都发布、两分包片重组落地、坏校验后连接存活且好帧落地、空闲超时关连接 |
+
+---
+
+## 4.32 S13 追加（2026-12-06）：JT/T 1078 音视频流前端（只收流落地，ADR-044）
+
+> 本节记录**第六个行业遥测协议前端**（总控计划 P5）的边界与实现口径，沿用 §4.27 已签认的模板骨架。与前五个「信令/报文」协议不同，它是**纯媒体流**：包内无转义、无校验、无应答，只有固定的媒体包头 + 不透明媒体体，包与包首尾相接，只靠 `30 31 63 64` 魔法字与长度字分帧；连接无握手，终端收 `0x9101` 后连媒体口即持续发流。**只收流落地**。
+
+### 4.32.1 线格式与编码
+
+- **媒体包**：`30 31 63 64 | V/P/X/CC(1)=0x81 | M/PT(1) | SN(2 BE) | SIM(BCD[sim_bytes]) | Channel(1) | DataType/Subpackage(1) | [Timestamp(8)] | [LastI(2)+LastF(2)] | BodyLen(2 BE) | Body`。
+- **V/P/X/CC**：`0x81`（V=2,P=0,X=0,CC=1）。**M** = 完整数据帧边界标志；**PT** = 负载类型（98=H264、99=H265、6=G711A 等）。
+- **DataType**：0=I、1=P、2=B、3=音频、4=透传；**Subpackage**：0=原子、1=首包、2=中间包、3=末包。
+- **条件字段**：透传（DataType=4）**无**时间戳与区间；音频（3）**有**时间戳、**无**区间；视频（0/1/2）**有**时间戳 + LastI + LastF。
+- **头长（`sim_bytes=6`，含魔法与长度字，不含体）**：视频 30、音频 26、透传 18；**长度字偏移**：视频 28、音频 24、透传 16；整包长 = 长度字偏移 + 2 + BodyLen。
+- **SIM 长度可配**：`sim_bytes=6`（JT/T 1078-2016）或 `10`（粤标）；后者使 DataType 之后所有偏移整体右移。
+- **无转义、无校验、无填充**；首尾相接，只靠魔法字与长度字分帧。
+- **真实向量逐字节钉死**（生成器与参考算法逐字节一致、并用 SmallChi/JT1078 README 官方向量核对）：视频 P 帧 `3031636481E20001011234567810011000000000000003E8028000280005000001AABB`；I 帧三片 `303163648162000B012345678901020100000000000007D0000000000006000000010101` / `…000C…020202` / `…000D…030303`（M=0,0,1，sub=1,2,3）；音频 `303163648186000501123456781001300000000000000BB8000401020304`（PT=6，无区间）；透传 `303163648180000601123456781001400003090909`（无时间戳/区间）。
+
+### 4.32.2 连接与分帧
+
+- `jt1078_listener`（ranch_protocol）+ `jt1078_conn`：每连接一个进程，`ranch:handshake/1` 取 socket 后 `{active, once}` 循环；超出 `idle_timeout_ms` 主动关连接。
+- `jt1078_frame:push/4,5`：找 `30 31 63 64`，读包头驱动的长度字，**凑齐整包才前进**；坏 DataType、不可信长度、解码失败均丢一字节重扫；保留末 3 字节让跨块魔法字不丢；缓冲超 `max_buffer_bytes`（65536）报 `buffer_too_large`，包长超 `max_packet_bytes`（2048）视为坏帧重同步。
+
+### 4.32.3 聚合、发布与应答
+
+- **分组键** `{Sim, Channel, PayloadType}`：同通道视频（PT=98）与音频（PT=6）各走各的累加器，绝不混字节。
+- **聚合粒度 = 媒体帧**：媒体体按到达顺序追加；当 **`M=1`** 或 **分包标记为 0（原子）/ 3（末包）**时立即 emit 一个 blob 并清空该键。
+- **上限**：某键累计字节超 `max_stream_bytes`（默认 4 MiB）立即 emit 并标 `truncated => true`、重新累加；`max_streams`（默认 64）限单连接并发累加器，超限报 `too_many_streams`。
+- **关闭 / 空闲**：`flush` 所有未 emit 的键，逐条发布后关连接（突然停流的半帧不丢）。
+- destination = `jt1078/<sim-hex>/<channel-hex>`（SIM 原始字节大写十六进制 + 2 位通道十六进制；前缀可配 `destination_prefix`）；不同 PT 的 blob 落同一 destination，`proto_meta.payload_type` 区分。`payload` = 该帧原始媒体体、`payload_encoding => binary`、`persistence => durable`、`reliability => broker_queue:reliability()`；`proto_meta` 含 `client/sim/sim_hex/channel/payload_type/payload_type_name/data_type/data_type_name/stream_type/sn_first/sn_last/packet_count/bytes/truncated/frame_boundary/timestamp/last_iframe_interval/last_frame_interval`。
+- publish 缝隙与 `coap_resource.erl` **完全同构**：`broker_event:apply_policy/2` → `broker_router_hash:route/3` → 每分区 `broker_queue:append/3` → `broker_subscription:dispatch/2`。
+- **不回任何字节**：媒体连接无平台应答；控制信令 `0x9101`/`0x9102`/`0x9105` 由 P4 的 JT/T 808 信令通道负责，本 app 不碰。
+
+### 4.32.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`：supervisor **零子进程、零 socket**（`jt1078_app_SUITE:disabled_starts_with_no_children` 钉住）；`enabled => true` 时每个 listener 起一个 ranch child。
+- 6/10 字节 BCD SIM 是**终端标识**，不是可证明的秘密；`broker_security.require_auth` 命名 `jt1078` 时本 app **拒绝启动**（`{error, {require_auth_unsupported, jt1078}}`），其它协议名不影响本 app。
+- 明文 TCP、无 ACL 身份；需要身份时在网关层做。
+
+### 4.32.5 已知限制（与 ADR-044 对齐）
+
+- **只收流落地**：不转码、不重封装（FLV/HLS/PS）、不做 RTP/RTSP/WS 分发、不解析媒体负载语义（NALU/关键帧/音视频同步留消费侧）。
+- **不回任何字节**：媒体连接无应答；控制信令归 P4。
+- **坏帧与伪魔法字不可区分**：坏包头丢弃一字节后从下一 `30 31 63 64` 重扫。
+- **跨帧拼接风险**：同通道同 PT 交错发多帧而未置位边界标志时，理论上会跨帧拼接（按协议 M 位/分包标记应正确置位）。
+- **SIM 长度**：仅支持 `sim_bytes=6`（2016）与 `10`（粤标）；其它厂商变体需以实际抓包复核。
+- **未做外部第三方客户端证据**：参考仓库为 Java/Go 服务端实现，非可直连车载终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+
+### 4.32.6 证据路径
+
+`apps/broker_proto_jt1078/test/` 六个 CT 套件（共 39 例）：
+
+| 套件 | 例数 | 覆盖 |
+|---|---|---|
+| `jt1078_app_SUITE` | 4 | 出厂零子进程、`enabled` 起 listener、`require_auth` 外科式门控、无关协议名照常起 |
+| `jt1078_codec_SUITE` | 11 | 视频 P 帧/I 帧三片/音频/透传/SIM=10 五类逐字节、头长与长度字、`more`、坏魔法字、坏 DataType、编码往返 |
+| `jt1078_frame_SUITE` | 8 | 单包、一次两包、跨块续接、噪声重同步、坏 DataType 重同步、部分包 `more`、魔法字跨块、缓冲超限 |
+| `jt1078_aggregate_SUITE` | 7 | 原子帧即发、分片末包重组、sim-hex 大小写、独立键不混、上限截断重置、flush 半帧、超并发流 |
+| `jt1078_publish_SUITE` | 4 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 字段、分片 blob meta 标记 |
+| `jt1078_listener_SUITE` | 5 | 真实 TCP：单帧发布、一次发送两帧都发布、三片分帧重组为一 blob、半帧关闭 flush、空闲超时关连接 |
 
 ---
 

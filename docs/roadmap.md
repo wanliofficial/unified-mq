@@ -589,7 +589,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 ---
 
-## 15. S13 — 行业遥测协议前端（进行中，SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 + JT/T 808 已交付）
+## 15. S13 — 行业遥测协议前端（进行中，SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 + JT/T 808 + JT/T 1078 已交付）
 
 > 目标：为 UnifiedMQ 增加 5 个行业遥测协议族（6 个协议规范）的**非串口**前端，复用既有 `broker_router` destination + `broker_queue` WAL + `broker_subscription` 投递语义。总控计划与各子计划在 `docs/superpowers/plans/2026-12-05-*`。
 
@@ -602,7 +602,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | DL/T 376.1 用电采集 | ✅ **已交付（S13 P2）** | TCP | — |
 | DL/T 645-2007 电能表 | ✅ **已交付（S13 P3，仅 TCP）** | TCP | 串口 RTU 主/从 |
 | JT/T 808 车联网 | ✅ **已交付（S13 P4）** | TCP（服务端） | 区域/苏标/粤标主动安全业务逻辑 |
-| JT/T 1078 音视频 | ✅ 待做（P5，**只收流落地**） | TCP | 转码 / RTP / FLV / HLS / WS 分发 |
+| JT/T 1078 音视频 | ✅ **已交付（S13 P5，只收流落地）** | TCP | 转码 / RTP / FLV / HLS / WS 分发 |
 
 ### 15.2 分期
 
@@ -613,7 +613,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | P2 | DL/T 376.1（二进制帧 + 控制域，**已交付**） | P0 验收通过 |
 | P3 | DL/T 645-2007 TCP（`+0x33` 数据域、前导 FE，**已交付**） | P0 验收通过 |
 | P4 | JT/T 808（0x7E 转义 + XOR + BCD 手机号 + 分包，**已交付**） | P0 验收通过 |
-| P5 | JT/T 1078（复用 JT808 信令 + 媒体连接聚合落地） | P4 验收通过 |
+| P5 | JT/T 1078（复用 JT808 信令 + 媒体连接聚合落地，**已交付**） | P4 验收通过 |
 
 ### 15.3 已交付：SL651-2014（S13-A，2026-12-05）
 
@@ -662,7 +662,18 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 - **测试**：6 套件（app 4 / codec 12 / frame 7 / reassembly 7 / publish 4 / listener 5 = 39 例），覆盖出厂零 socket、逐字节线格式与 XOR（2013/2019/分包五组向量）、`0x7E` 转义往返、粘包拆包噪声、分包按序/乱序/独立键重组与上限、真实 WAL 发布、真实 TCP 落地（含分包重组）与空闲超时。变异自检：XOR 算法、长度掩码、转义表、2019 手机号长度四处均使测试变红。
 - **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例（示例端口 5004）。
 
-### 15.8 每期验收门禁
+### 15.8 已交付：JT/T 1078（S13 P5，音视频流，只收流落地，2026-12-06）
+
+- **app**：`apps/broker_proto_jt1078/`（app/sup/listener/conn + `jt1078_codec`/`jt1078_frame`/`jt1078_aggregate`/`jt1078_publish`），出厂 `enabled => false` 零 socket。
+- **线格式**：`30 31 63 64` + V/P/X/CC（`0x81`）+ M/PT + 包序号 2（BE）+ SIM（BCD[`sim_bytes`]）+ 逻辑通道 1 + 数据类型/分包标记 1 + `[时间戳 8]`（透传无）+ `[LastI 2 + LastF 2]`（仅视频）+ 数据体长度 2（BE）+ 数据体；头长（`sim_bytes=6`）视频 30 / 音频 26 / 透传 18，长度字偏移 28/24/16；无转义、无校验、无填充，靠魔法字与长度字分帧；`sim_bytes` 支持 6（2016）与 10（粤标）。
+- **聚合**：`jt1078_aggregate` 按 `{sim,channel,pt}` 把媒体体按到达顺序聚合，在帧边界（`M=1` 或原子/末包）emit 一个 blob，超 `max_stream_bytes` 截断并标 `truncated`，关闭/空闲 flush 半帧，`max_streams` 限并发累加器。
+- **destination**：`jt1078/<sim-hex>/<channel-hex>`（SIM 原始字节大写十六进制 + 2 位通道十六进制）。
+- **边界**：**只收流落地**——不转码、不重封装（FLV/HLS/PS）、不做 RTP/RTSP/WS 分发、不解析媒体负载语义；**不回任何字节**（媒体连接无应答，控制信令 `0x9101`/`0x9102`/`0x9105` 由 P4 的 JT/T 808 通道负责）。
+- **ADR**：`docs/adr/044-jt1078-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.32。
+- **测试**：6 套件（app 4 / codec 11 / frame 8 / aggregate 7 / publish 4 / listener 5 = 39 例），覆盖出厂零 socket、逐字节媒体头（视频/音频/透传/SIM=10）、`30 31 63 64` 重同步/粘包/拆包/坏头、按 `{sim,channel,pt}` 帧聚合与上限截断、真实 WAL 发布、真实 TCP 收流落地与半帧关闭 flush。变异自检：视频长度偏移、魔法字校验、帧边界谓词、上限截断阈值、sim-hex 大小写五处均使测试变红（sim-hex 为补齐大小写覆盖新增向量后变红）。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例（示例媒体端口 1078）。
+
+### 15.9 每期验收门禁
 
 - `rebar3 ct` 全量通过；
 - `rebar3 dialyzer` 无新增告警；
@@ -710,6 +721,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | ADR-041 | DL/T 376.1 用电信息采集前端边界：自写二进制帧编解码、只发布上行、不做 AFN 业务与协议确认 | S13 P2（已采纳） |
 | ADR-042 | DL/T 645-2007 电能表前端边界：仅 TCP、自写二进制帧编解码、只发布上行、不做任何应答 | S13 P3（已采纳） |
 | ADR-043 | JT/T 808 车联网前端边界：自写 0x7E 转义帧编解码、分包重组、只发布上行、不做平台应答与主动安全业务 | S13 P4（已采纳） |
+| ADR-044 | JT/T 1078 音视频流前端边界：自写媒体包头编解码、按 {sim,channel,pt} 帧聚合、只收流落地、不转码不分发 | S13 P5（已采纳） |
 
 ### 15.2 文档产出物
 
