@@ -38,3 +38,12 @@ ERLPA="$(for d in _build/default/lib/*/ebin; do printf -- '-pa %s ' "$d"; done)"
 erl -noshell -pa "$HERE" $ERLPA -eval 'conformance_golden:main()'
 
 echo "[conf] done: $CONF_RESULTS/golden_vectors.json"
+echo "[conf]"
+echo "[conf] next: the golden vectors are codec-level. To replay them through REAL listeners,"
+echo "[conf] run the four conformance CT suites (see README.md '怎么跑'):"
+echo "[conf]   rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_conformance_golden_SUITE"
+echo "[conf]   rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_e2e_conformance_SUITE"
+echo "[conf]   rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_multi_front_end_SUITE"
+echo "[conf]   rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_reference_client_SUITE"
+echo "[conf] (the last one drives the non-Erlang Python reference client; it is first-party"
+echo "[conf]  evidence, NOT a third-party client -- see README.md for what remains open.)"

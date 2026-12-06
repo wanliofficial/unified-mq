@@ -69,12 +69,22 @@ rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_reference_clie
 rebar3 ct
 ```
 
-跨语言参考客户端也可独立跑（先自己起一个监听器）：
+跨语言参考客户端也可**独立跑**（不经 `rebar3 ct`，先自己起一个监听器、再用脚本指向它）：
 
 ```bash
+# 在一个 rebar3 shell 里起监听器（关键：listeners 环境在唯一一次 start 之前设好；
+# 不要用 stop/改 env/restart 那套，会和 ranch 抢端口绑定失败）：
+#   > application:set_env(broker_proto_sl651, enabled, true).
+#   > application:set_env(broker_proto_sl651, confirm_uplink, true).
+#   > application:set_env(broker_proto_sl651, listeners, [#{port => 55555, ref => demo}]).
+#   > application:start(broker_proto_sl651).
+# 然后用脚本指向它（可用 port=>0 + ranch:get_port({demo,ct}) 取临时端口）：
 bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh \
-     <port> hj212 upload_cn2011_flag5
+     55555 sl651 timing_etx
+#   -> [client] PASS: reply matches outbound_reply_hex (17 bytes) byte-for-byte
 ```
+
+> 这条独立路径已端到端真跑验证（SL651 / HJ 212 两应答族都对**非 CT 起、脚本另起 CWD** 的监听器拿到逐字节命中的回包）。验证过程中它抓出并修掉了一个真实缺陷：脚本原本把自己所在目录又拼了一层 `client/`，导致找不到 Python。CT 套件因为直接调 `.py` 不走这个壳，此前没暴露它。
 
 ## 把契约跑在真实监听器上（server 侧 e2e）
 
@@ -98,7 +108,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
   - **应答族逐向量复验**：HJ 212 `upload_cn2011_flag5`（CN=9014 回包逐字节命中）+ HJ 212 `noack_cn2011_flag4`（应答族但 A-bit 清零、此帧**不回包**，客户端须观测到 socket 静默）+ SL651 `timing_etx` 与 `ascii_etx`（两帧都回 EOT confirm，逐字节命中）；
   - **每族一条只入向量**：DL/T 376、DL/T 645、JT/T 808、JT/T 1078 各一条 golden 帧，断言服务器在此 socket 上**不回任何包**——把客户端的「静默」负向分支在四个族上都跑一遍；
   - **并发回复隔离**（跨运行时版）：SL651 开**三个并发客户端**、各带**不同站号**（用出厂 codec 重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的站号**；HJ 212 开三个并发客户端发**同一** golden 上传帧，断言**每个连接都恰好收到一条回包**（回复隔离是「按连接」而非「按内容」）。这是 `s13_multi_front_end_SUITE` 的并发回复隔离结论，换成**非 Erlang 进程**再验一遍——单连接测试抓不到的「回复串到别的 socket」类 bug，从外部运行时也设了护栏。
-- **`client/run_reference_client.sh`**：CT 之外的独立跑法——先自己起一个监听器，再用本脚本指向它。
+- **`client/run_reference_client.sh`**：CT 之外的独立跑法——先自己起一个监听器（`listeners` 环境在唯一一次 start 前设好，别 stop/restart），再用本脚本指向它。已端到端真跑验证两应答族（见上「怎么跑」）。
 
 > 边界（务必看清）：这是**第一方**证据——「我们的 Python、我们的契约、跨运行时验服务器确实照做」。它**不是**第三方客户端证据：不是厂家 SDK、不是真实终端、没有跨厂商互操作。它把「无客户端证据」从「完全缺」收窄到「缺真正的外部客户端」，但**不关闭**下面的清单。客户端**故意不解码协议**（解码是 codec 侧的活、由 freshness 套件守），只当个薄见证者。
 
