@@ -589,7 +589,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 ---
 
-## 15. S13 — 行业遥测协议前端（进行中，SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 + JT/T 808 + JT/T 1078 已交付）
+## 15. S13 — 行业遥测协议前端（**全部交付**：SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 + JT/T 808 + JT/T 1078 已交付）
 
 > 目标：为 UnifiedMQ 增加 5 个行业遥测协议族（6 个协议规范）的**非串口**前端，复用既有 `broker_router` destination + `broker_queue` WAL + `broker_subscription` 投递语义。总控计划与各子计划在 `docs/superpowers/plans/2026-12-05-*`。
 
