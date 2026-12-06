@@ -17,8 +17,6 @@
 
 -include_lib("common_test/include/ct.hrl").
 
-all() -> [hj212_reply, sl651_reply, publish_only_silent].
-
 init_per_suite(Config) ->
     lists:foreach(fun(A) -> _ = application:load(A) end,
                   [broker_storage, broker_router, broker_queue,
@@ -32,36 +30,63 @@ end_per_suite(_) -> ok.
 init_per_testcase(_Case, Config) -> Config.
 end_per_testcase(_Case, _Config) -> stop_all(), ok.
 
-%% HJ 212 upload: the Python client sends the golden inbound and asserts the
-%% exact CN=9014 answer comes back on its own socket.
-hj212_reply(Config) ->
-    Port = boot(hj212, Config),
-    Script = client_script(),
-    Out = os:cmd("python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
-                 " --proto hj212 --variant upload_cn2011_flag5 2>&1"),
-    ct:pal("~s", [Out]),
-    assert_client_passed(hj212, Out).
+%% Data-driven cross-runtime matrix. Each row boots a real listener, drives the
+%% Python reference client with that proto/variant over a real socket, and asserts
+%% the client printed PASS with no FAIL/Traceback. The matrix is the cross-runtime
+%% counterpart to s13_e2e_conformance_SUITE: same golden vectors, same real boot,
+%% but the asserting witness is a non-Erlang process.
+%%
+%% Coverage intent:
+%%   * every one of the six families is driven at least once;
+%%   * both SL651 answering vectors (timing_etx + ascii_etx) are re-verified;
+%%   * HJ 212 upload answers AND the noack variant stays silent on the socket --
+%%     a replying family whose A-bit-clear frame draws no reply, checked live;
+%%   * a representative publish-only vector for each non-replying family
+%%     exercises the client's "server sends nothing back" negative branch.
+all() ->
+    [ reply_silent_noack,
+      sl651_timing_reply, sl651_ascii_reply,
+      hj212_upload_reply,
+      dlt376_silent, dlt645_silent, jt808_silent, jt1078_silent ].
 
-%% SL651 timing: the Python client sends the golden timing frame and asserts the
-%% exact EOT confirm comes back on its own socket.
-sl651_reply(Config) ->
-    Port = boot(sl651, Config),
-    Script = client_script(),
-    Out = os:cmd("python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
-                 " --proto sl651 --variant timing_etx 2>&1"),
-    ct:pal("~s", [Out]),
-    assert_client_passed(sl651, Out).
+%% HJ 212 noack (A-bit clear): a replying family, but this frame draws NO reply.
+%% The client must observe silence on its own socket -- the cross-runtime version
+%% of the e2e suite's "noack publishes but does not answer" assertion.
+reply_silent_noack(Config) ->
+    run(hj212, noack_cn2011_flag4, Config).
 
-%% Publish-only front end: the Python client sends a golden frame and asserts the
-%% server sends NOTHING back on the socket (the only honest negative a socket
-%% client can observe). DL/T 376 is used as the representative publish-only family.
-publish_only_silent(Config) ->
-    Port = boot(dlt376, Config),
+sl651_timing_reply(Config) ->
+    run(sl651, timing_etx, Config).
+
+sl651_ascii_reply(Config) ->
+    run(sl651, ascii_etx, Config).
+
+hj212_upload_reply(Config) ->
+    run(hj212, upload_cn2011_flag5, Config).
+
+dlt376_silent(Config) ->
+    run(dlt376, synth_l8, Config).
+
+dlt645_silent(Config) ->
+    run(dlt645, read_data, Config).
+
+jt808_silent(Config) ->
+    run(jt808, loc_2013, Config).
+
+jt1078_silent(Config) ->
+    run(jt1078, video_p, Config).
+
+%% Boot the front end, drive the Python client with Proto/Variant, assert PASS.
+run(Proto, Variant, Config) when is_atom(Variant) ->
+    run(Proto, atom_to_list(Variant), Config);
+run(Proto, Variant, Config) ->
+    Port = boot(Proto, Config),
     Script = client_script(),
-    Out = os:cmd("python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
-                 " --proto dlt376 --variant synth_l8 2>&1"),
-    ct:pal("~s", [Out]),
-    assert_client_passed(publish_only, Out).
+    Cmd = "python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
+          " --proto " ++ atom_to_list(Proto) ++ " --variant " ++ Variant ++ " 2>&1",
+    Out = os:cmd(Cmd),
+    ct:pal("~s ~s~n~s", [Proto, Variant, Out]),
+    assert_client_passed({Proto, Variant}, Out).
 
 %%%_* Boot (mirrors s13_e2e_conformance_SUITE) -----------------------------
 
