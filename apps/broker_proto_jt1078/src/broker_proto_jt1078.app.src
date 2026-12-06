@@ -1,0 +1,36 @@
+{application, broker_proto_jt1078, [
+    {description, "JT/T 1078-2016 realtime audio/video stream front-end: TCP server listener, 30 31 63 64 media-packet framing, per-{sim,channel,pt} frame aggregation, opaque stream landing (no transcoding/distribution)"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {mod, {broker_proto_jt1078_app, []}},
+    %% Same app family as CoAP/SL651/HJ212/DLT376/DLT645/JT808: message kernel
+    %% facades + broker_security.
+    {applications, [kernel, stdlib, sasl, ssl, ranch,
+                    broker_core, broker_metrics, broker_router, broker_queue,
+                    broker_subscription, broker_event, broker_security,
+                    broker_retain]},
+    {env, [
+        %% Ship default: no socket at all.
+        {enabled, false},
+        %% `[#{port => 1078}]'; CT uses `#{port => 0}' so the kernel picks.
+        {listeners, []},
+        %% JT/T 1078-2016 SIM is BCD[6]. The Guangdong (粤标) variant is BCD[10];
+        %% raise this to 10 to parse that variant (all header offsets shift).
+        {sim_bytes, 6},
+        %% A standard media body is <= 950 bytes; allow headroom for variants.
+        {max_packet_bytes, 2048},
+        %% Connection read-buffer ceiling (half packets, noise).
+        {max_buffer_bytes, 65536},
+        %% Per-stream aggregation ceiling: a media frame larger than this is
+        %% emitted in truncated pieces rather than growing unbounded.
+        {max_stream_bytes, 4194304},
+        %% Ceiling on concurrent {sim,channel,pt} accumulators per connection.
+        {max_streams, 64},
+        {idle_timeout_ms, 300000},
+        {max_connections, 1024},
+        %% Destination prefix: `jt1078/<sim-hex>/<channel-hex>'.
+        {destination_prefix, <<"jt1078">>},
+        %% Publish tenant; undefined means broker_security:default_tenant/0.
+        {tenant_id, undefined}
+    ]}
+]}.
