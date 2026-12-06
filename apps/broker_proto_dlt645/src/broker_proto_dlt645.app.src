@@ -1,0 +1,28 @@
+{application, broker_proto_dlt645, [
+    {description, "DL/T 645-2007 (TCP only) electricity-meter front-end: TCP listener, own frame codec, uplink landing"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {mod, {broker_proto_dlt645_app, []}},
+    %% Same app family as CoAP/SL651/HJ212/DLT376: message kernel facades +
+    %% broker_security.
+    {applications, [kernel, stdlib, sasl, ssl, ranch,
+                    broker_core, broker_metrics, broker_router, broker_queue,
+                    broker_subscription, broker_event, broker_security,
+                    broker_retain]},
+    {env, [
+        %% Ship default: no socket at all.
+        {enabled, false},
+        %% `[#{port => 5003}]'; CT uses `#{port => 0}' so the kernel picks.
+        {listeners, []},
+        %% A 1-byte data length caps the body at 12 + 255 = 267 bytes.
+        {max_frame_bytes, 267},
+        %% Connection read-buffer ceiling (half-frames, noise, FE preamble).
+        {max_buffer_bytes, 65536},
+        {idle_timeout_ms, 300000},
+        {max_connections, 1024},
+        %% Destination prefix: `dlt645/<addr-bcd-hex>'.
+        {destination_prefix, <<"dlt645">>},
+        %% Publish tenant; undefined means broker_security:default_tenant/0.
+        {tenant_id, undefined}
+    ]}
+]}.

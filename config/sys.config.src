@@ -573,6 +573,22 @@
     {idle_timeout_ms, 300000}
   ]},
 
+  {broker_proto_dlt645, [
+    %% S13 行业遥测协议前端（P3，仅 TCP）。出厂关闭：不设置 `enabled => true' 就不开端口。
+    %% 打开示例：
+    %%   {enabled, true},
+    %%   {listeners, [#{port => 5003, ip => {0,0,0,0}}]},
+    {enabled, false},
+    {listeners, []},
+    %% destination 前缀：最终为 `dlt645/<addr-bcd-hex>'。
+    {destination_prefix, <<"dlt645">>},
+    %% 单帧上限（数据长度 1 字节最大 255，整帧 12+255=267）。
+    {max_frame_bytes, 267},
+    %% 连接读缓冲上限（半包 / 噪声 / FE 前导）。
+    {max_buffer_bytes, 65536},
+    {idle_timeout_ms, 300000}
+  ]},
+
   {broker_meta, [
     %% S4 control plane: Mnesia appends `Mnesia.<node>' below this directory.
     %% Absolute and OUTSIDE the release tree (J8), in its own subdirectory so
