@@ -589,7 +589,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 ---
 
-## 15. S13 — 行业遥测协议前端（进行中，SL651-2014 + HJ 212-2017 + DL/T 376.1 已交付）
+## 15. S13 — 行业遥测协议前端（进行中，SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 已交付）
 
 > 目标：为 UnifiedMQ 增加 5 个行业遥测协议族（6 个协议规范）的**非串口**前端，复用既有 `broker_router` destination + `broker_queue` WAL + `broker_subscription` 投递语义。总控计划与各子计划在 `docs/superpowers/plans/2026-12-05-*`。
 
@@ -600,7 +600,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | SL651-2014 水文遥测 | ✅ **已交付（S13-A 模板）** | TCP（HEX + ASCII 两种编码） | — |
 | HJ 212-2017 污染源 | ✅ **已交付（S13-B P1）** | TCP | — |
 | DL/T 376.1 用电采集 | ✅ **已交付（S13 P2）** | TCP | — |
-| DL/T 645-2007 电能表 | ✅ 待做（P3，**仅 TCP**） | TCP | 串口 RTU 主/从 |
+| DL/T 645-2007 电能表 | ✅ **已交付（S13 P3，仅 TCP）** | TCP | 串口 RTU 主/从 |
 | JT/T 808 车联网 | ✅ 待做（P4） | TCP（服务端） | 区域/苏标/粤标主动安全业务逻辑 |
 | JT/T 1078 音视频 | ✅ 待做（P5，**只收流落地**） | TCP | 转码 / RTP / FLV / HLS / WS 分发 |
 
@@ -611,7 +611,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | **P0** | SL651-2014（**模板，已交付**） | — |
 | P1 | HJ 212-2017（文本键值段 + ASCII 帧，**已交付**） | P0 验收通过 |
 | P2 | DL/T 376.1（二进制帧 + 控制域，**已交付**） | P0 验收通过 |
-| P3 | DL/T 645-2007 TCP（`+0x33` 数据域、前导 FE） | P0 验收通过 |
+| P3 | DL/T 645-2007 TCP（`+0x33` 数据域、前导 FE，**已交付**） | P0 验收通过 |
 | P4 | JT/T 808（0x7E 转义 + XOR + BCD 手机号 + 分包） | P0 验收通过 |
 | P5 | JT/T 1078（复用 JT808 信令 + 媒体连接聚合落地） | P4 验收通过 |
 
@@ -641,7 +641,17 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 - **测试**：5 套件（app 4 / codec 12 / frame 7 / publish 3 / listener 4 = 30 例），覆盖出厂零 socket、逐字节线格式与算术校验（含真实 `datagramFromBaidu` 样例）、粘包拆包噪声、真实 WAL 发布、真实 TCP 落地与空闲超时。变异自检：校验和算法、`FLen-6`、长度 `bsr 2` 三处均使测试变红。
 - **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例。
 
-### 15.6 每期验收门禁
+### 15.6 已交付：DL/T 645-2007（S13 P3，仅 TCP，2026-12-06）
+
+- **app**：`apps/broker_proto_dlt645/`（app/sup/listener/conn + `dlt645_codec`/`dlt645_frame`/`dlt645_publish`），出厂 `enabled => false` 零 socket。
+- **线格式**：`[前导 FE*]` + `68` + 地址 6（BCD，低字节先发）+ `68` + 控制码 1 + 数据长度 1 + 数据域（线上每字节 `+0x33`，解码 `-0x33`）+ 算术校验和 1 + `16`；校验和覆盖第一个 `68` 到数据域末，**不含前导**。
+- **destination**：`dlt645/<addr-bcd-hex>`（显示序 6 字节地址大写十六进制）。
+- **边界**：**仅 TCP**（串口 RTU 主/从排除）；**只收上行**，不充当主站发请求，也不回响应。
+- **ADR**：`docs/adr/042-dlt645-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.30。
+- **测试**：5 套件（app 4 / codec 13 / frame 8 / publish 3 / listener 4 = 32 例），覆盖出厂零 socket、逐字节线格式与算术校验（READ_DATA/READ_ADDR/RESPONSE/前导四组向量）、`+0x33` 往返、粘包拆包噪声与前导、真实 WAL 发布、真实 TCP 落地与空闲超时。变异自检：校验和算法、`-0x33` 解码、校验覆盖地址三处均使测试变红。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例。
+
+### 15.7 每期验收门禁
 
 - `rebar3 ct` 全量通过；
 - `rebar3 dialyzer` 无新增告警；
@@ -687,6 +697,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | ADR-039 | SL651-2014 水文遥测前端边界：自写编解码、只发布上行、确认帧在连接内 | S13-A（已采纳） |
 | ADR-040 | HJ 212-2017 污染源前端边界：自写文本帧编解码、只发布上行、CN=9014 应答在连接内 | S13-B（已采纳） |
 | ADR-041 | DL/T 376.1 用电信息采集前端边界：自写二进制帧编解码、只发布上行、不做 AFN 业务与协议确认 | S13 P2（已采纳） |
+| ADR-042 | DL/T 645-2007 电能表前端边界：仅 TCP、自写二进制帧编解码、只发布上行、不做任何应答 | S13 P3（已采纳） |
 
 ### 15.2 文档产出物
 
