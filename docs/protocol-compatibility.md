@@ -63,6 +63,7 @@ S5 为每个协议交付「一份独立测试套件 + 能力矩阵的一行」�
 
 | SL651-2014（水文遥测，S13-A 模板） | **已支持（只收上行；TCP HEX + ASCII 两种编码；M1/M2/M3；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `sl651_codec` 解码 `SOH 7E7E`（HEX）或单字节 `0x01`（ASCII）+ 中心站 1 + 遥测站 5 + 密码 2 + 功能码 1 + 标识及长度 2（高 4 位方向：上行 0/下行 8，低 12 位正文长度）+ `STX 02`（M1/M2/M4）或 `SYN 16`（M3，后跟总包数 12 位 + 包序号 12 位 = 3 字节）+ 正文 + 结束符（ETX 03/ETB 17/EOT 04/ACK 06/NAK 15/ENQ 05/ESC 1B）+ CRC16（MODBUS init `0xFFFF` poly `0xA001`，覆盖除末 2 字节外整帧，大端）；ASCII 模式每字节写成两个十六进制字符、CRC 覆盖原始 ASCII 字节；`sl651_frame` 处理粘包/拆包/噪声重同步与缓冲上限；`sl651_reassembly` 有界 M3 多包按 `{中心站,遥测站,功能码}` 重组；只发布 `direction => up` 的完整报（ETX）或重组完成的 M3，destination = `sl651/<station-hex>/<function-hex>`，走与 `coap_resource` **同一** publish 缝隙（`broker_event:apply_policy/2` → `broker_queue:append/3` → `broker_subscription:dispatch/2`），原始正文进 payload、解析头进 `proto_meta`（**不含密码**）；连接内回确认：ETB→ACK、完整 ETX→EOT（`confirm_uplink` 可关）、M3 缺包→NAK；凭据 2 字节密码不是身份，`require_auth` 命名 `sl651` 时拒绝启动 | **仅上行**（下行/M4 查询/控制未做）；**不做业务层解析**（元素字典/告警/单位换算在平台侧）；M3 重组是单连接内状态（跨连接/跨节点不共享）；明文 TCP、无 ACL 身份（依赖网络隔离 + `broker_security` 全局姿态）；TCP 坏帧丢弃后从下一起始符重扫，无法区分「坏帧」与「噪声里的伪起始符」；见 ADR-039 与 §4.27 | `apps/broker_proto_sl651/test/`（CT 6 套件：app/codec/frame/reassembly/publish/listener） |
 | HJ 212-2017（污染源在线监控，S13-B P1） | **已支持（只收上行；TCP 全 ASCII 文本帧；逐帧独立发布；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `hj212_codec` 解码 `##` + 4 位十进制数据段长度 + 数据段 + 4 位大写十六进制 CRC16/IBM（init `0xFFFF` poly `0xA001`，覆盖整个数据段）+ `\r\n`；数据段 `QN/ST/CN/PW/MN/Flag/[PNUM;PNO;]CP=&&数据区&&`，数据区 `;` 分隔不同项目、`,` 分隔同项目多值（有序、保留重复键）；`Flag` 位 `A=1`（应答）、`D=2`（带 PNUM/PNO）、`V0=4`（2017 版，0=2005）；`hj212_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes`/`max_buffer_bytes`）；**逐帧独立发布，不做字节级重组**（`D` 位只标记记录分组，附录 C.49/C.50 每包都是完整记录）；destination = `hj212/<MN>/<CN>`，走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始数据段（不含 `##`/长度/CRC/CRLF）、`proto_meta` 含 `QN/ST/CN/MN/Flag/flags/PNUM/PNO/DataTime/CRC/段长`（**不含 PW**）；`Flag` 的 `A` 位置位且非应答命令（`9011-9014`）时连接内回 `CN=9014;Flag=4;CP=&&&&`（逐字节比对）；凭据 `PW` 不是身份，`require_auth` 命名 `hj212` 时拒绝启动 | **仅上行**（下行命令与业务解析未做）；**不做字节级重组**（`PNUM/PNO` 仅进 meta，排序在平台侧）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `##` 重扫，无法区分「坏帧」与「噪声里的伪 `##`」；规范示例 CRC 有勘误，以算法自洽向量为准；见 ADR-040 与 §4.28 | `apps/broker_proto_hj212/test/`（CT 5 套件，共 36 例：app/codec/frame/publish/listener） |
+| DL/T 376.1（用电信息采集，S13 P2） | **已支持（只收上行；TCP 二进制定界帧；逐帧独立发布；不做 AFN 业务与协议确认；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `dlt376_codec` 解码 `68` + 长度域 4 字节（两组相同 2 字节小端 `L16`，`FLen = L16 bsr 2`，低 2 位 `length_flags`）+ `68` + 控制域 1 + 地址域 `A1`(2 BE) + `A2`(2 BE) + `A3`(1) + 用户数据 `FLen-6` + 算术校验和 1（控制域到用户数据末模 256，含 5 字节地址）+ `16`；`UserData` 首两字节按结构位置读作 `afn`/`seq`，其余不透明；`dlt376_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 16391 / `max_buffer_bytes` 65536）；destination = `dlt376/<addr-hex>`（5 字节地址大写十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始 `userData`、`proto_meta` 含 `control/a1/a2/a3/address/afn/seq/length/length_flags/checksum`；**不回任何确认**（376.1 确认属 AFN 应用层，超出上行落地范围）；凭据 5 字节地址不是身份，`require_auth` 命名 `dlt376` 时拒绝启动 | **仅上行**（下行命令与 AFN 业务解析未做）；**不做协议确认**（终端若要求应用层确认需平台侧另实现）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `68` 重扫，无法区分「坏帧」与「噪声里的伪 `68`」；长度域解释以 `go3761` 源码与真实样例为准，遇终端变体需抓包复核；见 ADR-041 与 §4.29 | `apps/broker_proto_dlt376/test/`（CT 5 套件，共 30 例：app/codec/frame/publish/listener） |
 
 **S9-F（2026-11-12）真实第三方客户端验证**：三个 agent 协议各用**上游官方 SDK** 跑过端到端证据——
 MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）、A2A `a2a-sdk 1.3.0`
@@ -2436,6 +2437,59 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 | `hj212_frame_SUITE` | 7 | 粘包、拆包、噪声重同步、坏 CRC 后保留下帧、部分长度 `more`、超长帧、缓冲超限 |
 | `hj212_publish_SUITE` | 3 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 不含 PW |
 | `hj212_listener_SUITE` | 6 | 真实 TCP：单报发布+`9014` 应答、无 A 位不应答、坏 CRC 后连接存活、PNUM/PNO 发布、空 CP 发布、空闲超时关连接 |
+
+---
+
+## 4.29 S13 追加（2026-12-06）：DL/T 376.1 用电信息采集前端（ADR-041）
+
+> 本节记录**第三个行业遥测协议前端**（总控计划 P2）的边界与实现口径，沿用 §4.27 已签认的模板骨架。与 HJ 212 的文本帧对位，本例是**二进制定界帧 + 算术和校验**，且**不做协议确认**。
+
+### 4.29.1 线格式与编码
+
+- **帧**：`68 | L0 L1 L0 L1 | 68 | Control(1) | A1(2 BE) | A2(2 BE) | A3(1) | UserData(FLen-6) | CS(1) | 16`。
+- **长度域**：4 字节 = 两组**相同**的 2 字节小端值 `L16 = L0 + (L1 bsl 8)`；`FLen = L16 bsr 2`；低 2 位 `length_flags = L16 band 3`；`UserDataLen = FLen - 6`；`Total = FLen + 8`。
+- **地址域**：`A1`(2 BE) + `A2`(2 BE) + `A3`(1) = 5 字节；`address = <<A1:16, A2:16, A3:8>>`。
+- **用户数据**：首两字节按结构位置读作 `afn`/`seq`，其余为不透明正文。
+- **校验和**：`CS = (Control + Σ(地址 5 字节) + Σ(UserData)) band 255`（覆盖控制域到用户数据末）。
+- 真实样例（go3761 `datagramFromBaidu`）：`68 F6 00 F6 00 68 A8 03 61 D7 22 22 <55B> 53 16`，总 69 字节，`L16=246`、`FLen=61`、`UserDataLen=55`、`CS=0x53`，逐字节钉死。
+
+### 4.29.2 连接与分帧
+
+- `dlt376_listener`（ranch_protocol）+ `dlt376_conn`：每连接一个进程，`ranch:handshake/1` 取 socket 后 `{active, once}` 循环；超出 `idle_timeout_ms` 主动关连接。
+- `dlt376_frame:push/3,4`：粘包一拆多、拆包续接、噪声重同步；**校验和通过且帧尾为 `16` 才前进**，坏帧丢弃一字节后重扫；头部声称长度超 `max_frame_bytes`（16391）立即 `frame_too_large`；缓冲超 `max_buffer_bytes`（65536）报 `buffer_too_large`。
+- **逐帧独立发布**，不做跨帧关联。
+
+### 4.29.3 发布与协议确认
+
+- destination = `dlt376/<addr-hex>`（5 字节地址大写十六进制；前缀可配 `destination_prefix`）；`payload` = **原始 `userData`**（不含帧头/长度/地址/校验/帧尾），`payload_encoding => binary`，`persistence => durable`，`reliability => broker_queue:reliability()`；`proto_meta` 含 `control/a1/a2/a3/address/afn/seq/length/length_flags/checksum`。
+- publish 缝隙与 `coap_resource.erl` **完全同构**：`broker_event:apply_policy/2` → `broker_router_hash:route/3` → 每分区 `broker_queue:append/3` → `broker_subscription:dispatch/2`。未新造任何订阅/游标机制。
+- **不回任何字节**：DL/T 376.1 的确认属 AFN 应用层交互，超出「上行落地」范围（ADR-041 D4）。终端若要求应用层确认，需平台侧另行实现。
+
+### 4.29.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`：supervisor **零子进程、零 socket**（`dlt376_app_SUITE:disabled_starts_with_no_children` 钉住）。
+- 5 字节地址是终端**标识**，不是可证明的秘密；`broker_security.require_auth` 命名 `dlt376` 时本 app **拒绝启动**（`{error, {require_auth_unsupported, dlt376}}`），其它协议名不影响本 app。
+- 明文 TCP、无 ACL 身份；需要身份时在网关层做。
+
+### 4.29.5 已知限制（与 ADR-041 对齐）
+
+- **仅上行**：下行命令与 AFN 业务解析未做；`payload` 是原始 `userData`。
+- **不做协议确认**：这是与 SL651（EOT/ACK）、HJ 212（CN=9014）的关键差异。
+- **坏帧与伪 `68` 不可区分**：坏帧丢弃后从下一 `68` 重扫。
+- **长度域解释**以 `go3761` 源码与真实样例为准；遇终端变体需以实际抓包复核。
+- **未做外部第三方客户端证据**：参考仓库为 Go/Netty 实现，非可直连的终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+
+### 4.29.6 证据路径
+
+`apps/broker_proto_dlt376/test/` 五个 CT 套件（共 30 例）：
+
+| 套件 | 例数 | 覆盖 |
+|---|---|---|
+| `dlt376_app_SUITE` | 4 | 出厂零子进程、`enabled` 起 listener、`require_auth` 外科式门控 |
+| `dlt376_codec_SUITE` | 12 | 算术校验已知和、合成向量（flags 0/2）、真实样例帧逐字节、截断 `more`、坏头/坏二头/坏长度/坏尾/坏校验、编码匹配与往返 |
+| `dlt376_frame_SUITE` | 7 | 粘包、拆包、噪声重同步、坏校验后保留下帧、部分头 `more`、超长帧、缓冲超限 |
+| `dlt376_publish_SUITE` | 3 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 字段 |
+| `dlt376_listener_SUITE` | 4 | 真实 TCP：单帧发布、一次发送两帧都发布、坏校验后连接存活且好帧落地、空闲超时关连接 |
 
 ---
 
