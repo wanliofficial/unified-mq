@@ -1,0 +1,161 @@
+{
+  "generated_at": "2026-12-06T19:08:14Z",
+  "note": "server-side wire contract from the shipped codecs; NO third-party client has run against these front-ends",
+  "otp_release": "29",
+  "vectors": {
+  "dlt376": {
+  "decode_ok": true,
+  "decoded": {
+  "a1": 4660,
+  "a2": 22136,
+  "a3": 154,
+  "address": "\u00124Vx\u009A",
+  "afn": 1,
+  "checksum": 249,
+  "control": 65,
+  "frame": "h(\u0000(\u0000hA\u00124Vx\u009A\u0001\u0002\u0003\u0004\u00F9\u0016",
+  "length": 10,
+  "length_flags": 0,
+  "seq": 2,
+  "user_data": "\u0001\u0002\u0003\u0004"
+},
+  "destination": "dlt376/123456789A",
+  "inbound_hex": "68280028006841123456789A01020304F916",
+  "outbound_reply_hex": "null",
+  "protocol": "dlt376",
+  "reencoded_hex": "68280028006841123456789A01020304F916",
+  "round_trip_ok": true,
+  "sample_source": "apps/broker_proto_dlt376/test/dlt376_codec_SUITE.erl SYNTH_A"
+},
+  "dlt645": {
+  "decode_ok": true,
+  "decoded": {
+  "addr": "\u0012\u0010xV4\u0012",
+  "addr_bcd": "\u00124Vx\u0010\u0012",
+  "checksum": 231,
+  "control": 17,
+  "data": "\u0000\u0000\u0000\u0000",
+  "data_len": 4,
+  "frame": "h\u0012\u0010xV4\u0012h\u0011\u00043333\u00E7\u0016",
+  "preamble_len": 0
+},
+  "destination": "dlt645/123456781012",
+  "inbound_hex": "6812107856341268110433333333E716",
+  "outbound_reply_hex": "null",
+  "protocol": "dlt645",
+  "reencoded_hex": "6812107856341268110433333333E716",
+  "round_trip_ok": true,
+  "sample_source": "apps/broker_proto_dlt645/test/dlt645_codec_SUITE.erl READ_DATA"
+},
+  "hj212": {
+  "decode_ok": true,
+  "decoded": {
+  "cn": "2011",
+  "cp": [["DataTime", "20240101123045"], ["a21001-Rtd", "25.40"], ["a21001-Flag", "N"]],
+  "cp_raw": "DataTime=20240101123045;a21001-Rtd=25.40,a21001-Flag=N",
+  "crc": 4127,
+  "data_time": "20240101123045",
+  "fields": [["QN", "20240101123045123"], ["ST", "32"], ["CN", "2011"], ["PW", "123456"], ["MN", "010000A8900016F000169DC0"], ["Flag", "5"]],
+  "flag": 5,
+  "flags": {
+  "a": true,
+  "d": false,
+  "v0": true,
+  "version": 2017
+},
+  "footer": "\u000D\u000A",
+  "header": "##",
+  "length": 141,
+  "mn": "010000A8900016F000169DC0",
+  "pno": "undefined",
+  "pnum": "undefined",
+  "pw": "123456",
+  "qn": "20240101123045123",
+  "segment": "QN=20240101123045123;ST=32;CN=2011;PW=123456;MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;a21001-Rtd=25.40,a21001-Flag=N&&",
+  "st": "32"
+},
+  "destination": "hj212/010000A8900016F000169DC0/2011",
+  "inbound_hex": "232330313431514E3D32303234303130313132333034353132333B53543D33323B434E3D323031313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D353B43503D26264461746154696D653D32303234303130313132333034353B6132313030312D5274643D32352E34302C6132313030312D466C61673D4E2626313031460D0A",
+  "outbound_reply_hex": "232330303837514E3D32303234303130313132333034353132333B53543D33323B434E3D393031343B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D343B43503D26262626394236370D0A",
+  "protocol": "hj212",
+  "reencoded_hex": "232330313431514E3D32303234303130313132333034353132333B53543D33323B434E3D323031313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D353B43503D26264461746154696D653D32303234303130313132333034353B6132313030312D5274643D32352E34302C6132313030312D466C61673D4E2626313031460D0A",
+  "round_trip_ok": true,
+  "sample_source": "apps/broker_proto_hj212/test/hj212_codec_SUITE.erl UPLOAD"
+},
+  "jt1078": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0000\u0000\u0001\u00AA\u00BB",
+  "body_len": 5,
+  "cc": 1,
+  "channel": 1,
+  "data_type": 1,
+  "header_len": 30,
+  "last_frame_interval": 40,
+  "last_iframe_interval": 640,
+  "m": true,
+  "magic": "01cd",
+  "p": 0,
+  "pt": 98,
+  "sim": "\u0001\u00124Vx\u0010",
+  "sn": 1,
+  "subpackage": 0,
+  "timestamp": 1000,
+  "v": 2,
+  "x": 0
+},
+  "destination": "jt1078/011234567810/01",
+  "inbound_hex": "3031636481E20001011234567810011000000000000003E8028000280005000001AABB",
+  "outbound_reply_hex": "null",
+  "protocol": "jt1078",
+  "reencoded_hex": "",
+  "round_trip_ok": false,
+  "sample_source": "apps/broker_proto_jt1078/test/jt1078_codec_SUITE.erl VIDEO_P"
+},
+  "jt808": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "body_attr": "\u0000\u000E",
+  "body_len": 14,
+  "checksum": 61,
+  "has_pkg": false,
+  "msg_id": 512,
+  "phone": "\u00019\u00124Vx",
+  "rsa": false,
+  "seq": 1,
+  "version2019": false
+},
+  "destination": "jt808/013912345678/0200",
+  "inbound_hex": "7E0200000E013912345678000100000000000000000000000000003D7E",
+  "outbound_reply_hex": "null",
+  "protocol": "jt808",
+  "reencoded_hex": "7E0200000E013912345678000100000000000000000000000000003D7E",
+  "round_trip_ok": true,
+  "sample_source": "apps/broker_proto_jt808/test/jt808_codec_SUITE.erl LOC2013"
+},
+  "sl651": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0001\u0002\u0003",
+  "central": "\u0001",
+  "crc": 11386,
+  "direction": "up",
+  "end_of_text": "etx",
+  "function": 50,
+  "mode": "hex",
+  "packet": "undefined",
+  "password": "\u0000\u0000",
+  "station": "01234",
+  "transmission": "m1_m2_m4"
+},
+  "destination": "sl651/3031323334/32",
+  "inbound_hex": "7E7E013031323334000032000302010203032C7A",
+  "outbound_reply_hex": "7E7E01303132333400003280000204588A",
+  "protocol": "sl651",
+  "reencoded_hex": "7E7E013031323334000032000302010203032C7A",
+  "round_trip_ok": true,
+  "sample_source": "apps/broker_proto_sl651/test/sl651_codec_SUITE.erl TIMING"
+}
+}
+}
