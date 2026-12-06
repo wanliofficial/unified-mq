@@ -77,4 +77,4 @@ SL651-2014《水文监测数据通信规约》是这类协议的典型：测站�
 - **正向**：后续 HJ212、DL/T 376.1、DL/T 645、JT808、JT1078 复用同一 app/codec/frame/publish 骨架，每个只需换 `*_codec`/`*_frame`/`*_reassembly` 与 destination 映射；出厂零 socket 与凭据门控是模板默认。
 - **负向 / 已知限制**：明文 TCP、无 ACL 身份；仅上行、无 M4、无业务元素解析；M3 重组是单连接内状态，跨连接/跨节点不共享；TCP 粘包/拆包靠 `sl651_frame` 的「CRC 通过才前进」与噪声重同步，坏帧丢弃后从下一个起始符重扫。
 - **可观测**：连接数、帧错误、重组缺失、发布失败均经 `logger` 告警；指标沿用内核既有口径（ADR-016），本前端不新增外部依赖。
-- **验收证据**：`apps/broker_proto_sl651/test/` 六个套件（app / codec / frame / reassembly / publish / listener）覆盖出厂零 socket、逐字节线格式、CRC、粘包拆包噪声、M3 重组、真实 WAL 发布与真实 TCP 确认。
+- **验收证据**：`apps/broker_proto_sl651/test/` 六个套件（app / codec / frame / reassembly / publish / listener）覆盖出厂零 socket、逐字节线格式、CRC、粘包拆包噪声、M3 重组、真实 WAL 发布与真实 TCP 确认。变异自检（2026-12-07 实跑）：CRC 初值 `0xFFFF`→`0x0000`、CRC 多项式 `0xA001`→`0xA003`、`frame_size` 的 STX 长度常量 `17+Len`→`16+Len` 三处改动均使 codec 套件变红（分别 7 / 7 / 4 例），源码已还原、干净套件 11/11 全绿。

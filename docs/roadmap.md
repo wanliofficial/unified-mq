@@ -619,7 +619,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 - **app**：`apps/broker_proto_sl651/`（app/sup/listener/conn + `sl651_codec`/`sl651_frame`/`sl651_reassembly`/`sl651_publish`），出厂 `enabled => false` 零 socket。
 - **ADR**：`docs/adr/039-sl651-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.27。
-- **测试**：6 套件（app 4 / codec 11 / frame 5 / reassembly 6 / publish 3 / listener 5 = 34 例），覆盖出厂零 socket、逐字节线格式与 CRC、粘包拆包噪声、M3 重组、真实 WAL 发布与真实 TCP 确认。
+- **测试**：6 套件（app 4 / codec 11 / frame 5 / reassembly 6 / publish 3 / listener 5 = 34 例），覆盖出厂零 socket、逐字节线格式与 CRC、粘包拆包噪声、M3 重组、真实 WAL 发布与真实 TCP 确认。变异自检：CRC 初值、CRC 多项式、`frame_size` 的 STX 长度常量三处均使 codec 套件变红（7 / 7 / 4 例）。
 - **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例。
 
 ### 15.4 已交付：HJ 212-2017（S13-B P1，2026-12-06）
@@ -628,7 +628,7 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 - **线格式**：`##` + 4 位十进制数据段长度 + 数据段 + 4 位大写十六进制 CRC16/IBM（init `0xFFFF` poly `0xA001`）+ `\r\n`；数据段 `QN/ST/CN/PW/MN/Flag/[PNUM;PNO;]CP=&&..&&`，`Flag` 位 `A/D/V0`；**逐帧独立发布**，不做字节级重组（`D` 位只标记记录分组）。
 - **destination**：`hj212/<MN>/<CN>`；`A` 位置位且非应答命令时连接内回 `CN=9014;Flag=4;CP=&&&&`。
 - **ADR**：`docs/adr/040-hj212-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.28。
-- **测试**：5 套件（app 4 / codec 16 / frame 7 / publish 3 / listener 6 = 36 例），覆盖出厂零 socket、逐字节线格式与 CRC、粘包拆包噪声、真实 WAL 发布与真实 TCP `9014` 应答、坏帧后连接存活、空闲超时。
+- **测试**：5 套件（app 4 / codec 16 / frame 7 / publish 3 / listener 6 = 36 例），覆盖出厂零 socket、逐字节线格式与 CRC、粘包拆包噪声、真实 WAL 发布与真实 TCP `9014` 应答、坏帧后连接存活、空闲超时。变异自检：CRC 初值、`A` 位判定、`CP=&&` 段内逗号展开三处均使 codec 套件变红（9 / 2 / 1 例）。
 - **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例。
 
 ### 15.5 已交付：DL/T 376.1（S13 P2，2026-12-06）
