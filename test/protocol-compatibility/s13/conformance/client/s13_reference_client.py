@@ -56,6 +56,7 @@ import os
 import socket
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -85,6 +86,9 @@ def find_golden():
 
 # How long to wait for a reply before concluding the server sent nothing.
 REPLY_TIMEOUT_S = 3.0
+# Quiet-gap for the length-unknown concurrency path: how long the socket must stay
+# silent before we consider a fragmented reply complete (must be << REPLY_TIMEOUT_S).
+REPLY_GAP_S = 0.2
 # The two replying families -- the only vectors whose reply reaches a client socket.
 REPLYING = {"sl651", "hj212"}
 
@@ -101,14 +105,75 @@ def hexstr(s):
     return bytes.fromhex(s)
 
 
+def recv_until_quiet(sock, timeout, gap):
+    """Accumulate a reply of UNKNOWN length by reading until the socket is quiet.
+
+    Same fragmentation hazard as recv_exact/2, but here the client only knows a
+    discriminator substring (the concurrency path), not the full reply length.
+    So we keep reading while bytes keep arriving and stop once the socket stays
+    silent for `gap` seconds (or it closes / the overall `timeout` elapses).
+
+    Returns:
+      bytes  -- accumulated bytes (possibly fragmented across segments).
+      None   -- the socket went quiet with ZERO bytes read (no reply).
+    """
+    sock.settimeout(gap)
+    buf = b""
+    deadline = time.monotonic() + timeout
+    while True:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break  # quiet for `gap` -- assume the reply is complete
+        if not chunk:
+            break  # peer closed
+        buf += chunk
+    return buf if buf else None
+
+
 def recv_or_none(sock, timeout):
-    """Return bytes received, or None if the server sent nothing in `timeout`."""
+    """Return the FIRST bytes available (or None on a quiet gap / b"" on close).
+
+    Used only for the 'server should be silent' check: any byte is unsolicited.
+    For the reply path use recv_exact/2, which reassembles a reply that TCP may
+    split across segments.
+    """
     sock.settimeout(timeout)
     try:
         data = sock.recv(4096)
         return data if data else b""  # b"" == peer closed cleanly
     except socket.timeout:
         return None  # no reply within the window
+
+
+def recv_exact(sock, want_len, timeout):
+    """Accumulate bytes until `want_len` are read, the peer closes, or the socket
+    goes quiet for `timeout`.
+
+    A reply is NOT guaranteed to arrive in one recv() -- TCP splits a stream into
+    whatever segments the network/MSS dictate. A single recv() can therefore read a
+    PREFIX of a multi-segment reply and falsely report a mismatch. This loops until
+    the full expected length is in hand (or the connection ends / goes quiet), so a
+    fragmented reply is reassembled before comparison.
+
+    Returns:
+      bytes  -- `want_len` bytes (or more) accumulated, or peer closed after
+                some bytes; caller decides whether it matches.
+      None   -- the socket went quiet with ZERO bytes read (no reply).
+    """
+    sock.settimeout(timeout)
+    buf = b""
+    while len(buf) < want_len:
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break  # peer closed
+        buf += chunk
+    return buf if buf else None
 
 
 def run_variant(port, proto, variant, host="127.0.0.1"):
@@ -132,7 +197,7 @@ def run_variant(port, proto, variant, host="127.0.0.1"):
     try:
         s.sendall(inbound)
         if proto in REPLYING and expected is not None:
-            got = recv_or_none(s, REPLY_TIMEOUT_S)
+            got = recv_exact(s, len(expected), REPLY_TIMEOUT_S)
             if got is None:
                 sys.exit(f"[client] FAIL: no reply within {REPLY_TIMEOUT_S}s "
                          f"(expected {expected.hex()})")
@@ -224,7 +289,7 @@ def _one_client(host, port, idx, frame, expect, results):
         s = socket.create_connection((host, port), timeout=REPLY_TIMEOUT_S)
         try:
             s.sendall(frame)
-            got = recv_or_none(s, REPLY_TIMEOUT_S)
+            got = recv_until_quiet(s, REPLY_TIMEOUT_S, REPLY_GAP_S)
             if got is None or got == b"":
                 results.append((idx, "no-reply", "no reply bytes", got))
                 return

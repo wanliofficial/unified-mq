@@ -103,6 +103,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 - **`client/s13_reference_client.py`**（纯 Python 3 标准库，无 pip 依赖）：连一个真实监听器，把某向量的 `inbound_hex` 原样 `send` 进真实 socket，然后**只断言 socket 上能观测到的东西**——
   - 对两应答族（SL651 / HJ 212）：**收到的回包逐字节 == `outbound_reply_hex`**；
   - 对只入族：**服务器在此 socket 上不回任何包**（客户端唯一能诚实观测的负向事实）；
+  - 读回包时**不允许单次 `recv` 就下结论**：TCP 不保证一条回包一次到达（跨段分片），单次 `recv` 可能只读到前缀、误报 mismatch。应答路径用 `recv_exact(sock, len(expected))` 累积到预期长度（或对端关闭/静默）为止；并发路径回包长度未知，用 `recv_until_quiet` 读到 socket 静默（gap）为止再比对标识。该重装逻辑另有一个**强制分片自测**（假服务器把回包拆两段、中间留 gap 发出）证明：`recv_exact`/`recv_until_quiet` 都能拼回全量，且**负向对照**显示旧的单次 `recv` 只会读到前 100/256 字节——即这处真实缺陷；
   - **`--concurrent-specs FILE`**：并发模式——读一份每行 `frame_hex[,expect]` 的清单，每行各开一条连接**并发**发出，断言**每条连接收到的回包都回显它自己的 `expect` 标识**。帧字节由调用方（CT 套件）用出厂 codec 生成以保证 CRC 有效，客户端本身**不碰 codec**、只当并发见证者。
 - **`s13_reference_client_SUITE`**（CT 套件）：用与 e2e 套件相同的 boot 配方起真实内核 + 前端，再 `os:cmd` 拉起这个 Python 客户端跑**十个场景、覆盖全部六个族**，断言输出里有 `PASS`、无 `FAIL`/`Traceback`：
   - **应答族逐向量复验**：HJ 212 `upload_cn2011_flag5`（CN=9014 回包逐字节命中）+ HJ 212 `noack_cn2011_flag4`（应答族但 A-bit 清零、此帧**不回包**，客户端须观测到 socket 静默）+ SL651 `timing_etx` 与 `ascii_etx`（两帧都回 EOT confirm，逐字节命中）；
