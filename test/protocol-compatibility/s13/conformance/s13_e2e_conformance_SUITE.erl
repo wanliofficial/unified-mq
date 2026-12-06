@@ -1,0 +1,306 @@
+%% @doc End-to-end replay of the S13 golden vectors through the REAL listeners.
+%%
+%% The conformance scaffold (conformance_golden / results/golden_vectors.json)
+%% pins the server-side wire contract as golden vectors, and the freshness guard
+%% (s13_conformance_golden_SUITE) proves the codecs still reproduce it. Both are
+%% codec-level: they never touch a socket. The per-app listener suites exercise
+%% the socket path, but each with its OWN hardcoded samples, so nothing replays
+%% the ARTIFACT's exact bytes through a live listener.
+%%
+%% This suite closes that gap. For every golden vector it runs the exact path a
+%% third-party terminal will: boot the real kernel + the protocol front end on
+%% an ephemeral port, subscribe a live subscriber to the vector's `destination`,
+%% send the vector's exact `inbound_hex` bytes, and assert that:
+%%
+%%   * a frame is published to that exact `destination` topic, and
+%%   * for the two replying families (SL651, HJ 212) the exact
+%%     `outbound_reply_hex` bytes come back on the wire; for the publish-only
+%%     families no reply is sent.
+%%
+%% If the shipped codecs/listeners drift from what golden_vectors.json promises
+%% a client, this fails -- not the codec unit tests.
+%%
+%% NOT a third-party client. This is server-side evidence: the server honours
+%% the contract it publishes. As of this suite no external Java/Go client has
+%% run against these front-ends (see conformance/README.md). It also does NOT
+%% re-prove codec decode/round-trip -- that is the freshness guard's job.
+-module(s13_e2e_conformance_SUITE).
+
+-compile([export_all, nowarn_export_all]).
+
+-include_lib("common_test/include/ct.hrl").
+-include_lib("stdlib/include/assert.hrl").
+-include_lib("broker_core/include/broker_message.hrl").
+
+all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078].
+
+init_per_suite(Config) ->
+    %% Load every kernel/proto app up front so per-case set_env overrides the
+    %% loaded app.src environment rather than being replaced when the .app file
+    %% is loaded by ensure_all_started later.
+    lists:foreach(fun(A) -> _ = application:load(A) end, apps()),
+    Config.
+
+end_per_suite(_) -> ok.
+
+init_per_testcase(_Case, Config) -> Config.
+end_per_testcase(_Case, _Config) -> stop_all(), ok.
+
+apps() ->
+    [broker_storage, broker_router, broker_queue, broker_subscription,
+     broker_retain, broker_event, broker_security,
+     broker_proto_sl651, broker_proto_hj212, broker_proto_dlt376,
+     broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078].
+
+app_for(sl651)   -> broker_proto_sl651;
+app_for(hj212)   -> broker_proto_hj212;
+app_for(dlt376)  -> broker_proto_dlt376;
+app_for(dlt645)  -> broker_proto_dlt645;
+app_for(jt808)   -> broker_proto_jt808;
+app_for(jt1078)  -> broker_proto_jt1078.
+
+%%%_* Per-protocol test cases ------------------------------------------------
+
+%% SL651: timing_etx and ascii_etx are single ETX frames that publish + emit an
+%% EOT confirm. m3_packet_reassembly is ONE M3 fragment -- it must NOT publish
+%% until reassembled, but the connection must stay usable.
+sl651(Config) ->
+    replay_each(sl651, [<<"timing_etx">>, <<"ascii_etx">>], Config),
+    replay_sl651_m3(Config).
+
+%% HJ 212: upload (A-bit set) publishes + answers CN=9014; noack (A-bit clear)
+%% and multi (A-bit clear) publish but do not answer.
+hj212(Config) ->
+    replay_each(hj212, [<<"upload_cn2011_flag5">>, <<"noack_cn2011_flag4">>,
+                        <<"multi_cn2051_flag6">>], Config).
+
+%% DL/T 376.1: publish-only, both length modes.
+dlt376(Config) ->
+    replay_each(dlt376, [<<"synth_l8">>, <<"synth_l16">>], Config).
+
+%% DL/T 645-2007: publish-only, three control codes.
+dlt645(Config) ->
+    replay_each(dlt645, [<<"read_data">>, <<"read_addr">>, <<"read_response">>],
+                Config).
+
+%% JT/T 808: two single frames publish directly; the split pair only publishes
+%% once, when both halves arrive.
+jt808(Config) ->
+    replay_each(jt808, [<<"loc_2013">>, <<"loc_2019">>], Config),
+    replay_jt808_split(Config).
+
+%% JT/T 1078: ingest-only media frames; a partial frame is flushed when the
+%% socket closes, so send then close then expect exactly one publish.
+jt1078(Config) ->
+    replay_each(jt1078, [<<"video_p">>, <<"audio">>, <<"transparent">>], Config).
+
+%%%_* Generic single-frame replay -------------------------------------------
+
+replay_each(Proto, Variants, Config) ->
+    Vs = maps:get(Proto, conformance_golden:vectors()),
+    lists:foreach(fun(VN) -> replay_single(Proto, VN, maps:get(VN, Vs), Config) end,
+                  Variants).
+
+%% Boot a fresh kernel + listener, subscribe to the vector's destination, send
+%% its exact inbound bytes, then assert publish + (reply | no-reply).
+replay_single(Proto, VName, V, Config) ->
+    Dest = dest(V),
+    {Port, _DataDir} = boot(Proto, VName, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, inbound(V)),
+        case reply(V) of
+            none ->
+                %% JT/T 1078 flushes a partial media frame only on close.
+                case Proto of
+                    jt1078 -> gen_tcp:close(S);
+                    _ -> ok
+                end,
+                assert_deliver(Proto, VName, Dest),
+                case Proto of
+                    jt1078 -> ok;
+                    _ -> assert_no_reply(Proto, VName, S)
+                end;
+            Expected ->
+                Got = recv(S),
+                ?assertEqual({Proto, VName, Expected}, {Proto, VName, Got}),
+                gen_tcp:close(S),
+                assert_deliver(Proto, VName, Dest)
+        end
+    after
+        stop_all()
+    end.
+
+%% SL651 m3_packet_reassembly: the golden sample is a single M3 fragment. It
+%% must not publish and must not answer, but the connection must remain usable
+%% (a following complete ETX frame is still confirmed with EOT).
+replay_sl651_m3(Config) ->
+    Vs = maps:get(sl651, conformance_golden:vectors()),
+    V = maps:get(<<"m3_packet_reassembly">>, Vs),
+    Timing = maps:get(<<"timing_etx">>, Vs),
+    Dest = dest(V),
+    {Port, _} = boot(sl651, <<"m3_packet_reassembly">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, inbound(V)),
+        %% The lone M3 fragment does not publish (reassembly incomplete) ...
+        assert_no_deliver(sl651, <<"m3_packet_reassembly">>, Dest, 600),
+        %% ... but the conn DOES answer it (an ACK/NAK built in sl651_conn, not
+        %% the codec -- which is why the artifact records reply=null for M3).
+        {ok, M3Reply, <<>>} = sl651_codec:decode(recv(S)),
+        ?assertEqual(down, maps:get(direction, M3Reply)),
+        %% The lone fragment left the connection healthy: a full frame still
+        %% publishes and is confirmed.
+        ok = gen_tcp:send(S, inbound(Timing)),
+        ?assertEqual(reply(Timing), recv(S)),
+        assert_deliver(sl651, <<"timing_etx_after_m3">>, Dest),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% JT/T 808 split: neither half publishes alone; both together reassemble into
+%% exactly one publish on the destination.
+replay_jt808_split(Config) ->
+    Vs = maps:get(jt808, conformance_golden:vectors()),
+    A = maps:get(<<"split_a">>, Vs),
+    B = maps:get(<<"split_b">>, Vs),
+    Dest = dest(A),
+    {Port, _} = boot(jt808, <<"split_pair">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, inbound(A)),
+        assert_no_deliver(jt808, <<"split_a_alone">>, Dest, 500),
+        ok = gen_tcp:send(S, inbound(B)),
+        assert_deliver(jt808, <<"split_pair">>, Dest),
+        %% Exactly one publish for the pair, not two.
+        assert_no_deliver(jt808, <<"split_no_second">>, Dest, 500),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%%%_* Boot / teardown -------------------------------------------------------
+
+%% Boot a clean kernel + the protocol front end on an ephemeral port. Returns
+%% {Port, DataDir}. The broker needs a running storage/router/queue/subscription
+%% stack for the listener to publish into.
+boot(Proto, Tag, Config) ->
+    stop_all(),
+    App = app_for(Proto),
+    DataDir = filename:join([?config(priv_dir, Config),
+                             atom_to_list(Proto) ++ "-" ++ binary_to_list(iolist_to_binary([Tag])),
+                             "data"]),
+    ok = filelib:ensure_dir(filename:join([DataDir, "x"])),
+    configure_kernel(DataDir),
+    ok = application:set_env(App, enabled, true),
+    ok = application:set_env(App, idle_timeout_ms, 1000),
+    ok = application:set_env(App, listeners, []),
+    apply_extra_env(Proto),
+    {ok, _} = application:ensure_all_started(broker_storage),
+    ok = create_partitions(),
+    %% Bring up the front end and its deps (ranch, ...) with no listeners, then
+    %% start_listener stops just the front end and restarts it bound to a port.
+    {ok, _} = application:ensure_all_started(App, temporary),
+    Port = start_listener(Proto, App),
+    {Port, DataDir}.
+
+configure_kernel(DataDir) ->
+    ok = application:set_env(broker_storage, backend, broker_storage_wal),
+    ok = application:set_env(broker_storage, data_dir, DataDir),
+    ok = application:set_env(broker_storage, wal, #{require_durable_fs => false}),
+    ok = application:set_env(broker_queue, partitions, 1),
+    ok = application:set_env(broker_router, partitions, 1),
+    ok = application:set_env(broker_subscription, data_dir, DataDir),
+    ok = application:set_env(broker_retain, data_dir, DataDir),
+    ok = application:set_env(broker_security, users, []),
+    ok = application:set_env(broker_security, acl, allow),
+    ok = application:set_env(broker_security, default_tenant, <<"t0">>),
+    ok = application:set_env(broker_security, require_auth, []),
+    ok.
+
+%% Protocol-specific switches that make the front end answer uplinks.
+apply_extra_env(sl651) -> application:set_env(broker_proto_sl651, confirm_uplink, true);
+apply_extra_env(hj212) -> application:set_env(broker_proto_hj212, respond_uplink, true);
+apply_extra_env(_) -> ok.
+
+start_listener(Proto, App) ->
+    Port = free_port(),
+    _ = application:stop(App),
+    ok = application:set_env(App, listeners,
+                             [#{port => Port, ref => {Proto, ct}}]),
+    ok = application:start(App),
+    Port.
+
+stop_all() ->
+    lists:foreach(fun(A) -> _ = application:stop(A) end,
+                  [broker_proto_sl651, broker_proto_hj212, broker_proto_dlt376,
+                   broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078,
+                   broker_subscription, broker_event, broker_security,
+                   broker_retain, broker_queue, broker_router, broker_storage]),
+    ok.
+
+create_partitions() ->
+    lists:foreach(
+      fun(P) ->
+              case broker_queue:create_partition(P) of
+                  ok -> ok;
+                  {error, {already_exists, P}} -> ok;
+                  {error, Other} -> exit({create_partition, P, Other})
+              end
+      end, broker_queue:partition_ids()).
+
+free_port() ->
+    {ok, L} = gen_tcp:listen(0, [{reuseaddr, true}]),
+    {ok, P} = inet:port(L),
+    ok = gen_tcp:close(L),
+    P.
+
+connect(Port) ->
+    {ok, S} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}]),
+    S.
+
+recv(S) ->
+    {ok, B} = gen_tcp:recv(S, 0, 3000),
+    B.
+
+subscribe(Dest) ->
+    {ok, _} = broker_subscription:join(shared, Dest, <<"e2e-live">>, Dest, 0,
+                                       <<"t0">>, #{anchor => tail}),
+    {ok, undefined} = broker_subscription:attach(<<"e2e-live">>, self(), false),
+    ok.
+
+%%%_* Assertions ------------------------------------------------------------
+
+inbound(V) -> binary:decode_hex(iolist_to_binary(maps:get("inbound_hex", V))).
+
+dest(V) -> iolist_to_binary(maps:get("destination", V)).
+
+%% none | expected reply bytes
+reply(V) ->
+    case maps:get("outbound_reply_hex", V) of
+        null -> none;
+        Hex -> binary:decode_hex(iolist_to_binary(Hex))
+    end.
+
+assert_deliver(Proto, Tag, Dest) ->
+    receive
+        {broker_deliver, _, _, _, {_, _, #broker_message{destination = Dest,
+                                                          payload = Pay}}}
+            when is_binary(Pay) -> ok
+    after 3000 -> ct:fail({Proto, Tag, no_delivery_on, Dest})
+    end.
+
+assert_no_deliver(Proto, Tag, Dest, TimeoutMs) ->
+    receive
+        {broker_deliver, _, _, _, {_, _, #broker_message{destination = Dest}}} ->
+            ct:fail({Proto, Tag, unexpected_delivery_on, Dest})
+    after TimeoutMs -> ok
+    end.
+
+assert_no_reply(Proto, Tag, S) ->
+    ?assertEqual({Proto, Tag, no_reply, {error, timeout}},
+                 {Proto, Tag, no_reply, gen_tcp:recv(S, 0, 600)}).

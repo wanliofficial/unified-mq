@@ -51,6 +51,27 @@ bash test/protocol-compatibility/s13/conformance/run_conformance.sh
 
 纯 codec 级：不起 broker、不绑端口、不进 `rebar3 ct`。
 
+两个 CT 套件把契约接上（见下节）：
+
+```bash
+export PATH="/home/wanli/Development/otp-29.1.2/bin:$PATH"
+export TMPDIR=/home/wanli/.cache/rebar3-tmp
+# codec 级漂移护栏 + 真实监听器回放（server 侧 e2e）
+rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_conformance_golden_SUITE
+rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_e2e_conformance_SUITE
+# 全量门禁
+rebar3 ct
+```
+
+## 把契约跑在真实监听器上（server 侧 e2e）
+
+`golden_vectors.json` 里的字节是契约，但光有字节不等于「服务器真会这么收、这么发」。两个 CT 套件把它接上：
+
+- **`s13_conformance_golden_SUITE`**（codec 级漂移护栏）：用出厂 codec 重算这些向量，逐字节 diff 已提交的 `golden_vectors.json`。任一 codec 改了行为、和契约对不上，CI 立刻红。
+- **`s13_e2e_conformance_SUITE`**（真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`**，且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。
+
+> 边界：这是 **server 侧**证据——证明「我们发布的契约，服务器真的照做」，不是「第三方客户端照做」。后者仍缺，见下面的客户端证据清单。
+
 ## 第三方客户端证据清单（**真实客户端到位后逐条填**）
 
 对每个协议，把外部客户端（真实 Java/Go 参考终端 / 厂家模拟器）指向一个 `enabled => true` 的本前端实例（端口见各 `config/sys.config.src`），然后记录：
@@ -67,4 +88,5 @@ bash test/protocol-compatibility/s13/conformance/run_conformance.sh
 
 - 前端**容量**（两族 socket 实测）：`docs/benchmarks/2026-12-07-s13-hj212-capacity.md`、`docs/benchmarks/2026-12-07-s13-sl651-capacity.md`。
 - 六族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`。
-- 本目录补的是**互操作契约**（不是容量、不是 codec 成本），并明确标注「无第三方客户端已跑」。
+- 各 app 的 `*_listener_SUITE`：六族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
+- 本目录补的是**互操作契约**（不是容量、不是 codec 成本），并明确标注「无第三方客户端已跑」。两个 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布落地 + 应答字节）。
