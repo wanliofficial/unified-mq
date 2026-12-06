@@ -1,0 +1,90 @@
+{
+  "codec": {
+  "decode_per_sec": 459358,
+  "decode_us_per_frame": 2.177,
+  "encode_per_sec": 315916,
+  "encode_us_per_frame": 3.165,
+  "frames": 20000
+}
+,
+  "connect": {
+  "count": 200,
+  "max_us": 55660,
+  "mean_us": 4822,
+  "p50_us": 4579,
+  "p95_us": 5419,
+  "per_sec": 207
+}
+,
+  "generated_at": "2026-12-06T18:26:00Z",
+  "noack_throughput": {
+  "frames_delivered": 3000,
+  "frames_per_sec": 304,
+  "frames_sent": 3000,
+  "wall_us": 9861849
+}
+,
+  "otp_release": "29",
+  "partition_count": 1,
+  "protocol": "sl651",
+  "publish": {
+  "errors": 0,
+  "pub_per_sec": 2079,
+  "pub_per_worker": 1000,
+  "publishes": 8000,
+  "wall_us": 3848614,
+  "workers": 8
+}
+,
+  "rtt": {
+  "max_us": 8370,
+  "mean_us": 3316,
+  "p50_us": 3079,
+  "p95_us": 4296,
+  "samples": 500
+}
+,
+  "throughput": {
+  "1": {
+  "errors": 0,
+  "max_us": 4350,
+  "mean_us": 3452,
+  "p50_us": 3332,
+  "p95_us": 4158,
+  "req_per_sec": 289,
+  "req_per_worker": 100,
+  "requests": 100,
+  "wall_us": 345896,
+  "workers": 1
+}
+,
+  "32": {
+  "errors": 0,
+  "max_us": 14269,
+  "mean_us": 6302,
+  "p50_us": 6108,
+  "p95_us": 9912,
+  "req_per_sec": 4925,
+  "req_per_worker": 100,
+  "requests": 3200,
+  "wall_us": 649748,
+  "workers": 32
+}
+,
+  "8": {
+  "errors": 0,
+  "max_us": 6382,
+  "mean_us": 3992,
+  "p50_us": 4013,
+  "p95_us": 5011,
+  "req_per_sec": 1966,
+  "req_per_worker": 100,
+  "requests": 800,
+  "wall_us": 407005,
+  "workers": 8
+}
+
+}
+,
+  "transport": "tcp"
+}

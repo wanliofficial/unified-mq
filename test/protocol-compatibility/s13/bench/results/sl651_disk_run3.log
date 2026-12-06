@@ -1,0 +1,57 @@
+=WARNING REPORT==== 7-Dec-2026::02:25:59.944767 ===
+broker_audit: no key configured, generated an ephemeral Ed25519 key; the chain will not verify across restarts. Set broker_audit.private_key.
+[bench] sl651 listener up on 127.0.0.1:46727
+=INFO REPORT==== 7-Dec-2026::02:26:08.074533 ===
+    application: broker_proto_sl651
+    exited: stopped
+    type: temporary
+
+[bench] wrote /home/wanli/workspace/unified-mq/test/protocol-compatibility/s13/bench/results/sl651_capacity.json
+[bench] connect per_sec=207 p50_us=4579 p95_us=5419
+[bench] rtt p50_us=3079 p95_us=4296
+[bench] conc=1 req_per_sec=289 errors=0
+[bench] conc=32 req_per_sec=4925 errors=0
+[bench] conc=8 req_per_sec=1966 errors=0
+[bench] publish per_sec=2079 errors=0
+[bench] noack frames_per_sec=304 delivered=3000/3000
+[bench] codec decode=2.177 us/frame encode=3.165 us/frame
+=INFO REPORT==== 7-Dec-2026::02:26:17.962579 ===
+    application: broker_proto_sl651
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.966882 ===
+    application: broker_retain
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.971415 ===
+    application: broker_security
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.974385 ===
+    application: broker_event
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.978294 ===
+    application: broker_subscription
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.981828 ===
+    application: broker_queue
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.985837 ===
+    application: broker_router
+    exited: stopped
+    type: temporary
+
+=INFO REPORT==== 7-Dec-2026::02:26:17.990566 ===
+    application: broker_storage
+    exited: stopped
+    type: temporary
+
