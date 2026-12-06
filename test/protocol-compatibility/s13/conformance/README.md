@@ -6,10 +6,12 @@
 
 S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/Go 参考终端、SDK 或厂家模拟器跑打过这六个前端。这个缺口在 ADR-039~044 与各报告里**如实声明**，本目录**不关闭**它（关闭它需要一台真正的外部客户端，本环境没有）。
 
-本目录做的是另一半：把「一个合规客户端**必须**对上的契约」用**出厂代码本身**钉死成 golden vectors。也就是说：
+本目录做的是两件事。第一件是把「一个合规客户端**必须**对上的契约」用**出厂代码本身**钉死成 golden vectors。也就是说：
 
 - 这些字节**不是编造**的 —— 每一条都由对应 app 的 `*_codec`（listener 跑的就是这份代码）从一个真实样例帧解析而来；样例帧逐字取自该协议的 `*_codec_SUITE`。
 - 一个 Java/Go 客户端「合规」当且仅当：它能**产出**这些 inbound 字节，并且**理解**这些 outbound 字节（对两族应答而言）与本契合同一致。
+
+第二件（较新）：用一个**第一方跨语言参考客户端**（我们自己的 Python，非 Erlang）对真实监听器验一遍应答路径 —— 见下节「换个运行时来验」。这仍是**第一方**证据，不关闭上面的第三方缺口。
 
 `results/golden_vectors.json` 是交给实现者的东西；下面的清单是真实客户端到位后**填**的东西（**没填 = 没证据**，不要预先勾选）。
 
@@ -59,8 +61,19 @@ export TMPDIR=/home/wanli/.cache/rebar3-tmp
 # codec 级漂移护栏 + 真实监听器回放（server 侧 e2e）
 rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_conformance_golden_SUITE
 rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_e2e_conformance_SUITE
+# 六前端同框 + 并发回复隔离
+rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_multi_front_end_SUITE
+# 跨运行时：拉起 Python 参考客户端对真实监听器验应答（第一方，非第三方）
+rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_reference_client_SUITE
 # 全量门禁
 rebar3 ct
+```
+
+跨语言参考客户端也可独立跑（先自己起一个监听器）：
+
+```bash
+bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh \
+     <port> hj212 upload_cn2011_flag5
 ```
 
 ## 把契约跑在真实监听器上（server 侧 e2e）
@@ -71,7 +84,19 @@ rebar3 ct
 - **`s13_e2e_conformance_SUITE`**（单前端真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`**，且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。
 - **`s13_multi_front_end_SUITE`**（六前端同框 + 并发回复隔离）：把**六个**前端一起起在**同一个**内核上（此前每个监听器套件只起一个），断言六族各自把帧落到互不相同的 `destination` 命名空间、不串扰；再对两应答族各开**三个并发客户端**、每个带**不同标识**（HJ 212 QN / SL651 站号，重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的标识**——这是单连接测试抓不到的「回复串到别的 socket」类 bug 的护栏。
 
-> 边界：这三个都是 **server 侧**证据——证明「我们发布的契约，服务器真的照做」，不是「第三方客户端照做」。后者仍缺，见下面的客户端证据清单。
+> 边界：这四个里前三个都是 **server 侧**证据——证明「我们发布的契约，服务器真的照做」，不是「第三方客户端照做」。
+
+## 换个运行时来验（第一方跨语言参考客户端）
+
+上面四套证据都在 Erlang 里跑：起一个 Erlang 订阅进程，断言内核内部投递。它们证明不了**非 Erlang** 进程说这套字节会怎样。为此本目录收了一个**第一方跨语言参考客户端**：
+
+- **`client/s13_reference_client.py`**（纯 Python 3 标准库，无 pip 依赖）：连一个真实监听器，把某向量的 `inbound_hex` 原样 `send` 进真实 socket，然后**只断言 socket 上能观测到的东西**——
+  - 对两应答族（SL651 / HJ 212）：**收到的回包逐字节 == `outbound_reply_hex`**；
+  - 对只入族：**服务器在此 socket 上不回任何包**（客户端唯一能诚实观测的负向事实）。
+- **`s13_reference_client_SUITE`**（CT 套件）：用与 e2e 套件相同的 boot 配方起真实内核 + 前端，再 `os:cmd` 拉起这个 Python 客户端跑三个场景（HJ 212 应答 / SL651 应答 / DL/T 376 只入静默），断言输出里有 `PASS`、无 `FAIL`/`Traceback`。
+- **`client/run_reference_client.sh`**：CT 之外的独立跑法——先自己起一个监听器，再用本脚本指向它。
+
+> 边界（务必看清）：这是**第一方**证据——「我们的 Python、我们的契约、跨运行时验服务器确实照做」。它**不是**第三方客户端证据：不是厂家 SDK、不是真实终端、没有跨厂商互操作。它把「无客户端证据」从「完全缺」收窄到「缺真正的外部客户端」，但**不关闭**下面的清单。客户端**故意不解码协议**（解码是 codec 侧的活、由 freshness 套件守），只当个薄见证者。
 
 ## 第三方客户端证据清单（**真实客户端到位后逐条填**）
 
@@ -90,4 +115,4 @@ rebar3 ct
 - 前端**容量**（两族 socket 实测）：`docs/benchmarks/2026-12-07-s13-hj212-capacity.md`、`docs/benchmarks/2026-12-07-s13-sl651-capacity.md`。
 - 六族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`。
 - 各 app 的 `*_listener_SUITE`：六族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
-- 本目录补的是**互操作契约**（不是容量、不是 codec 成本），并明确标注「无第三方客户端已跑」。两个 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布落地 + 应答字节）。
+- 本目录补的是**互操作契约**（不是容量、不是 codec 成本），并明确标注「无第三方客户端已跑」。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布落地 + 应答字节）+ `s13_multi_front_end_SUITE`（六前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时）。

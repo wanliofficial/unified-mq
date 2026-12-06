@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""First-party cross-language reference client for the S13 front ends.
+
+WHY THIS EXISTS
+---------------
+Every other piece of S13 conformance evidence is Erlang-side: the freshness guard,
+the per-vector e2e replay, and the multi-front-end suite all boot an Erlang
+subscriber and assert on kernel-internal deliveries. None of that proves anything
+about a process that ISN'T Erlang speaking these bytes.
+
+This script closes that specific gap. It is a plain Python (stdlib-only, no pip
+deps) TCP client that:
+
+  1. loads the SAME golden_vectors.json the Erlang suites use,
+  2. connects to a REAL running listener for a protocol,
+  3. sends a vector's exact inbound_hex bytes over a real socket, and
+  4. asserts on what the server sends BACK over that socket.
+
+It is deliberately honest about what a socket client can and cannot observe:
+
+  * It CAN see the reply path. For the two replying families (SL651, HJ 212) the
+    server writes the confirm/answer frame back onto the client's own connection,
+    so the client asserts the exact outbound_reply_hex came back. This is the
+    server-side wire contract verified FROM OUTSIDE the Erlang VM -- the first
+    non-Erlang client evidence for S13.
+  * It CANNOT see kernel-internal deliveries. For publish-only families the
+    published frame is delivered to kernel subscribers, never back onto the
+    client socket, so the only thing a client can honestly assert is the NEGATIVE
+    one: the server sends nothing back on this connection (no unsolicited reply).
+    This script asserts exactly that -- and nothing more.
+
+It does NOT decode the protocols. Decoding is proven codec-side and guarded by
+the freshness suite; this client trusts the golden inbound bytes and checks only
+the observable socket behaviour. That keeps it a thin, language-agnostic witness
+rather than a re-implementation of the codecs.
+
+USAGE
+-----
+  # 1. bring up a listener (any harness that boots the real app), e.g.:
+  #      rebar3 shell  ->  set broker_proto_hj212 listeners env, start app.
+  # 2. point the client at it and run a vector:
+  python3 s13_reference_client.py --port 54321 --proto hj212 \
+      --variant upload_cn2011_flag5
+
+The golden vectors are resolved relative to this file (../../results/golden_vectors.json).
+
+This is NOT a third-party client (no vendor SDK / real terminal). It is a
+first-party cross-language witness. It does not close the "real external Java/Go
+client" gap declared in conformance/README.md -- it narrows it from inside a
+different runtime.
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_golden():
+    """Locate results/golden_vectors.json.
+
+    Under `rebar3 ct` this script runs from the copied tree under
+    _build/test/extras/.../client/, which has no sibling results/ dir; the repo
+    checkout does. Walk upward from HERE (and honor GOLDEN_VECTORS) so the same
+    script works from a source checkout, the build copy, or an explicit override.
+    """
+    override = os.environ.get("GOLDEN_VECTORS")
+    candidates = []
+    if override:
+        candidates.append(override)
+    d = HERE
+    for _ in range(8):
+        candidates.append(os.path.join(d, "results", "golden_vectors.json"))
+        d = os.path.dirname(d)
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    sys.exit("[client] cannot locate results/golden_vectors.json "
+             "(set GOLDEN_VECTORS to override); searched:\n  "
+             + "\n  ".join(candidates))
+
+# How long to wait for a reply before concluding the server sent nothing.
+REPLY_TIMEOUT_S = 3.0
+# The two replying families -- the only vectors whose reply reaches a client socket.
+REPLYING = {"sl651", "hj212"}
+
+
+def load_vectors():
+    with open(find_golden(), "r") as fh:
+        return json.load(fh)["vectors"]
+
+
+def hexstr(s):
+    """Golden hex may be stored as a hex string; decode to bytes."""
+    if s is None:
+        return None
+    return bytes.fromhex(s)
+
+
+def recv_or_none(sock, timeout):
+    """Return bytes received, or None if the server sent nothing in `timeout`."""
+    sock.settimeout(timeout)
+    try:
+        data = sock.recv(4096)
+        return data if data else b""  # b"" == peer closed cleanly
+    except socket.timeout:
+        return None  # no reply within the window
+
+
+def run_vector(port, proto, variant, host="127.0.0.1"):
+    vectors = load_vectors()
+    if proto not in vectors:
+        sys.exit(f"[client] no vectors for proto {proto!r}")
+    if variant not in vectors[proto]:
+        sys.exit(f"[client] no variant {variant!r} under {proto!r}")
+
+    v = vectors[proto][variant]
+    inbound = hexstr(v["inbound_hex"])
+    reply_hex = v.get("outbound_reply_hex")
+    expected = hexstr(reply_hex) if reply_hex not in (None, "null") else None
+    dest = v.get("destination")
+
+    print(f"[client] {proto}/{variant} -> {host}:{port}")
+    print(f"[client]   destination topic : {dest}")
+    print(f"[client]   sending {len(inbound)} inbound bytes")
+
+    s = socket.create_connection((host, port), timeout=REPLY_TIMEOUT_S)
+    try:
+        s.sendall(inbound)
+        if proto in REPLYING and expected is not None:
+            got = recv_or_none(s, REPLY_TIMEOUT_S)
+            if got is None:
+                sys.exit(f"[client] FAIL: no reply within {REPLY_TIMEOUT_S}s "
+                         f"(expected {expected.hex()})")
+            if got == expected:
+                print(f"[client] PASS: reply matches outbound_reply_hex "
+                      f"({len(got)} bytes) byte-for-byte")
+                return 0
+            sys.exit(f"[client] FAIL: reply mismatch\n"
+                     f"  expected: {expected.hex()}\n"
+                     f"  received: {got.hex()}")
+        else:
+            # Publish-only: a client can only assert the server stays silent on
+            # the socket. Anything back would be an unsolicited reply.
+            got = recv_or_none(s, REPLY_TIMEOUT_S)
+            if got is None:
+                print("[client] PASS: server sent no reply on the socket "
+                      "(publish-only; frame routed to kernel subscribers, "
+                      "not observable to a socket client)")
+                return 0
+            if got == b"":
+                print("[client] PASS: connection closed by server, no reply bytes")
+                return 0
+            sys.exit(f"[client] FAIL: unexpected unsolicited reply on socket: "
+                     f"{got.hex()}")
+    finally:
+        s.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, required=True,
+                    help="port the live listener is bound to")
+    ap.add_argument("--proto", required=True,
+                    choices=["sl651", "hj212", "dlt376", "dlt645", "jt808", "jt1078"],
+                    help="protocol front end under test")
+    ap.add_argument("--variant", required=True,
+                    help="golden vector name to replay")
+    ap.add_argument("--host", default="127.0.0.1")
+    args = ap.parse_args()
+    sys.exit(run_vector(args.port, args.proto, args.variant, host=args.host))
+
+
+if __name__ == "__main__":
+    main()
