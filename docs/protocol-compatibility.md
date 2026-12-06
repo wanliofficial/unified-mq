@@ -65,6 +65,7 @@ S5 为每个协议交付「一份独立测试套件 + 能力矩阵的一行」�
 | HJ 212-2017（污染源在线监控，S13-B P1） | **已支持（只收上行；TCP 全 ASCII 文本帧；逐帧独立发布；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `hj212_codec` 解码 `##` + 4 位十进制数据段长度 + 数据段 + 4 位大写十六进制 CRC16/IBM（init `0xFFFF` poly `0xA001`，覆盖整个数据段）+ `\r\n`；数据段 `QN/ST/CN/PW/MN/Flag/[PNUM;PNO;]CP=&&数据区&&`，数据区 `;` 分隔不同项目、`,` 分隔同项目多值（有序、保留重复键）；`Flag` 位 `A=1`（应答）、`D=2`（带 PNUM/PNO）、`V0=4`（2017 版，0=2005）；`hj212_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes`/`max_buffer_bytes`）；**逐帧独立发布，不做字节级重组**（`D` 位只标记记录分组，附录 C.49/C.50 每包都是完整记录）；destination = `hj212/<MN>/<CN>`，走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始数据段（不含 `##`/长度/CRC/CRLF）、`proto_meta` 含 `QN/ST/CN/MN/Flag/flags/PNUM/PNO/DataTime/CRC/段长`（**不含 PW**）；`Flag` 的 `A` 位置位且非应答命令（`9011-9014`）时连接内回 `CN=9014;Flag=4;CP=&&&&`（逐字节比对）；凭据 `PW` 不是身份，`require_auth` 命名 `hj212` 时拒绝启动 | **仅上行**（下行命令与业务解析未做）；**不做字节级重组**（`PNUM/PNO` 仅进 meta，排序在平台侧）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `##` 重扫，无法区分「坏帧」与「噪声里的伪 `##`」；规范示例 CRC 有勘误，以算法自洽向量为准；见 ADR-040 与 §4.28 | `apps/broker_proto_hj212/test/`（CT 5 套件，共 36 例：app/codec/frame/publish/listener） |
 | DL/T 376.1（用电信息采集，S13 P2） | **已支持（只收上行；TCP 二进制定界帧；逐帧独立发布；不做 AFN 业务与协议确认；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `dlt376_codec` 解码 `68` + 长度域 4 字节（两组相同 2 字节小端 `L16`，`FLen = L16 bsr 2`，低 2 位 `length_flags`）+ `68` + 控制域 1 + 地址域 `A1`(2 BE) + `A2`(2 BE) + `A3`(1) + 用户数据 `FLen-6` + 算术校验和 1（控制域到用户数据末模 256，含 5 字节地址）+ `16`；`UserData` 首两字节按结构位置读作 `afn`/`seq`，其余不透明；`dlt376_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 16391 / `max_buffer_bytes` 65536）；destination = `dlt376/<addr-hex>`（5 字节地址大写十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始 `userData`、`proto_meta` 含 `control/a1/a2/a3/address/afn/seq/length/length_flags/checksum`；**不回任何确认**（376.1 确认属 AFN 应用层，超出上行落地范围）；凭据 5 字节地址不是身份，`require_auth` 命名 `dlt376` 时拒绝启动 | **仅上行**（下行命令与 AFN 业务解析未做）；**不做协议确认**（终端若要求应用层确认需平台侧另实现）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `68` 重扫，无法区分「坏帧」与「噪声里的伪 `68`」；长度域解释以 `go3761` 源码与真实样例为准，遇终端变体需抓包复核；见 ADR-041 与 §4.29 | `apps/broker_proto_dlt376/test/`（CT 5 套件，共 30 例：app/codec/frame/publish/listener） |
 | DL/T 645-2007（电能表，S13 P3，**仅 TCP**） | **已支持（只收上行；TCP 二进制转义帧；逐帧独立发布；不做任何应答；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `dlt645_codec` 解码 `[前导 FE*]` + `68` + 地址域 6（BCD，低字节先发）+ `68` + 控制码 1 + 数据长度 1 + 数据域（线上每字节 `+0x33`，解码 `-0x33`）+ 算术校验和 1（第一个 `68` 到数据域末模 256，含地址/第二 `68`/控制/长度/编码数据，**不含前导**）+ `16`；`dlt645_frame` 处理粘包/拆包/噪声/前导重同步与缓冲上限（`max_frame_bytes` 267 / `max_buffer_bytes` 65536）；destination = `dlt645/<addr-bcd-hex>`（显示序 6 字节地址大写十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 解码后的数据域、`proto_meta` 含 `addr/addr_bcd/control/func_code/is_response/abnormal/data_len/checksum/preamble_len`；**不回任何字节**（主从问答的协议侧留给平台）；凭据 6 字节地址不是身份，`require_auth` 命名 `dlt645` 时拒绝启动 | **仅 TCP**（串口 RTU 主/从全部排除）；**仅上行**（不充当主站发请求、也不回响应）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `68` 重扫，无法区分「坏帧」与「噪声里的伪 `68`」；流式路径不保留前导计数；见 ADR-042 与 §4.30 | `apps/broker_proto_dlt645/test/`（CT 5 套件，共 32 例：app/codec/frame/publish/listener） |
+| JT/T 808（车联网，S13 P4） | **已支持（只收上行；TCP `0x7E` 定界 + 转义 + XOR；分包重组；逐消息独立发布；不回任何字节；不做主动安全业务；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt808_codec` 解码 `7E` + MsgID 2（BE）+ 消息体属性 2（BE）+ `[版本 1 = 0x01 + 手机号 10（BCD）]` 或 `手机号 6（BCD）` + 流水号 2（BE）+ `[总包数 2 | 包序号 2]`（分包项共 4 字节，无 pkg id）+ 消息体（BodyLen）+ XOR 校验 1 + `7E`；正文 `7D 01`→`7D`、`7D 02`→`7E` 转义还原（裸 `7E` 只在边界）；消息体属性低 10 位（`0x03FF`）= BodyLen、bit13（`0x2000`）= 分包、bit14（`0x4000`）= 2019 版、bit10（`0x0400`）= RSA；头长（不含 CS/定界）2013 不分包 12 / 2013 分包 16 / 2019 不分包 17 / 2019 分包 21；`jt808_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 8192 / `max_buffer_bytes` 65536）；`jt808_reassembly` 按 `{手机号,消息ID,流水号}` 有界重组分包、集齐后清分包位并拼接消息体；destination = `jt808/<phone-hex>/<msg-id-hex>`（手机号原始字节大写十六进制 + 4 位消息 ID 十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始消息体（不含帧头/属性/手机号/流水号/分包项/校验/定界）、`proto_meta` 含 `phone/phone_hex/msg_id/msg_id_name/version2019/seq/has_pkg/pkg_total/pkg_seq/pkg_pieces/body_attr/body_len/checksum/reassembled`；凭据 6/10 字节 BCD 手机号不是身份，`require_auth` 命名 `jt808` 时拒绝启动 | **仅上行**（下行业务命令未做）；**不做平台应答**（`0x8001`/`0x8100`/`0x9105` 等应答需平台侧另实现，与 SL651/HJ 212 的链路/命令应答不同）；**不做主动安全业务**（区域/苏标/粤标报警判定、驾驶行为分析留平台）；**不做消息体业务解析**（`payload` 是原始字节）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `7E` 重扫，无法区分「坏帧」与「噪声里的伪 `7E`」；分包键 `{手机号,消息ID,流水号}` 在终端复用时理论上有串键风险；见 ADR-043 与 §4.31 | `apps/broker_proto_jt808/test/`（CT 6 套件，共 39 例：app/codec/frame/reassembly/publish/listener） |
 
 **S9-F（2026-11-12）真实第三方客户端验证**：三个 agent 协议各用**上游官方 SDK** 跑过端到端证据——
 MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）、A2A `a2a-sdk 1.3.0`
@@ -2545,6 +2546,61 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 | `dlt645_frame_SUITE` | 8 | 粘包、拆包、噪声、`FE` 前导、坏校验后保留下帧、部分头 `more`、超长帧、缓冲超限 |
 | `dlt645_publish_SUITE` | 3 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 字段 |
 | `dlt645_listener_SUITE` | 4 | 真实 TCP：单帧发布、一次发送两帧都发布、坏校验后连接存活且好帧落地、空闲超时关连接 |
+
+## 4.31 S13 追加（2026-12-06）：JT/T 808 车联网前端（ADR-043）
+
+> 本节记录**第五个行业遥测协议前端**（总控计划 P4）的边界与实现口径，沿用 §4.27 已签认的模板骨架。线格式有三个独特点：`0x7E` 定界 + 转义（正文 `7D`/`7E` 转义为 `7D 01`/`7D 02`，裸 `7E` 只在边界）、XOR 校验（从消息 ID 到消息体末逐字节异或）、分包（`{手机号,消息ID,流水号}` + 4 字节分包项重组）。**仅 TCP 服务端、仅上行落地**。
+
+### 4.31.1 线格式与编码
+
+- **帧**：`7E | MsgID(2 BE) | BodyAttr(2 BE) | [Version(1)=0x01 | Phone(10 BCD)] 或 Phone(6 BCD) | Seq(2 BE) | [PkgTotal(2 BE) | PkgSeq(2 BE)] | Body(BodyLen) | CS(1) | 7E`。
+- **转义**：线上正文 `7D 01`→`7D`、`7D 02`→`7E`；解码先还原转义，再校验。
+- **BodyAttr**：低 10 位（`0x03FF`）= BodyLen；bit13（`0x2000`）= 分包；bit14（`0x4000`）= 2019 版；bit10（`0x0400`）= RSA 加密（本前端不解密，仅标记）。
+- **XOR 校验**：CS = 从 MsgID 到消息体末逐字节异或，不含首尾 `7E` 与 CS 自身。
+- **头长（不含 CS、不含首尾 `7E`）**：2013 不分包 12、2013 分包 16、2019 不分包 17、2019 分包 21；分包项 = **4 字节**（总包数+包序号，**无** pkg id）。与参考 `MSG_MIN_LEN*`（含首尾 `7E`：15/19/20/24）逐一对齐。
+- **手机号**：6 字节（2011/2013）或 10 字节（2019）BCD，是终端标识不是秘密。
+- 真实向量逐字节钉死：2013 定位 `7E0200000E013912345678000100000000000000000000000000003D7E`（CS `0x3D`）、2013 通用应答 `7E00010004013912345678000200010001377E`（CS `0x37`）、2013 分包片 `7E0200200701391234567800010002000100000000000000177E`（pkg `0002 0001`，CS `0x17`）与 `…00020002…147E`（CS `0x14`）、2019 定位 `7E0200400E010860123456789012345600010000000000000000000000000000CC7E`（version `01`、10 字节 phone，CS `0xCC`）。
+
+### 4.31.2 连接与分帧
+
+- `jt808_listener`（ranch_protocol）+ `jt808_conn`：每连接一个进程，`ranch:handshake/1` 取 socket 后 `{active, once}` 循环；超出 `idle_timeout_ms` 主动关连接。
+- `jt808_frame:push/3,4`：粘包一拆多、拆包续接、噪声重同步；候选 = `0x7E … 下一 0x7E`，**转义还原 + XOR 通过 + 实长=期望长 才前进**，坏候选帧丢一字节重扫；孤立 `0x7E` 超过 `max_frame_bytes`（8192）即丢弃，缓冲超 `max_buffer_bytes`（65536）报 `buffer_too_large`。
+- `jt808_reassembly`：分包帧（BodyAttr bit13 置位）按 `{phone,msg_id,seq}` 存 body 片（键 `pkg_seq`），集齐 `pkg_total` 后按序号拼接消息体、清分包位、去 pkg 字段、`reassembled => true`；不分包帧直接透传。上限：`pkg_total > max_reassembly_pieces`（512）→ `too_many_pieces`；累计字节 > `max_reassembly_bytes`（1 MiB）→ `too_many_bytes`；`pkg_seq` 越界 → `bad_piece_index`。
+
+### 4.31.3 发布与应答
+
+- destination = `jt808/<phone-hex>/<msg-id-hex>`（手机号原始字节大写十六进制 + 4 位消息 ID 十六进制；前缀可配 `destination_prefix`）；`payload` = **原始消息体**（不含帧头/属性/手机号/流水号/分包项/校验/定界），`payload_encoding => binary`，`persistence => durable`，`reliability => broker_queue:reliability()`；`proto_meta` 含 `client/phone/phone_hex/msg_id/msg_id_name/version2019/seq/has_pkg/pkg_total/pkg_seq/pkg_pieces/body_attr/body_len/checksum/reassembled`。
+- publish 缝隙与 `coap_resource.erl` **完全同构**：`broker_event:apply_policy/2` → `broker_router_hash:route/3` → 每分区 `broker_queue:append/3` → `broker_subscription:dispatch/2`。
+- **不回任何字节**：JT/T 808 平台侧应答（`0x8001` 通用应答、`0x8100` 注册应答、`0x9105` 多媒体上传应答等）属平台业务交互，本前端只做上行落地（ADR-043 D5）。这与 SL651（EOT/ACK）、HJ 212（CN=9014）不同——那两个协议有明确的链路级/命令级应答。
+
+### 4.31.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`：supervisor **零子进程、零 socket**（`jt808_app_SUITE:disabled_starts_with_no_children` 钉住）；`enabled => true` 时每个 listener 起一个 ranch child。
+- 6/10 字节 BCD 手机号是**终端标识**，不是可证明的秘密；`broker_security.require_auth` 命名 `jt808` 时本 app **拒绝启动**（`{error, {require_auth_unsupported, jt808}}`），其它协议名不影响本 app。
+- 明文 TCP、无 ACL 身份；需要身份时在网关层做。
+
+### 4.31.5 已知限制（与 ADR-043 对齐）
+
+- **仅上行**：下行业务命令未做。
+- **不做平台应答**：终端若要求 `0x8001`/`0x8100`/`0x9105` 等应答，需平台侧另行实现。
+- **不做主动安全业务**：区域/苏标/粤标报警判定、驾驶行为分析留平台。
+- **不做消息体业务解析**：定位/报警/多媒体等字段含义留业务层，`payload` 是原始字节。
+- **坏帧与伪 `7E` 不可区分**：坏帧丢弃后从下一 `7E` 重扫。
+- **分包键串键风险**：以 `{phone,msg_id,seq}` 为键，不同终端复用同一流水号但消息不同时理论上有串键风险。
+- **未做外部第三方客户端证据**：参考仓库为 Java/Netty/Mina 实现，非可直连的车载终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+
+### 4.31.6 证据路径
+
+`apps/broker_proto_jt808/test/` 六个 CT 套件（共 39 例）：
+
+| 套件 | 例数 | 覆盖 |
+|---|---|---|
+| `jt808_app_SUITE` | 4 | 出厂零子进程、`enabled` 起 listener、`require_auth` 外科式门控、无关协议名照常起 |
+| `jt808_codec_SUITE` | 12 | XOR 已知和、BodyAttr 字段、转义往返、2013 定位/应答/分包片 + 2019 定位五组向量、坏校验、截断 `more`、坏头、编码匹配与转义往返 |
+| `jt808_frame_SUITE` | 7 | 一次两帧拆多、跨块续接、噪声重同步、坏校验后保留下帧、部分帧 `more`、孤立 `7E` 超限丢弃、缓冲超限 |
+| `jt808_reassembly_SUITE` | 7 | 不分包透传、两片按序/乱序重组、独立键不混、超片数、坏片号、超字节 |
+| `jt808_publish_SUITE` | 4 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 字段、重组包 meta 标记 |
+| `jt808_listener_SUITE` | 5 | 真实 TCP：单帧发布、一次发送两帧都发布、两分包片重组落地、坏校验后连接存活且好帧落地、空闲超时关连接 |
 
 ---
 
