@@ -220,7 +220,7 @@ MQTT 连接在 CONNECT 时把 `broker_security:tenant_id(Principal)` 写进连�
         versions => ['tlsv1.2', 'tlsv1.3']}}
 ```
 
-- `broker_security_tls:transport/0` 返回 `{ranch_tcp, []}`（禁用）或 `{ranch_ssl, Opts}`（启用）。**十个**协议 supervisor 都调用它（MQTT、WebSocket、MQTT over WebSocket、NATS、AMQP、Kafka、Pulsar，以及 S9 的 A2A、MCP 与 S10-A 的 WebRTC 信令），**一个开关覆盖所有 listener**，没有哪个 listener 能「知道 TLS 但不消费配置」。**三个**不在这条链上：MQTT-SN 走 UDP（要 DTLS，见 §12 第 8 条），MQTT over QUIC 只把证书配置当作**来源**读（握手本身就是 TLS 1.3，没有明文模式），S10-C 的 `broker_ice`（STUN/TURN over UDP，5349/TLS 与 DTLS 都不做，见 §12.3 第 1 条）。
+- `broker_security_tls:transport/0` 返回 `{ranch_tcp, []}`（禁用）或 `{ranch_ssl, Opts}`（启用）。**十六个**协议 supervisor 都调用它（MQTT、WebSocket、MQTT over WebSocket、NATS、AMQP、Kafka、Pulsar，S9 的 A2A、MCP 与 S10-A 的 WebRTC 信令，以及 **S13 的六个行业遥测前端 SL651-2014 / HJ 212-2017 / DL/T 376.1 / DL/T 645-2007 / JT/T 808 / JT/T 1078**），**一个开关覆盖所有 listener**，没有哪个 listener 能「知道 TLS 但不消费配置」。**三个**不在这条链上：MQTT-SN 走 UDP（要 DTLS，见 §12 第 8 条），MQTT over QUIC 只把证书配置当作**来源**读（握手本身就是 TLS 1.3，没有明文模式），S10-C 的 `broker_ice`（STUN/TURN over UDP，5349/TLS 与 DTLS 都不做，见 §12.3 第 1 条）。**六个行业前端虽走同一个 TLS 开关、却没有协议级身份**——它们的终端标识（BCD 地址/MN/手机号/SIM）是**标识不是秘密**，`principal` 恒 `undefined`、ACL 无法拒绝匿名连接，故默认应当只在内网/受信网段部署（详见 §12.8）。
 - **协议侧还要真的把 TLS 握手跑完**：ranch 对 TLS 只做 `transport_accept`，协议进程收到 `{handshake, Ref, Transport, Sock, Timeout}` 后必须自己调 `Transport:handshake/2`（`ranch_tcp` 是 no-op，`ranch_ssl` 才完成握手），否则首个 `ssl:setopts/2` 报 `notsup_on_transport_accept_socket`。这正是 S8-B 修掉的既有缺陷：`broker_proto_ws` 的 wss 在此前**完全不可用**（listener 明明是 `ranch_ssl`），现由 `ws_conn_SUITE` 的 wss 用例钉住；`broker_proto_mqtt_ws` 从第一版起就正确握手。
 - 启动时 `broker_security_app:start/2` 校验：启用且缺 PEM 文件 → 应用启动失败；禁用永远合法。
 - 轮换：替换同路径 PEM，调用 `broker_security_tls:reload/0`（管理 API `POST /api/v1/tls/reload`），清 `ssl` PEM 缓存，下一个握手用新证书；已建立连接保持原证书（标准 TLS 语义）。
@@ -488,3 +488,13 @@ S12-D（ADR-034）多加了一类**节点间**调用：非 owner 上的 publish/
 3. **跨节点 shared 组拒绝是正确性边界，不是安全控制**（ADR-034 D5）：拒绝的理由是 `claim/4` 在每节点独立发号会重复投递，不是「shared 不安全」。exclusive / failover 跨节点是可用的。**（2026-11-25 批注，MQ-15）**：`broker_subscription.cluster_shared_rebalance = true` 时该拒绝被撤下——分配决策改由 ra 元数据组串行化，重复投递的根因消失。**这仍然不是安全判断**：放开后 shared 组的入组授权与其它订阅一样，仍由协议前端按 `tenant`/`principal` 判定；ra 侧只做分配互斥，不引入第二个鉴权点。默认 `false` 时本条的代码路径不变。
 4. **异常探测靠指标而不是日志**：路由视图滞后/陈旧写入被拒时累加 `cluster_fencing_rejected`（键集 S4 就有，S12-D 未新增键）。这个计数在正常迁移窗口也会涨，**不能**单独当成入侵信号；持续高位应查成员视图与 `broker_cluster_cache` 是否停更。
 5. **分布现在可以加密了（2026-11-20，ADR-035）**：上面第 1 条描述的信任面——「节点间 RPC 没有应用层鉴权，信任边界是 Erlang distribution」——现在有了一条加固路径：开启 `broker_cluster.dist_tls` 后，distribution 走 mTLS，**只有持有受信 CA 签发证书的节点能建立会话**，且流量加密。这不改变第 1~4 条的任何结论（owner 仍不做二次 ACL、`forwarded` 标志仍不是权限位、shared 拒绝仍是正确性边界），但把「谁能连上 distribution」从「知道 cookie 的人」收紧到「持有受信证书的人」。**CA 信任是双向准入闸门**，同时**拨出方向按 SAN 绑定对端身份**（证书 SAN 写错则握手失败），**拨入方向不校验客户端 SAN**——所以「谁能连上 distribution」从「知道 cookie 的人」收紧到「持有受信证书且能被对端拨到的人」。**默认仍是关闭的**，所以未开启的部署，第 1 条的结论原样成立。
+
+### 12.8 S13 六个行业遥测前端的安全边界（2026-12-06 立）
+
+S13 新增六个非串口行业遥测前端 app（`broker_proto_sl651` / `_hj212` / `_dlt376` / `_dlt645` / `_jt808` / `_jt1078`，ADR-039~044）。它们复用既有内核与同一 publish 缝隙，但**安全姿态与前 15 个协议前端有一处根本不同：没有协议级身份**，单独留痕：
+
+1. **传输层与前 16 个 app 同一条开关，但默认明文。**六个 supervisor 都调 `broker_security_tls:transport/0`（§9），开 `broker_security.tls.enabled` 即整 listener 切 `ranch_ssl`；但出厂 `enabled => false` / `listeners => []` **零 socket**，默认不监听、不占端口。开了 listener 又没配证书时就是**明文 TCP**——与 1883 同口径，跨不可信网段部署需自行封装。
+2. **无协议级认证，连接恒匿名。**六个 conn 模块**不调** `broker_security:authenticate/2`：包内的终端标识——SL651 的测站地址/功能码、HJ 212 的 `MN`、DL/T 376.1 的终端地址、DL/T 645 的电表地址、JT/T 808 的车载手机号、JT/T 1078 的 SIM——都是**标识，不是可证明的秘密**（明文、可伪造、无绑定）。因此 `principal` 恒 `undefined`、`tenant` 取默认租户，`broker_security:authorize/2` 在 `acl => allow` 下放行、在 `deny` 姿态下拒绝，**但没有主体可匹配，ACL 规则列表无法约束这些连接**（与明文 CoAP 同口径，见 §4）。
+3. **`require_auth` 的外科式护栏。**若 `broker_security.require_auth` 列表里出现 `<<"sl651">>`/`<<"hj212">>`/`<<"dlt376">>`/`<<"dlt645">>`/`<<"jt808">>`/`<<"jt1078">>` 中任一，**对应该 app 拒绝启动**（`{error, {require_auth_unsupported, Proto}}`）——不能承诺「未认证不跑」却起一个匿名明文口。其它协议名不影响这些 app（不是「拒绝一切」）。这与 CoAP/CoAPS 的启动期护栏一致，不由连接期检查实现。
+4. **JT/T 808 / DL/T 645 不做应答、JT/T 1078 只收流落地，都不扩大信任面。**这三个前端的「只收上行 / 不做应答 / 不转码不分发」是**能力裁剪**，不是安全控制；它们不新增入站可调用面（JT1078 仅按帧聚合落地，不解析媒体负载、不回任何字节；控制信令 `0x9101` 归 `broker_proto_jt808`）。真正的安全边界仍是「谁能连上这个明文端口」。
+5. **部署建议**：这些前端默认应**只在内网 / 受信网段**部署，身份与访问控制在网关或前置代理层做；需要端到端加密时开 `tls.enabled`（六个 app 自动跟随）。**证据**：每个 app 的 `_app_SUITE` 钉住 `require_auth` 命名即拒启（外科式、不影响无关协议名）与 `disabled` 零子进程零 socket；但这是**仓内 CT**，六个前端均**无外部第三方客户端证据**（参考实现为 Java/Go 服务端，非可直连终端模拟）——边界如实声明，不外推。
