@@ -15,26 +15,29 @@ S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/G
 
 ## 生成了什么
 
-`run_conformance.sh` 对每个协议记录（全部来自出厂 codec）：
+`run_conformance.sh` 为每个协议记录**一组**代表性向量（都逐字取自该协议 `codec_SUITE`）；`results/golden_vectors.json` 的 `vectors` 是 `协议 → 变体 → 记录` 的两层结构。每条记录（全部来自出厂 codec）：
 
 | 字段 | 含义 |
 |---|---|
 | `inbound_hex` | 前端接受的**确切上行字节**（该协议 `codec_SUITE` 的真实样例） |
 | `decoded` | 前端从这些字节解析出的 **parse map**（「我们理解成了什么」） |
 | `round_trip_ok` / `reencoded_hex` | 把 parse map 重新编码，能否**逐字节**复现样例（codec 是否可逆） |
-| `outbound_reply_hex` | 两族应答的**确切回包字节**（SL651 `EOT` 确认 / HJ 212 `CN=9014` 应答）；其余四族为 `null`（只入不应答） |
+| `outbound_reply_hex` | codec 级自动应答的**确切回包字节**；无则为 `null` |
+| `reply_note` | 当「有应答但不在 codec 层」或「按协议不该应答」时的说明 |
 | `destination` | 前端把解出的帧路由到的 topic |
 
-本轮生成（2026-12-07，OTP 29）：
+本轮生成（2026-12-07，OTP 29，共 **18** 条向量）：
 
-| 协议 | 样例来源 | decode | round-trip | 应答 | destination |
-|---|---|---:|---:|---|---|
-| SL651-2014 | `sl651_codec_SUITE ?TIMING` | ✅ | ✅ | `EOT` 确认 | `sl651/3031323334/32` |
-| HJ 212-2017 | `hj212_codec_SUITE ?UPLOAD` | ✅ | ✅ | `CN=9014` 应答 | `hj212/010000A8900016F000169DC0/2011` |
-| DL/T 376.1 | `dlt376_codec_SUITE ?SYNTH_A` | ✅ | ✅ | — | `dlt376/123456789A` |
-| DL/T 645-2007 | `dlt645_codec_SUITE ?READ_DATA` | ✅ | ✅ | — | `dlt645/123456781012` |
-| JT/T 808 | `jt808_codec_SUITE ?LOC2013` | ✅ | ✅ | — | `jt808/013912345678/0200` |
-| JT/T 1078 | `jt1078_codec_SUITE ?VIDEO_P` | ✅ | ❌（媒体体不透明，无 1:1 重编码） | — | `jt1078/011234567810/01` |
+| 协议 | 变体（`variant`） | 覆盖点 |
+|---|---|---|
+| SL651-2014 | `timing_etx` / `m3_packet_reassembly` / `ascii_etx` | HEX 完整 ETX 上行（回 `EOT`）、M3 分包重装帧（应答在 conn 层）、ASCII 编码 ETX 上行（ASCII 回 `EOT`） |
+| HJ 212-2017 | `upload_cn2011_flag5` / `noack_cn2011_flag4` / `multi_cn2051_flag6` | A 位置位→回 `CN=9014`；A 位清→不应答；多包 `PNUM/PNO` 分段（Flag 清→不应答） |
+| DL/T 376.1 | `synth_l8` / `synth_l16` | 8 位长度 / L16 长度两种帧长模式 |
+| DL/T 645-2007 | `read_data` / `read_addr` / `read_response` | 读数据（ctrl 0x11）/ 读地址空数据（0x13）/ 读数据响应（0x91） |
+| JT/T 808 | `loc_2013` / `loc_2019` / `split_a` / `split_b` | 2013 位置 / 2019 版本化位置 / 分包 1-of-2、2-of-2 |
+| JT/T 1078 | `video_p` / `audio` / `transparent` | 视频 P 帧 / 音频 / 透传（媒体体不透明，均无 1:1 重编码） |
+
+本轮全部 `decode_ok=true`；round-trip 除 JT/T 1078 三条（媒体体不透明）外均为 `true`。`outbound_reply_hex` 非 `null` 的只有 SL651 的 `timing_etx`/`ascii_etx` 与 HJ 212 的 `upload_cn2011_flag5`——其余见各自 `reply_note`（例如 SL651 M3 的 EOT/NAK、JT/T 808 的 0x8100 平台应答都在 conn 层，不在 codec 层）。
 
 > 二进制字段（CRC 字节、BCD 地址、媒体体）在 JSON 里以 `\u00NN` 转义逐字节记录（合法 JSON 且无损）；可读文本字段（如 `station=01234`、`cn=2011`）是原样文本。
 

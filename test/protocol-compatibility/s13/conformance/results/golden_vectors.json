@@ -1,9 +1,35 @@
 {
-  "generated_at": "2026-12-06T19:08:14Z",
+  "generated_at": "2026-12-06T19:29:08Z",
   "note": "server-side wire contract from the shipped codecs; NO third-party client has run against these front-ends",
   "otp_release": "29",
   "vectors": {
   "dlt376": {
+  "synth_l16": {
+  "decode_ok": true,
+  "decoded": {
+  "a1": 4660,
+  "a2": 22136,
+  "a3": 154,
+  "address": "\u00124Vx\u009A",
+  "afn": 1,
+  "checksum": 249,
+  "control": 65,
+  "frame": "h*\u0000*\u0000hA\u00124Vx\u009A\u0001\u0002\u0003\u0004\u00F9\u0016",
+  "length": 10,
+  "length_flags": 2,
+  "seq": 2,
+  "user_data": "\u0001\u0002\u0003\u0004"
+},
+  "destination": "dlt376/123456789A",
+  "inbound_hex": "682A002A006841123456789A01020304F916",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "682A002A006841123456789A01020304F916",
+  "reply_note": null,
+  "round_trip_ok": true,
+  "sample_source": "dlt376_codec_SUITE ?SYNTH_B (L16 length mode)",
+  "variant": "synth_l16"
+},
+  "synth_l8": {
   "decode_ok": true,
   "decoded": {
   "a1": 4660,
@@ -21,13 +47,37 @@
 },
   "destination": "dlt376/123456789A",
   "inbound_hex": "68280028006841123456789A01020304F916",
-  "outbound_reply_hex": "null",
-  "protocol": "dlt376",
+  "outbound_reply_hex": null,
   "reencoded_hex": "68280028006841123456789A01020304F916",
+  "reply_note": null,
   "round_trip_ok": true,
-  "sample_source": "apps/broker_proto_dlt376/test/dlt376_codec_SUITE.erl SYNTH_A"
+  "sample_source": "dlt376_codec_SUITE ?SYNTH_A (8-bit length)",
+  "variant": "synth_l8"
+}
 },
   "dlt645": {
+  "read_addr": {
+  "decode_ok": true,
+  "decoded": {
+  "addr": "\u0006\u0005\u0004\u0003\u0002\u0001",
+  "addr_bcd": "\u0001\u0002\u0003\u0004\u0005\u0006",
+  "checksum": 248,
+  "control": 19,
+  "data": "",
+  "data_len": 0,
+  "frame": "h\u0006\u0005\u0004\u0003\u0002\u0001h\u0013\u0000\u00F8\u0016",
+  "preamble_len": 0
+},
+  "destination": "dlt645/010203040506",
+  "inbound_hex": "68060504030201681300F816",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "68060504030201681300F816",
+  "reply_note": null,
+  "round_trip_ok": true,
+  "sample_source": "dlt645_codec_SUITE ?READ_ADDR (ctrl 0x13, empty data)",
+  "variant": "read_addr"
+},
+  "read_data": {
   "decode_ok": true,
   "decoded": {
   "addr": "\u0012\u0010xV4\u0012",
@@ -41,13 +91,109 @@
 },
   "destination": "dlt645/123456781012",
   "inbound_hex": "6812107856341268110433333333E716",
-  "outbound_reply_hex": "null",
-  "protocol": "dlt645",
+  "outbound_reply_hex": null,
   "reencoded_hex": "6812107856341268110433333333E716",
+  "reply_note": null,
   "round_trip_ok": true,
-  "sample_source": "apps/broker_proto_dlt645/test/dlt645_codec_SUITE.erl READ_DATA"
+  "sample_source": "dlt645_codec_SUITE ?READ_DATA (ctrl 0x11)",
+  "variant": "read_data"
+},
+  "read_response": {
+  "decode_ok": true,
+  "decoded": {
+  "addr": "\u0012\u0010xV4\u0012",
+  "addr_bcd": "\u00124Vx\u0010\u0012",
+  "checksum": 75,
+  "control": 145,
+  "data": "\u0000\u0000\u0000\u0000xV4\u0012",
+  "data_len": 8,
+  "frame": "h\u0012\u0010xV4\u0012h\u0091\u00083333\u00AB\u0089gEK\u0016",
+  "preamble_len": 0
+},
+  "destination": "dlt645/123456781012",
+  "inbound_hex": "6812107856341268910833333333AB8967454B16",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "6812107856341268910833333333AB8967454B16",
+  "reply_note": null,
+  "round_trip_ok": true,
+  "sample_source": "dlt645_codec_SUITE ?RESPONSE (ctrl 0x91, data present)",
+  "variant": "read_response"
+}
 },
   "hj212": {
+  "multi_cn2051_flag6": {
+  "decode_ok": true,
+  "decoded": {
+  "cn": "2051",
+  "cp": [["DataTime", "20240101123000"], ["a21001-Avg", "25.40"], ["a21001-Flag", "N"]],
+  "cp_raw": "DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N",
+  "crc": 62887,
+  "data_time": "20240101123000",
+  "fields": [["QN", "20240101123045123"], ["ST", "32"], ["CN", "2051"], ["PW", "123456"], ["MN", "010000A8900016F000169DC0"], ["Flag", "6"], ["PNUM", "2"], ["PNO", "1"]],
+  "flag": 6,
+  "flags": {
+  "a": false,
+  "d": true,
+  "v0": true,
+  "version": 2017
+},
+  "footer": "\u000D\u000A",
+  "header": "##",
+  "length": 154,
+  "mn": "010000A8900016F000169DC0",
+  "pno": "1",
+  "pnum": "2",
+  "pw": "123456",
+  "qn": "20240101123045123",
+  "segment": "QN=20240101123045123;ST=32;CN=2051;PW=123456;MN=010000A8900016F000169DC0;Flag=6;PNUM=2;PNO=1;CP=&&DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N&&",
+  "st": "32"
+},
+  "destination": "hj212/010000A8900016F000169DC0/2051",
+  "inbound_hex": "232330313534514E3D32303234303130313132333034353132333B53543D33323B434E3D323035313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D363B504E554D3D323B504E4F3D313B43503D26264461746154696D653D32303234303130313132333030303B6132313030312D4176673D32352E34302C6132313030312D466C61673D4E2626463541370D0A",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "232330313534514E3D32303234303130313132333034353132333B53543D33323B434E3D323035313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D363B504E554D3D323B504E4F3D313B43503D26264461746154696D653D32303234303130313132333030303B6132313030312D4176673D32352E34302C6132313030312D466C61673D4E2626463541370D0A",
+  "reply_note": "Flag=6 (A bit clear) + CN=2051: no CN=9014 answer",
+  "round_trip_ok": true,
+  "sample_source": "hj212_codec_SUITE ?MULTI",
+  "variant": "multi_cn2051_flag6"
+},
+  "noack_cn2011_flag4": {
+  "decode_ok": true,
+  "decoded": {
+  "cn": "2011",
+  "cp": [["DataTime", "20240101123045"], ["a21001-Rtd", "25.40"], ["a21001-Flag", "N"]],
+  "cp_raw": "DataTime=20240101123045;a21001-Rtd=25.40,a21001-Flag=N",
+  "crc": 53343,
+  "data_time": "20240101123045",
+  "fields": [["QN", "20240101123045123"], ["ST", "32"], ["CN", "2011"], ["PW", "123456"], ["MN", "010000A8900016F000169DC0"], ["Flag", "4"]],
+  "flag": 4,
+  "flags": {
+  "a": false,
+  "d": false,
+  "v0": true,
+  "version": 2017
+},
+  "footer": "\u000D\u000A",
+  "header": "##",
+  "length": 141,
+  "mn": "010000A8900016F000169DC0",
+  "pno": "undefined",
+  "pnum": "undefined",
+  "pw": "123456",
+  "qn": "20240101123045123",
+  "segment": "QN=20240101123045123;ST=32;CN=2011;PW=123456;MN=010000A8900016F000169DC0;Flag=4;CP=&&DataTime=20240101123045;a21001-Rtd=25.40,a21001-Flag=N&&",
+  "st": "32"
+},
+  "destination": "hj212/010000A8900016F000169DC0/2011",
+  "inbound_hex": "232330313431514E3D32303234303130313132333034353132333B53543D33323B434E3D323031313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D343B43503D26264461746154696D653D32303234303130313132333034353B6132313030312D5274643D32352E34302C6132313030312D466C61673D4E2626443035460D0A",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "232330313431514E3D32303234303130313132333034353132333B53543D33323B434E3D323031313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D343B43503D26264461746154696D653D32303234303130313132333034353B6132313030312D5274643D32352E34302C6132313030312D466C61673D4E2626443035460D0A",
+  "reply_note": "Flag=4 has the A bit clear, so no CN=9014 answer",
+  "round_trip_ok": true,
+  "sample_source": "hj212_codec_SUITE ?NOACK",
+  "variant": "noack_cn2011_flag4"
+},
+  "upload_cn2011_flag5": {
   "decode_ok": true,
   "decoded": {
   "cn": "2011",
@@ -77,12 +223,72 @@
   "destination": "hj212/010000A8900016F000169DC0/2011",
   "inbound_hex": "232330313431514E3D32303234303130313132333034353132333B53543D33323B434E3D323031313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D353B43503D26264461746154696D653D32303234303130313132333034353B6132313030312D5274643D32352E34302C6132313030312D466C61673D4E2626313031460D0A",
   "outbound_reply_hex": "232330303837514E3D32303234303130313132333034353132333B53543D33323B434E3D393031343B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D343B43503D26262626394236370D0A",
-  "protocol": "hj212",
   "reencoded_hex": "232330313431514E3D32303234303130313132333034353132333B53543D33323B434E3D323031313B50573D3132333435363B4D4E3D3031303030304138393030303136463030303136394443303B466C61673D353B43503D26264461746154696D653D32303234303130313132333034353B6132313030312D5274643D32352E34302C6132313030312D466C61673D4E2626313031460D0A",
+  "reply_note": null,
   "round_trip_ok": true,
-  "sample_source": "apps/broker_proto_hj212/test/hj212_codec_SUITE.erl UPLOAD"
+  "sample_source": "hj212_codec_SUITE ?UPLOAD",
+  "variant": "upload_cn2011_flag5"
+}
 },
   "jt1078": {
+  "audio": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0001\u0002\u0003\u0004",
+  "body_len": 4,
+  "cc": 1,
+  "channel": 1,
+  "data_type": 3,
+  "header_len": 26,
+  "m": true,
+  "magic": "01cd",
+  "p": 0,
+  "pt": 6,
+  "sim": "\u0001\u00124Vx\u0010",
+  "sn": 5,
+  "subpackage": 0,
+  "timestamp": 3000,
+  "v": 2,
+  "x": 0
+},
+  "destination": "jt1078/011234567810/01",
+  "inbound_hex": "303163648186000501123456781001300000000000000BB8000401020304",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "",
+  "reply_note": null,
+  "round_trip_ok": false,
+  "sample_source": "jt1078_codec_SUITE ?AUDIO",
+  "variant": "audio"
+},
+  "transparent": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0009\u0009\u0009",
+  "body_len": 3,
+  "cc": 1,
+  "channel": 1,
+  "data_type": 4,
+  "header_len": 18,
+  "m": true,
+  "magic": "01cd",
+  "p": 0,
+  "pt": 0,
+  "sim": "\u0001\u00124Vx\u0010",
+  "sn": 6,
+  "subpackage": 0,
+  "v": 2,
+  "x": 0
+},
+  "destination": "jt1078/011234567810/01",
+  "inbound_hex": "303163648180000601123456781001400003090909",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "",
+  "reply_note": null,
+  "round_trip_ok": false,
+  "sample_source": "jt1078_codec_SUITE ?TRANSPARENT",
+  "variant": "transparent"
+},
+  "video_p": {
   "decode_ok": true,
   "decoded": {
   "body": "\u0000\u0000\u0001\u00AA\u00BB",
@@ -106,13 +312,16 @@
 },
   "destination": "jt1078/011234567810/01",
   "inbound_hex": "3031636481E20001011234567810011000000000000003E8028000280005000001AABB",
-  "outbound_reply_hex": "null",
-  "protocol": "jt1078",
+  "outbound_reply_hex": null,
   "reencoded_hex": "",
+  "reply_note": "JT/T 1078 is ingest-only; media body is opaque so no 1:1 reencode",
   "round_trip_ok": false,
-  "sample_source": "apps/broker_proto_jt1078/test/jt1078_codec_SUITE.erl VIDEO_P"
+  "sample_source": "jt1078_codec_SUITE ?VIDEO_P (video P-frame)",
+  "variant": "video_p"
+}
 },
   "jt808": {
+  "loc_2013": {
   "decode_ok": true,
   "decoded": {
   "body": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
@@ -128,13 +337,141 @@
 },
   "destination": "jt808/013912345678/0200",
   "inbound_hex": "7E0200000E013912345678000100000000000000000000000000003D7E",
-  "outbound_reply_hex": "null",
-  "protocol": "jt808",
+  "outbound_reply_hex": null,
   "reencoded_hex": "7E0200000E013912345678000100000000000000000000000000003D7E",
+  "reply_note": null,
   "round_trip_ok": true,
-  "sample_source": "apps/broker_proto_jt808/test/jt808_codec_SUITE.erl LOC2013"
+  "sample_source": "jt808_codec_SUITE ?LOC2013 (msg 0x0200, 2013)",
+  "variant": "loc_2013"
+},
+  "loc_2019": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "body_attr": "@\u000E",
+  "body_len": 14,
+  "checksum": 204,
+  "has_pkg": false,
+  "msg_id": 512,
+  "phone": "\u0008`\u00124Vx\u0090\u00124V",
+  "rsa": false,
+  "seq": 1,
+  "version": 1,
+  "version2019": true
+},
+  "destination": "jt808/08601234567890123456/0200",
+  "inbound_hex": "7E0200400E010860123456789012345600010000000000000000000000000000CC7E",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "7E0200400E010860123456789012345600010000000000000000000000000000CC7E",
+  "reply_note": null,
+  "round_trip_ok": true,
+  "sample_source": "jt808_codec_SUITE ?LOC2019 (2019, version marker)",
+  "variant": "loc_2019"
+},
+  "split_a": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "body_attr": " \u0007",
+  "body_len": 7,
+  "checksum": 23,
+  "has_pkg": true,
+  "msg_id": 512,
+  "phone": "\u00019\u00124Vx",
+  "pkg_seq": 1,
+  "pkg_total": 2,
+  "rsa": false,
+  "seq": 1,
+  "version2019": false
+},
+  "destination": "jt808/013912345678/0200",
+  "inbound_hex": "7E0200200701391234567800010002000100000000000000177E",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "7E0200200701391234567800010002000100000000000000177E",
+  "reply_note": "platform ack (0x8100) is out of scope; split pieces are reassembled in jt808_conn",
+  "round_trip_ok": true,
+  "sample_source": "jt808_codec_SUITE ?SPLIT_A (subpackage 1/2)",
+  "variant": "split_a"
+},
+  "split_b": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "body_attr": " \u0007",
+  "body_len": 7,
+  "checksum": 20,
+  "has_pkg": true,
+  "msg_id": 512,
+  "phone": "\u00019\u00124Vx",
+  "pkg_seq": 2,
+  "pkg_total": 2,
+  "rsa": false,
+  "seq": 1,
+  "version2019": false
+},
+  "destination": "jt808/013912345678/0200",
+  "inbound_hex": "7E0200200701391234567800010002000200000000000000147E",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "7E0200200701391234567800010002000200000000000000147E",
+  "reply_note": null,
+  "round_trip_ok": true,
+  "sample_source": "jt808_codec_SUITE ?SPLIT_B (subpackage 2/2)",
+  "variant": "split_b"
+}
 },
   "sl651": {
+  "ascii_etx": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0001\u0002\u0003",
+  "central": "\u0001",
+  "crc": 22449,
+  "direction": "up",
+  "end_of_text": "etx",
+  "function": 50,
+  "mode": "ascii",
+  "packet": "undefined",
+  "password": "\u0000\u0000",
+  "station": "01234",
+  "transmission": "m1_m2_m4"
+},
+  "destination": "sl651/3031323334/32",
+  "inbound_hex": "01303133303331333233333334303030303332303030333032303130323033303335374231",
+  "outbound_reply_hex": "01303133303331333233333334303030303332383030303032303436384643",
+  "reencoded_hex": "01303133303331333233333334303030303332303030333032303130323033303335374231",
+  "reply_note": null,
+  "round_trip_ok": true,
+  "sample_source": "sl651_codec_SUITE ?ASCII",
+  "variant": "ascii_etx"
+},
+  "m3_packet_reassembly": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0001\u0002\u0003",
+  "central": "\u0001",
+  "crc": 58034,
+  "direction": "up",
+  "end_of_text": "etb",
+  "function": 50,
+  "mode": "hex",
+  "packet": {
+  "number": 1,
+  "total": 2
+},
+  "password": "\u0000\u0000",
+  "station": "01234",
+  "transmission": "m3"
+},
+  "destination": "sl651/3031323334/32",
+  "inbound_hex": "7E7E01303132333400003200031600200101020317E2B2",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "7E7E01303132333400003200031600200101020317E2B2",
+  "reply_note": "M3 reassembly reply (EOT ack / NAK for missing packets) is built in sl651_conn, not the codec",
+  "round_trip_ok": true,
+  "sample_source": "sl651_codec_SUITE ?M3",
+  "variant": "m3_packet_reassembly"
+},
+  "timing_etx": {
   "decode_ok": true,
   "decoded": {
   "body": "\u0001\u0002\u0003",
@@ -152,10 +489,12 @@
   "destination": "sl651/3031323334/32",
   "inbound_hex": "7E7E013031323334000032000302010203032C7A",
   "outbound_reply_hex": "7E7E01303132333400003280000204588A",
-  "protocol": "sl651",
   "reencoded_hex": "7E7E013031323334000032000302010203032C7A",
+  "reply_note": null,
   "round_trip_ok": true,
-  "sample_source": "apps/broker_proto_sl651/test/sl651_codec_SUITE.erl TIMING"
+  "sample_source": "sl651_codec_SUITE ?TIMING",
+  "variant": "timing_etx"
+}
 }
 }
 }

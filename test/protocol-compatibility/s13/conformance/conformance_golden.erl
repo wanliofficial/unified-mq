@@ -9,16 +9,18 @@
 %%
 %% What this harness does instead: it captures the contract a conformant client
 %% MUST interoperate with, produced entirely from the shipped codecs -- the same
-%% code the listeners run. For each protocol it records, from one canonical
-%% sample frame (taken verbatim from that protocol's codec_SUITE):
+%% code the listeners run. For each protocol it records several representative
+%% vectors (taken verbatim from that protocol's codec_SUITE), and for each:
 %%
-%%   * inbound  -- the exact wire bytes the front-end accepts, and the parse map
-%%                 it extracts from them (the "what we understood" contract);
-%%   * round-trip -- re-encoding the parse map, and whether it reproduces the
-%%                 sample byte-for-byte (a stable, invertible codec);
-%%   * outbound -- for the two replying families, the exact bytes the front-end
-%%                 sends back (SL651 EOT confirm, HJ 212 CN=9014 answer);
-%%   * destination -- the topic the front-end routes the decoded frame to.
+%%   * inbound_hex  -- the exact wire bytes the front-end accepts;
+%%   * decoded      -- the parse map it extracts from them;
+%%   * round_trip_ok/reencoded_hex -- re-encoding the parse map and whether it
+%%                     reproduces the sample byte-for-byte;
+%%   * outbound_reply_hex -- the exact auto-reply bytes where the codec emits
+%%                     one (SL651 ETX->EOT, HJ 212 A-bit->CN=9014); otherwise
+%%                     null, with a reply_note if a reply exists but is
+%%                     conn-level rather than codec-level;
+%%   * destination  -- the topic the front-end routes the decoded frame to.
 %%
 %% These golden vectors are the agreement point: a Java/Go client is conformant
 %% iff it produces these inbound bytes and interprets these outbound bytes the
@@ -51,24 +53,30 @@ run(Opts) ->
     OutDir = maps:get(out_dir, Opts),
     ok = filelib:ensure_dir(filename:join(OutDir, "x")),
     Protocols = [sl651(), hj212(), dlt376(), dlt645(), jt808(), jt1078()],
-    Matched = vectors(Protocols),
+    Vectors = vectors(Protocols),
     File = filename:join(OutDir, "golden_vectors.json"),
-    ok = file:write_file(File, json(vectors_doc(Matched))),
+    ok = file:write_file(File, json(vectors_doc(Vectors))),
     io:format("[conf] wrote ~s~n", [File]),
-    lists:foreach(
-      fun({Name, V}) ->
-              io:format("[conf] ~s: decode=~p roundtrip=~p dest=~s~n",
-                        [Name,
-                         maps:get("decode_ok", V),
-                         maps:get("round_trip_ok", V),
-                         maps:get("destination", V)])
-      end, Matched).
+    maps:foreach(
+      fun(Proto, Variants) ->
+              maps:foreach(
+                fun(VName, V) ->
+                        io:format("[conf] ~s/~s: decode=~p roundtrip=~p reply=~p dest=~s~n",
+                                  [Proto, VName,
+                                   maps:get("decode_ok", V),
+                                   maps:get("round_trip_ok", V),
+                                   (maps:get("outbound_reply_hex", V) =/= null),
+                                   maps:get("destination", V)])
+                end, Variants)
+      end, Vectors).
 
+%% Protocols -> #{Protocol => #{Variant => Vector}}
 vectors(Protocols) ->
-    lists:map(fun({Name, Spec}) -> {Name, vector(Name, Spec)} end, Protocols).
+    maps:from_list(
+      [{Proto, maps:from_list([{VN, vector(VN, Spec)} || {VN, Spec} <- VarList])}
+       || {Proto, VarList} <- Protocols]).
 
-%% Each protocol's golden vector, derived from its own codec + sample.
-vector(Name, Spec) ->
+vector(VName, Spec) ->
     Sample = maps:get(sample, Spec),
     Source = maps:get(source, Spec),
     Decode = maps:get(decode, Spec),
@@ -77,7 +85,7 @@ vector(Name, Spec) ->
     Reply = maps:get(reply, Spec),
     Decoded = Decode(Sample),
     Reencoded = Reencode(Decoded),
-    #{"protocol" => atom_to_binary(Name, utf8),
+    #{"variant" => VName,
       "sample_source" => Source,
       "inbound_hex" => hex(Sample),
       "decode_ok" => decode_ok(Decoded),
@@ -85,92 +93,187 @@ vector(Name, Spec) ->
       "round_trip_ok" => round_trip(Sample, Reencoded),
       "reencoded_hex" => hex(Reencoded),
       "destination" => Dest(Decoded),
-      "outbound_reply_hex" => reply_hex(Reply(Decoded))}.
+      "outbound_reply_hex" => reply_hex(Reply(Decoded)),
+      "reply_note" => maps:get(reply_note, Spec, null)}.
 
-%%%_* Protocols ------------------------------------------------------------
+%%%_* Protocols (each returns {Name, [VariantName => Spec]}) -----------------
 
 sl651() ->
-    Sample = <<16#7e,16#7e,16#01,16#30,16#31,16#32,16#33,16#34,
-               16#00,16#00,16#32,16#00,16#03,16#02,
-               16#01,16#02,16#03,16#03,16#2c,16#7a>>,
     {sl651,
-     #{sample => Sample,
-       source => <<"apps/broker_proto_sl651/test/sl651_codec_SUITE.erl TIMING">>,
-       decode => fun sl651_decode/1,
-       reencode => fun sl651_reencode/1,
-       destination => fun({ok, F}) -> sl651_publish:destination(F);
-                         (_) -> null end,
-       reply => fun({ok, F}) -> sl651_codec:confirm(F, eot);
-                   (_) -> <<>> end}}.
+     [{<<"timing_etx">>,
+       #{sample =>
+         <<16#7e,16#7e,16#01,16#30,16#31,16#32,16#33,16#34,
+           16#00,16#00,16#32,16#00,16#03,16#02,
+           16#01,16#02,16#03,16#03,16#2c,16#7a>>,
+         source => <<"sl651_codec_SUITE ?TIMING">>,
+         decode => fun sl651_decode/1, reencode => fun sl651_reencode/1,
+         destination => fun sl651_dest/1,
+         reply => fun({ok, F}) -> sl651_codec:confirm(F, eot); (_) -> <<>> end}},
+      {<<"m3_packet_reassembly">>,
+       #{sample =>
+         <<16#7e,16#7e,16#01,16#30,16#31,16#32,16#33,16#34,
+           16#00,16#00,16#32,16#00,16#03,16#16,
+           16#00,16#20,16#01,16#01,16#02,16#03,16#17,16#e2,16#b2>>,
+         source => <<"sl651_codec_SUITE ?M3">>,
+         decode => fun sl651_decode/1, reencode => fun sl651_reencode/1,
+         destination => fun sl651_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"M3 reassembly reply (EOT ack / NAK for missing packets) "
+                         "is built in sl651_conn, not the codec">>}},
+      {<<"ascii_etx">>,
+       #{sample =>
+         <<16#01, "01", "3031323334", "0000", "32", "0003", "02",
+           "010203", "03", "57B1">>,
+         source => <<"sl651_codec_SUITE ?ASCII">>,
+         decode => fun sl651_decode/1, reencode => fun sl651_reencode/1,
+         destination => fun sl651_dest/1,
+         reply => fun({ok, F}) -> sl651_codec:confirm(F, eot); (_) -> <<>> end}}]}.
 
 hj212() ->
-    Sample = <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
-               "MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;"
-               "a21001-Rtd=25.40,a21001-Flag=N&&101F\r\n">>,
     {hj212,
-     #{sample => Sample,
-       source => <<"apps/broker_proto_hj212/test/hj212_codec_SUITE.erl UPLOAD">>,
-       decode => fun hj212_decode/1,
-       reencode => fun hj212_reencode/1,
-       destination => fun({ok, P}) -> hj212_publish:destination(P);
-                         (_) -> null end,
-       reply => fun({ok, P}) ->
-                        case hj212_codec:response(P) of
-                            {ok, Bin} -> Bin;
-                            ignore -> <<>>
-                        end;
-                   (_) -> <<>> end}}.
+     [{<<"upload_cn2011_flag5">>,
+       #{sample =>
+         <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
+           "MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;"
+           "a21001-Rtd=25.40,a21001-Flag=N&&101F\r\n">>,
+         source => <<"hj212_codec_SUITE ?UPLOAD">>,
+         decode => fun hj212_decode/1, reencode => fun hj212_reencode/1,
+         destination => fun hj212_dest/1,
+         reply => fun hj212_reply/1}},
+      {<<"noack_cn2011_flag4">>,
+       #{sample =>
+         <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
+           "MN=010000A8900016F000169DC0;Flag=4;CP=&&DataTime=20240101123045;"
+           "a21001-Rtd=25.40,a21001-Flag=N&&D05F\r\n">>,
+         source => <<"hj212_codec_SUITE ?NOACK">>,
+         decode => fun hj212_decode/1, reencode => fun hj212_reencode/1,
+         destination => fun hj212_dest/1,
+         reply => fun hj212_reply/1,
+         reply_note => <<"Flag=4 has the A bit clear, so no CN=9014 answer">>}},
+      {<<"multi_cn2051_flag6">>,
+       #{sample =>
+         <<"##0154QN=20240101123045123;ST=32;CN=2051;PW=123456;"
+           "MN=010000A8900016F000169DC0;Flag=6;PNUM=2;PNO=1;"
+           "CP=&&DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N&&F5A7\r\n">>,
+         source => <<"hj212_codec_SUITE ?MULTI">>,
+         decode => fun hj212_decode/1, reencode => fun hj212_reencode/1,
+         destination => fun hj212_dest/1,
+         reply => fun hj212_reply/1,
+         reply_note => <<"Flag=6 (A bit clear) + CN=2051: no CN=9014 answer">>}}]}.
 
 dlt376() ->
-    Sample = <<16#68,16#28,16#00,16#28,16#00,16#68,16#41,
-               16#12,16#34,16#56,16#78,16#9A,16#01,16#02,16#03,16#04,
-               16#F9,16#16>>,
     {dlt376,
-     #{sample => Sample,
-       source => <<"apps/broker_proto_dlt376/test/dlt376_codec_SUITE.erl SYNTH_A">>,
-       decode => fun dlt376_decode/1,
-       reencode => fun dlt376_reencode/1,
-       destination => fun({ok, P}) -> dlt376_publish:destination(P);
-                         (_) -> null end,
-       reply => fun(_) -> <<>> end}}.
+     [{<<"synth_l8">>,
+       #{sample =>
+         <<16#68,16#28,16#00,16#28,16#00,16#68,16#41,
+           16#12,16#34,16#56,16#78,16#9A,16#01,16#02,16#03,16#04,
+           16#F9,16#16>>,
+         source => <<"dlt376_codec_SUITE ?SYNTH_A (8-bit length)">>,
+         decode => fun dlt376_decode/1, reencode => fun dlt376_reencode/1,
+         destination => fun dlt376_dest/1,
+         reply => fun(_) -> <<>> end}},
+      {<<"synth_l16">>,
+       #{sample =>
+         <<16#68,16#2A,16#00,16#2A,16#00,16#68,16#41,
+           16#12,16#34,16#56,16#78,16#9A,16#01,16#02,16#03,16#04,
+           16#F9,16#16>>,
+         source => <<"dlt376_codec_SUITE ?SYNTH_B (L16 length mode)">>,
+         decode => fun dlt376_decode/1, reencode => fun dlt376_reencode/1,
+         destination => fun dlt376_dest/1,
+         reply => fun(_) -> <<>> end}}]}.
 
 dlt645() ->
-    Sample = <<16#68,16#12,16#10,16#78,16#56,16#34,16#12,16#68,16#11,16#04,
-               16#33,16#33,16#33,16#33,16#E7,16#16>>,
     {dlt645,
-     #{sample => Sample,
-       source => <<"apps/broker_proto_dlt645/test/dlt645_codec_SUITE.erl READ_DATA">>,
-       decode => fun dlt645_decode/1,
-       reencode => fun dlt645_reencode/1,
-       destination => fun({ok, P}) -> dlt645_publish:destination(P);
-                         (_) -> null end,
-       reply => fun(_) -> <<>> end}}.
+     [{<<"read_data">>,
+       #{sample =>
+         <<16#68,16#12,16#10,16#78,16#56,16#34,16#12,16#68,16#11,16#04,
+           16#33,16#33,16#33,16#33,16#E7,16#16>>,
+         source => <<"dlt645_codec_SUITE ?READ_DATA (ctrl 0x11)">>,
+         decode => fun dlt645_decode/1, reencode => fun dlt645_reencode/1,
+         destination => fun dlt645_dest/1,
+         reply => fun(_) -> <<>> end}},
+      {<<"read_addr">>,
+       #{sample =>
+         <<16#68,16#06,16#05,16#04,16#03,16#02,16#01,16#68,16#13,16#00,
+           16#F8,16#16>>,
+         source => <<"dlt645_codec_SUITE ?READ_ADDR (ctrl 0x13, empty data)">>,
+         decode => fun dlt645_decode/1, reencode => fun dlt645_reencode/1,
+         destination => fun dlt645_dest/1,
+         reply => fun(_) -> <<>> end}},
+      {<<"read_response">>,
+       #{sample =>
+         <<16#68,16#12,16#10,16#78,16#56,16#34,16#12,16#68,16#91,16#08,
+           16#33,16#33,16#33,16#33,16#AB,16#89,16#67,16#45,16#4B,16#16>>,
+         source => <<"dlt645_codec_SUITE ?RESPONSE (ctrl 0x91, data present)">>,
+         decode => fun dlt645_decode/1, reencode => fun dlt645_reencode/1,
+         destination => fun dlt645_dest/1,
+         reply => fun(_) -> <<>> end}}]}.
 
 jt808() ->
-    Sample = <<16#7E,16#02,16#00,16#00,16#0E,16#01,16#39,16#12,16#34,16#56,16#78,
-               16#00,16#01,
-               0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-               16#3D,16#7E>>,
     {jt808,
-     #{sample => Sample,
-       source => <<"apps/broker_proto_jt808/test/jt808_codec_SUITE.erl LOC2013">>,
-       decode => fun jt808_decode/1,
-       reencode => fun jt808_reencode/1,
-       destination => fun({ok, P}) -> jt808_publish:destination(P);
-                         (_) -> null end,
-       reply => fun(_) -> <<>> end}}.
+     [{<<"loc_2013">>,
+       #{sample =>
+         <<16#7E,16#02,16#00,16#00,16#0E,16#01,16#39,16#12,16#34,16#56,16#78,
+           16#00,16#01,
+           0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+           16#3D,16#7E>>,
+         source => <<"jt808_codec_SUITE ?LOC2013 (msg 0x0200, 2013)">>,
+         decode => fun jt808_decode/1, reencode => fun jt808_reencode/1,
+         destination => fun jt808_dest/1,
+         reply => fun(_) -> <<>> end}},
+      {<<"loc_2019">>,
+       #{sample =>
+         <<16#7E,16#02,16#00,16#40,16#0E,16#01,
+           16#08,16#60,16#12,16#34,16#56,16#78,16#90,16#12,16#34,16#56,
+           16#00,16#01,
+           0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+           16#CC,16#7E>>,
+         source => <<"jt808_codec_SUITE ?LOC2019 (2019, version marker)">>,
+         decode => fun jt808_decode/1, reencode => fun jt808_reencode/1,
+         destination => fun jt808_dest/1,
+         reply => fun(_) -> <<>> end}},
+      {<<"split_a">>,
+       #{sample =>
+         <<16#7E,16#02,16#00,16#20,16#07,16#01,16#39,16#12,16#34,16#56,16#78,
+           16#00,16#01,16#00,16#02,16#00,16#01,
+           0,0,0,0,0,0,0,16#17,16#7E>>,
+         source => <<"jt808_codec_SUITE ?SPLIT_A (subpackage 1/2)">>,
+         decode => fun jt808_decode/1, reencode => fun jt808_reencode/1,
+         destination => fun jt808_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"platform ack (0x8100) is out of scope; "
+                         "split pieces are reassembled in jt808_conn">>}},
+      {<<"split_b">>,
+       #{sample =>
+         <<16#7E,16#02,16#00,16#20,16#07,16#01,16#39,16#12,16#34,16#56,16#78,
+           16#00,16#01,16#00,16#02,16#00,16#02,
+           0,0,0,0,0,0,0,16#14,16#7E>>,
+         source => <<"jt808_codec_SUITE ?SPLIT_B (subpackage 2/2)">>,
+         decode => fun jt808_decode/1, reencode => fun jt808_reencode/1,
+         destination => fun jt808_dest/1,
+         reply => fun(_) -> <<>> end}}]}.
 
 jt1078() ->
-    Sample = binary:decode_hex(
-               <<"3031636481E20001011234567810011000000000000003E8028000280005000001AABB">>),
     {jt1078,
-     #{sample => Sample,
-       source => <<"apps/broker_proto_jt1078/test/jt1078_codec_SUITE.erl VIDEO_P">>,
-       decode => fun jt1078_decode/1,
-       reencode => fun(_) -> <<>> end,
-       destination => fun({ok, P}) -> jt1078_publish:destination(blob(P));
-                         (_) -> null end,
-       reply => fun(_) -> <<>> end}}.
+     [{<<"video_p">>,
+       #{sample => h(<<"3031636481E20001011234567810011000000000000003E8028000280005000001AABB">>),
+         source => <<"jt1078_codec_SUITE ?VIDEO_P (video P-frame)">>,
+         decode => fun jt1078_decode/1, reencode => fun(_) -> <<>> end,
+         destination => fun({ok, P}) -> jt1078_publish:destination(blob(P)); (_) -> null end,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"JT/T 1078 is ingest-only; media body is opaque so no 1:1 reencode">>}},
+      {<<"audio">>,
+       #{sample => h(<<"303163648186000501123456781001300000000000000BB8000401020304">>),
+         source => <<"jt1078_codec_SUITE ?AUDIO">>,
+         decode => fun jt1078_decode/1, reencode => fun(_) -> <<>> end,
+         destination => fun({ok, P}) -> jt1078_publish:destination(blob(P)); (_) -> null end,
+         reply => fun(_) -> <<>> end}},
+      {<<"transparent">>,
+       #{sample => h(<<"303163648180000601123456781001400003090909">>),
+         source => <<"jt1078_codec_SUITE ?TRANSPARENT">>,
+         decode => fun jt1078_decode/1, reencode => fun(_) -> <<>> end,
+         destination => fun({ok, P}) -> jt1078_publish:destination(blob(P)); (_) -> null end,
+         reply => fun(_) -> <<>> end}}]}.
 
 %% jt1078_publish:destination/1 keys off sim_hex; the conn derives it from the
 %% raw sim bytes. Mirror that so the recorded destination is the real one.
@@ -178,50 +281,40 @@ blob(P) when is_map(P) ->
     P#{sim_hex => binary:encode_hex(maps:get(sim, P, <<>>))};
 blob(_) -> #{}.
 
-%%%_* Decode / reencode wrappers -------------------------------------------
+h(HexBin) -> binary:decode_hex(HexBin).
 
-sl651_decode(S) ->
-    case sl651_codec:decode(S) of
-        {ok, F, <<>>} -> {ok, F};
-        Other -> Other
-    end.
-sl651_reencode({ok, F}) -> sl651_codec:encode(F);
-sl651_reencode(_) -> <<>>.
+%%%_* Decode / reencode / destination per protocol --------------------------
 
-hj212_decode(S) ->
-    case hj212_codec:decode(S) of
-        {ok, P, <<>>} -> {ok, P};
-        Other -> Other
-    end.
-hj212_reencode({ok, P}) -> hj212_codec:encode(P);
-hj212_reencode(_) -> <<>>.
+sl651_decode(S) -> decode3(sl651_codec, S).
+sl651_reencode({ok, F}) -> sl651_codec:encode(F); sl651_reencode(_) -> <<>>.
+sl651_dest({ok, F}) -> sl651_publish:destination(F); sl651_dest(_) -> null.
 
-dlt376_decode(S) ->
-    case dlt376_codec:decode(S) of
-        {ok, P, <<>>} -> {ok, P};
-        Other -> Other
-    end.
-dlt376_reencode({ok, P}) -> dlt376_codec:encode(P);
-dlt376_reencode(_) -> <<>>.
+hj212_decode(S) -> decode3(hj212_codec, S).
+hj212_reencode({ok, P}) -> hj212_codec:encode(P); hj212_reencode(_) -> <<>>.
+hj212_dest({ok, P}) -> hj212_publish:destination(P); hj212_dest(_) -> null.
+hj212_reply({ok, P}) ->
+    case hj212_codec:response(P) of
+        {ok, Bin} -> Bin;
+        ignore -> <<>>
+    end;
+hj212_reply(_) -> <<>>.
 
-dlt645_decode(S) ->
-    case dlt645_codec:decode(S) of
-        {ok, P, <<>>} -> {ok, P};
-        Other -> Other
-    end.
-dlt645_reencode({ok, P}) -> dlt645_codec:encode(P);
-dlt645_reencode(_) -> <<>>.
+dlt376_decode(S) -> decode3(dlt376_codec, S).
+dlt376_reencode({ok, P}) -> dlt376_codec:encode(P); dlt376_reencode(_) -> <<>>.
+dlt376_dest({ok, P}) -> dlt376_publish:destination(P); dlt376_dest(_) -> null.
 
-jt808_decode(S) ->
-    case jt808_codec:decode(S) of
-        {ok, P, <<>>} -> {ok, P};
-        Other -> Other
-    end.
-jt808_reencode({ok, P}) -> jt808_codec:encode(P);
-jt808_reencode(_) -> <<>>.
+dlt645_decode(S) -> decode3(dlt645_codec, S).
+dlt645_reencode({ok, P}) -> dlt645_codec:encode(P); dlt645_reencode(_) -> <<>>.
+dlt645_dest({ok, P}) -> dlt645_publish:destination(P); dlt645_dest(_) -> null.
 
-jt1078_decode(S) ->
-    case jt1078_codec:decode(S) of
+jt808_decode(S) -> decode3(jt808_codec, S).
+jt808_reencode({ok, P}) -> jt808_codec:encode(P); jt808_reencode(_) -> <<>>.
+jt808_dest({ok, P}) -> jt808_publish:destination(P); jt808_dest(_) -> null.
+
+jt1078_decode(S) -> decode3(jt1078_codec, S).
+
+decode3(Mod, S) ->
+    case Mod:decode(S) of
         {ok, P, <<>>} -> {ok, P};
         Other -> Other
     end.
@@ -246,12 +339,12 @@ hex(_) -> null.
 
 %%%_* JSON ----------------------------------------------------------------
 
-vectors_doc(Matched) ->
+vectors_doc(Vectors) ->
     #{"generated_at" => iso8601(),
       "otp_release" => list_to_binary(erlang:system_info(otp_release)),
       "note" => <<"server-side wire contract from the shipped codecs; "
                   "NO third-party client has run against these front-ends">>,
-      "vectors" => maps:from_list(Matched)}.
+      "vectors" => Vectors}.
 
 json(M) when is_map(M) ->
     Pairs = [["  ", quote(K), ": ", json(V)]
@@ -262,6 +355,7 @@ json(L) when is_list(L) ->
 json(T) when is_tuple(T) ->
     json(tuple_to_list(T));
 json(B) when is_binary(B) -> quote(B);
+json(null) -> "null";
 json(true) -> "true";
 json(false) -> "false";
 json(N) when is_integer(N) -> integer_to_list(N);
@@ -273,11 +367,6 @@ quote(S) ->
     Esc = << <<(escape(C))/binary>> || <<C>> <= Bin >>,
     [$\", Esc, $\"].
 
-%% Protocol bytes are frequently not printable text (CRC bytes, media bodies,
-%% BCD addresses). Emitting them raw produces invalid UTF-8 in the JSON. So a
-%% binary is only emitted as a JSON string when every byte is a printable ASCII
-%% codepoint; otherwise it is hex-encoded and wrapped so a reader can tell the
-%% two apart. Atoms are always their (printable) name.
 to_binary(B) when is_binary(B) -> B;
 to_binary(L) when is_list(L) -> list_to_binary(L);
 to_binary(A) when is_atom(A) -> atom_to_binary(A, utf8).
