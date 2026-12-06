@@ -589,6 +589,25 @@
     {idle_timeout_ms, 300000}
   ]},
 
+  {broker_proto_jt808, [
+    %% S13 行业遥测协议前端（P4）。出厂关闭：不设置 `enabled => true' 就不开端口。
+    %% 打开示例：
+    %%   {enabled, true},
+    %%   {listeners, [#{port => 5004, ip => {0,0,0,0}}]},
+    {enabled, false},
+    {listeners, []},
+    %% destination 前缀：最终为 `jt808/<phone-hex>/<msg-id-hex>'。
+    {destination_prefix, <<"jt808">>},
+    %% 单帧上限（含首尾 7E；大消息/多媒体可按需调大）。
+    {max_frame_bytes, 8192},
+    %% 连接读缓冲上限（半包 / 噪声）。
+    {max_buffer_bytes, 65536},
+    {idle_timeout_ms, 300000},
+    %% 分包重组上限（按 {phone,msg_id,seq}）。
+    {max_reassembly_pieces, 512},
+    {max_reassembly_bytes, 1048576}
+  ]},
+
   {broker_meta, [
     %% S4 control plane: Mnesia appends `Mnesia.<node>' below this directory.
     %% Absolute and OUTSIDE the release tree (J8), in its own subdirectory so
