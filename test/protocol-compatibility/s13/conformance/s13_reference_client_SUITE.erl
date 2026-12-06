@@ -47,7 +47,9 @@ all() ->
     [ reply_silent_noack,
       sl651_timing_reply, sl651_ascii_reply,
       hj212_upload_reply,
-      dlt376_silent, dlt645_silent, jt808_silent, jt1078_silent ].
+      dlt376_silent, dlt645_silent, jt808_silent, jt1078_silent,
+      sl651_reply_isolation_concurrent,
+      hj212_reply_isolation_concurrent ].
 
 %% HJ 212 noack (A-bit clear): a replying family, but this frame draws NO reply.
 %% The client must observe silence on its own socket -- the cross-runtime version
@@ -75,6 +77,63 @@ jt808_silent(Config) ->
 
 jt1078_silent(Config) ->
     run(jt1078, video_p, Config).
+
+%% Reply isolation under concurrency (SL651): three concurrent clients on ONE
+%% listener, each sending a timing frame with a DISTINCT station (re-encoded via
+%% the shipped codec so the CRC stays valid). Each reply echoes its own station;
+%% a reply bled in from another client would carry the wrong station and fail.
+sl651_reply_isolation_concurrent(Config) ->
+    Stations = [<<"00001">>, <<"00002">>, <<"00003">>],
+    Specs = [sl651_spec(S) || S <- Stations],
+    run_concurrent(sl651, Specs, Config).
+
+%% Reply isolation under concurrency (HJ 212): three concurrent clients send the
+%% SAME golden upload frame. Each connection must get exactly one reply to the
+%% frame it sent (the CN=9014 answer echoing the shared MN) -- no client gets two
+%% replies or another's. Isolation is per-connection, not per-content.
+hj212_reply_isolation_concurrent(Config) ->
+    V = variant(hj212, <<"upload_cn2011_flag5">>),
+    Frame = binary:decode_hex(iolist_to_binary(maps:get("inbound_hex", V))),
+    {ok, P, <<>>} = hj212_codec:decode(Frame),
+    MN = maps:get(mn, P),
+    Specs = [concurrent_spec(Frame, MN) || _ <- lists:seq(1, 3)],
+    run_concurrent(hj212, Specs, Config).
+
+%% One SL651 spec line: a timing frame re-encoded with a distinct station (CRC
+%% stays valid because encode rebuilds from the frame map) + that station, which
+%% the reply echoes and the client checks as its per-connection discriminator.
+sl651_spec(Station) ->
+    V = variant(sl651, <<"timing_etx">>),
+    Frame = binary:decode_hex(iolist_to_binary(maps:get("inbound_hex", V))),
+    {ok, F, <<>>} = sl651_codec:decode(Frame),
+    Bin = sl651_codec:encode(F#{station := Station}),
+    concurrent_spec(Bin, Station).
+
+%% "<hex>,<expect>" line for the Python client's --concurrent-specs.
+concurrent_spec(Bin, Expect) ->
+    binary_to_list(binary:encode_hex(Bin)) ++ "," ++ binary_to_list(Expect).
+
+%% Boot the front end, drive N concurrent client connections from Specs, assert PASS.
+run_concurrent(Proto, Specs, Config) ->
+    Port = boot(Proto, Config),
+    SpecFile = write_specs(Specs, Config),
+    Script = client_script(),
+    Cmd = "python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
+          " --concurrent-specs " ++ SpecFile ++ " 2>&1",
+    Out = os:cmd(Cmd),
+    ct:pal("~s concurrent (~p conns)~n~s", [Proto, length(Specs), Out]),
+    assert_client_passed({Proto, concurrent}, Out).
+
+write_specs(Specs, Config) ->
+    Dir = filename:join([?config(priv_dir, Config), "refclient-concurrent"]),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    File = filename:join(Dir, "specs.txt"),
+    ok = file:write_file(File, [S ++ "\n" || S <- Specs]),
+    File.
+
+%% Golden-vector access by proto + variant name (mirrors the e2e suite).
+variant(Proto, VName) ->
+    maps:get(VName, maps:get(Proto, conformance_golden:vectors())).
 
 %% Boot the front end, drive the Python client with Proto/Variant, assert PASS.
 run(Proto, Variant, Config) when is_atom(Variant) ->

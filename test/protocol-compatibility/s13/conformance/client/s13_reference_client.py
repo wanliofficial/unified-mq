@@ -55,6 +55,7 @@ import json
 import os
 import socket
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -110,7 +111,7 @@ def recv_or_none(sock, timeout):
         return None  # no reply within the window
 
 
-def run_vector(port, proto, variant, host="127.0.0.1"):
+def run_variant(port, proto, variant, host="127.0.0.1"):
     vectors = load_vectors()
     if proto not in vectors:
         sys.exit(f"[client] no vectors for proto {proto!r}")
@@ -160,19 +161,106 @@ def run_vector(port, proto, variant, host="127.0.0.1"):
         s.close()
 
 
+def run_concurrent(port, spec_file, host="127.0.0.1"):
+    """Drive N concurrent connections from a spec file, each asserting its own reply.
+
+    Each line of `spec_file` is `frame_hex[,expect_substr]`:
+      * frame_hex    -- exact bytes to send on that connection (the SUITE builds
+                        these via the shipped codec so CRCs stay valid; the client
+                        stays codec-free and just sends what it is told);
+      * expect_substr-- optional ASCII substring that must appear in THAT
+                        connection's reply (its discriminator). When present, the
+                        client fails if the reply lacks it -- catching a reply
+                        bled in from another client. When absent, the client only
+                        asserts a non-empty reply came back.
+
+    All connections are driven concurrently (one thread each). This is the
+    cross-runtime counterpart to s13_multi_front_end_SUITE's reply-isolation
+    check: it proves that when several clients hit one listener at once, each
+    gets the reply to ITS OWN frame, not a neighbour's.
+    """
+    specs = []
+    with open(spec_file, "r") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [x for x in line.split(",") if x != ""]
+            frame_hex = parts[0]
+            expect = parts[1].encode() if len(parts) > 1 else None
+            specs.append((bytes.fromhex(frame_hex), expect))
+
+    if not specs:
+        sys.exit(f"[client] no specs in {spec_file}")
+
+    results = []
+    threads = []
+    for i, (frame, _expect) in enumerate(specs):
+        t = threading.Thread(
+            target=_one_client,
+            args=(host, port, i, frame, _expect, results))
+        threads.append(t)
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    for r in sorted(results, key=lambda x: x[0]):
+        print(f"[client] conn#{r[0]}: {r[2]}")
+    bad = [r for r in results if r[1] != "ok"]
+    if bad:
+        for r in bad:
+            print(f"[client] conn#{r[0]}: {r[1].upper()}: {r[3]}", file=sys.stderr)
+        sys.exit(f"[client] FAIL: {len(bad)}/{len(specs)} concurrent clients "
+                 "misrouted or got no/foreign reply")
+    print(f"[client] PASS: {len(specs)} concurrent clients each received the "
+          "reply to its OWN frame (reply isolation under concurrency)")
+    return 0
+
+
+def _one_client(host, port, idx, frame, expect, results):
+    """One connection: send `frame`, read the reply, check its discriminator."""
+    try:
+        s = socket.create_connection((host, port), timeout=REPLY_TIMEOUT_S)
+        try:
+            s.sendall(frame)
+            got = recv_or_none(s, REPLY_TIMEOUT_S)
+            if got is None or got == b"":
+                results.append((idx, "no-reply", "no reply bytes", got))
+                return
+            if expect is not None and expect not in got:
+                results.append((idx, "foreign", f"reply lacks {expect!r}",
+                                got.hex()))
+                return
+            results.append((idx, "ok", f"{len(got)} reply bytes", got))
+        finally:
+            s.close()
+    except Exception as exc:  # noqa: BLE001 -- any failure is a bad client
+        results.append((idx, "error", repr(exc), None))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, required=True,
                     help="port the live listener is bound to")
-    ap.add_argument("--proto", required=True,
+    ap.add_argument("--proto",
                     choices=["sl651", "hj212", "dlt376", "dlt645", "jt808", "jt1078"],
-                    help="protocol front end under test")
-    ap.add_argument("--variant", required=True,
-                    help="golden vector name to replay")
+                    help="protocol front end under test (single mode)")
+    ap.add_argument("--variant",
+                    help="golden vector name to replay (single mode)")
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--concurrent-specs", metavar="FILE",
+                    help="drive N concurrent connections from FILE (one 'frame_hex[,expect]' "
+                         "per line), each on its own socket, asserting each reply echoes "
+                         "its own discriminator; used for reply-isolation under load")
     args = ap.parse_args()
-    sys.exit(run_vector(args.port, args.proto, args.variant, host=args.host))
+
+    if args.concurrent_specs:
+        sys.exit(run_concurrent(args.port, args.concurrent_specs, host=args.host))
+    if not args.proto or not args.variant:
+        ap.error("single mode requires --proto and --variant")
+    sys.exit(run_variant(args.port, args.proto, args.variant, host=args.host))
 
 
 if __name__ == "__main__":

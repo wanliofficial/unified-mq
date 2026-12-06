@@ -152,3 +152,7 @@ spikes/*/.data/
 /test/protocol-compatibility/s11c/libcoap/run/
 /test/protocol-compatibility/s11c/libcoap/_build/
 _mcp_run.log
+
+# S13 conformance reference client: the Python source and golden vectors are
+# committed; the interpreter's __pycache__ is not.
+/test/protocol-compatibility/s13/conformance/client/__pycache__/

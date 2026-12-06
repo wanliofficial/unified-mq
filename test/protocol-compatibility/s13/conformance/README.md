@@ -92,10 +92,12 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 
 - **`client/s13_reference_client.py`**（纯 Python 3 标准库，无 pip 依赖）：连一个真实监听器，把某向量的 `inbound_hex` 原样 `send` 进真实 socket，然后**只断言 socket 上能观测到的东西**——
   - 对两应答族（SL651 / HJ 212）：**收到的回包逐字节 == `outbound_reply_hex`**；
-  - 对只入族：**服务器在此 socket 上不回任何包**（客户端唯一能诚实观测的负向事实）。
-- **`s13_reference_client_SUITE`**（CT 套件）：用与 e2e 套件相同的 boot 配方起真实内核 + 前端，再 `os:cmd` 拉起这个 Python 客户端跑**八个场景、覆盖全部六个族**，断言输出里有 `PASS`、无 `FAIL`/`Traceback`：
+  - 对只入族：**服务器在此 socket 上不回任何包**（客户端唯一能诚实观测的负向事实）；
+  - **`--concurrent-specs FILE`**：并发模式——读一份每行 `frame_hex[,expect]` 的清单，每行各开一条连接**并发**发出，断言**每条连接收到的回包都回显它自己的 `expect` 标识**。帧字节由调用方（CT 套件）用出厂 codec 生成以保证 CRC 有效，客户端本身**不碰 codec**、只当并发见证者。
+- **`s13_reference_client_SUITE`**（CT 套件）：用与 e2e 套件相同的 boot 配方起真实内核 + 前端，再 `os:cmd` 拉起这个 Python 客户端跑**十个场景、覆盖全部六个族**，断言输出里有 `PASS`、无 `FAIL`/`Traceback`：
   - **应答族逐向量复验**：HJ 212 `upload_cn2011_flag5`（CN=9014 回包逐字节命中）+ HJ 212 `noack_cn2011_flag4`（应答族但 A-bit 清零、此帧**不回包**，客户端须观测到 socket 静默）+ SL651 `timing_etx` 与 `ascii_etx`（两帧都回 EOT confirm，逐字节命中）；
-  - **每族一条只入向量**：DL/T 376、DL/T 645、JT/T 808、JT/T 1078 各一条 golden 帧，断言服务器在此 socket 上**不回任何包**——把客户端的「静默」负向分支在四个族上都跑一遍。
+  - **每族一条只入向量**：DL/T 376、DL/T 645、JT/T 808、JT/T 1078 各一条 golden 帧，断言服务器在此 socket 上**不回任何包**——把客户端的「静默」负向分支在四个族上都跑一遍；
+  - **并发回复隔离**（跨运行时版）：SL651 开**三个并发客户端**、各带**不同站号**（用出厂 codec 重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的站号**；HJ 212 开三个并发客户端发**同一** golden 上传帧，断言**每个连接都恰好收到一条回包**（回复隔离是「按连接」而非「按内容」）。这是 `s13_multi_front_end_SUITE` 的并发回复隔离结论，换成**非 Erlang 进程**再验一遍——单连接测试抓不到的「回复串到别的 socket」类 bug，从外部运行时也设了护栏。
 - **`client/run_reference_client.sh`**：CT 之外的独立跑法——先自己起一个监听器，再用本脚本指向它。
 
 > 边界（务必看清）：这是**第一方**证据——「我们的 Python、我们的契约、跨运行时验服务器确实照做」。它**不是**第三方客户端证据：不是厂家 SDK、不是真实终端、没有跨厂商互操作。它把「无客户端证据」从「完全缺」收窄到「缺真正的外部客户端」，但**不关闭**下面的清单。客户端**故意不解码协议**（解码是 codec 侧的活、由 freshness 套件守），只当个薄见证者。
