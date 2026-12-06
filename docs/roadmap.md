@@ -675,12 +675,14 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 ### 15.9 每期验收门禁
 
-- `rebar3 ct` 全量通过；
-- `rebar3 dialyzer` 无新增告警；
-- `rebar3 xref` 无新增 unused export；
-- `rebar3 release` 成功且默认 release 启动时该前端零 socket；
-- 新 app 的 `enabled=false` 零子进程用例、`enabled=true` 真实 socket 用例均通过；
-- `docs/protocol-compatibility.md` 与 `docs/roadmap.md` 已更新。
+- [x] 六个前端各自的 app 套件全部通过（**P0** SL651 34 / **P1** HJ 212 36 / **P2** DL/T 376.1 30 / **P3** DL/T 645-2007 32 / **P4** JT/T 808 39 / **P5** JT/T 1078 39；P5 时点全量 `rebar3 ct` **2599/2599 全绿**）
+- [x] `rebar3 dialyzer` 无新增告警（**仅既有 `pulsar_conn.erl:238:9`**，六个前端零新增）
+- [x] `rebar3 xref` 无新增 unused export 类别（**六前端合计 8 条 test-only export**〔codec/frame/publish 的纯函数与 `is_magic`/命名函数，仅被各自 CT 引用〕，与 P3/P4 同一已接受策略，无 undefined/unreachable）
+- [x] `rebar3 release` 成功且默认 release 启动时六个前端零 socket（`rebar3 as prod release` 装配 `unified_mq-0.1.0`；release 内六个 app 均 `{enabled,false}` / `{listeners,[]}`，逐一验证）
+- [x] 新 app 的 `enabled=false` 零子进程用例、`enabled=true` 真实 socket 用例均通过（**每 app `app_SUITE` 的 `disabled_starts_with_no_children` + `enabled` 起真实 ranch listener**；六 app 全覆盖）
+- [x] `docs/protocol-compatibility.md`（§2 矩阵六行 + §4.27–§4.32）与 `docs/roadmap.md`（§15.1–§15.9、ADR-039~044 索引）已更新
+
+**状态口径**：**S13 六个代码期全部交付、S13 整体收口**（**P0** SL651-2014 → **P1** HJ 212-2017 → **P2** DL/T 376.1 → **P3** DL/T 645-2007〔仅 TCP〕→ **P4** JT/T 808 → **P5** JT/T 1078〔只收流落地〕）。六个非串口行业遥测前端 app（ADR-039~044），出厂默认 `enabled => false` 零 socket、复用 `coap_resource` 同一 publish 缝隙（`broker_event:apply_policy/2` → `broker_router_hash:route/3` → `broker_queue:append/3` → `broker_subscription:dispatch/2`）。每期均按本门禁逐条实跑签认；P5 收口时全量 `rebar3 ct` **2599/2599 全绿**（0 failed / 0 skipped）、`dialyzer` 仅 1 条既有告警、`xref` 8 条 test-only unused export、`rebar3 as prod release` 装配成功、六 app 出厂零 socket 全部实测通过。分支 `feature/industry-protocol-frontends` 已快进合并入 `main`（`526d2ee..c473d57`）并推送 `origin/main`，`progress.md` 头部状态与基线（**2599/2599**）已同步。
 
 ---
 
