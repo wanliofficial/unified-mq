@@ -27,10 +27,13 @@
 %% same way. golden_vectors.json is what you hand an implementer; the checklist
 %% in README.md is what you fill in once a real client runs.
 %%
-%% NOT part of rebar3 ct: pure codec-level, boots nothing, binds nothing.
+%% The CT freshness guard (s13_conformance_golden_SUITE) imports vectors/0 and
+%% vectors_json/0 to re-derive these vectors and diff them against the committed
+%% results/golden_vectors.json, so codec drift fails CI. The module itself boots
+%% nothing, binds nothing -- it is a pure codec-level helper, not a suite.
 -module(conformance_golden).
 
--export([main/0, run/1]).
+-export([main/0, run/1, vectors/0, vectors_json/0]).
 
 main() ->
     run(#{out_dir => out_dir()}),
@@ -75,6 +78,17 @@ vectors(Protocols) ->
     maps:from_list(
       [{Proto, maps:from_list([{VN, vector(VN, Spec)} || {VN, Spec} <- VarList])}
        || {Proto, VarList} <- Protocols]).
+
+%% The full vector set, for the CT freshness guard to re-derive and diff
+%% against the committed results/golden_vectors.json.
+vectors() ->
+    vectors([sl651(), hj212(), dlt376(), dlt645(), jt808(), jt1078()]).
+
+%% The exact bytes run/1 writes to golden_vectors.json, so the CT freshness
+%% guard can diff the committed artifact against a freshly generated copy in
+%% memory -- no scratch file, no disk side effects.
+vectors_json() ->
+    iolist_to_binary(json(vectors_doc(vectors()))).
 
 vector(VName, Spec) ->
     Sample = maps:get(sample, Spec),
