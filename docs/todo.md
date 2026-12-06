@@ -115,6 +115,7 @@
 - **A2A / MCP / ACP** —— 18 条（SSE pending-bytes 闸门、ACP v2、JWT/JWKS/KMS 等，`docs/security.md` §12.1）。
 - **传输层** —— MQTT-SN Forwarder Encapsulation / 串口桥；QUIC 0-RTT / 多流 / 连接迁移；WS `permessage-deflate`。
 - **S12-D 跨节点投递** —— owner 读热点、默认关闭、不追求 exactly-once。~~shared 组跨节点不交付~~ **（2026-11-25 批注：shared 组跨节点分配串行化已由 MQ-15 交付（`53946f5`），flag `cluster_shared_rebalance` 默认仍关；上列其余边界不变。）**
+- **行业遥测六个前端（S13）** —— **串口 / RTU 全部排除**（只做非串口 TCP）；**JT/T 1078 只收流落地**（不转码、不重封装 FLV/HLS/PS、不做 RTP/RTSP/WS 分发、不解析媒体负载语义，控制信令 `0x9101` 归 JT/T 808）；**JT/T 808 不做平台应答**（`0x8001`/`0x8100`/`0x9105` 等留给平台）与**主动安全业务**（区域/苏标/粤标报警判定、驾驶行为分析留在平台侧）；**DL/T 376.1 不做 AFN 业务与协议确认**；**DL/T 645 仅 TCP**、不做任何应答；六个前端均**无协议级认证**——终端标识（BCD 地址/MN/手机号/SIM）是标识不是秘密，`principal` 恒 `undefined`、ACL 无法约束匿名连接，`require_auth` 点名任一协议即该 app 拒绝启动，边界见 `docs/security.md` §12.8。以上均由 ADR-039~044 冻结，**不是半成品**。
 - **MQTT 语义取舍项** —— MQ-08（QoS2 跨崩溃至少一次）、MQ-10（100ms 刷盘窗口）、MQ-12（超大出站丢弃）、MQ-13（Will 不落盘）、MQ-14（离线追赶无优先级）：已选语义 + 测试覆盖，**不是半成品**。
 
 ---
