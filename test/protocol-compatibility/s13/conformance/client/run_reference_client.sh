@@ -23,12 +23,14 @@
 # -- the realistic terminal pattern) and concurrent mode also pass through:
 #   bash .../run_reference_client.sh 55555 --session sl651:timing_etx,ascii_etx
 #   bash .../run_reference_client.sh 55555 --concurrent-specs /path/specs.txt
+# Buggy-terminal malformed-frame mode (bad checksum -> expect no reply, conn survives):
+#   bash .../run_reference_client.sh 55555 --malformed sl651:timing_etx
 #
 # It is a FIRST-PARTY witness (our Python, our vectors), not a third-party client;
 # see conformance/README.md for what still remains open.
 set -euo pipefail
 
-PORT="${1:?usage: run_reference_client.sh <port> [<proto> <variant> | --session PROTO:V1,V2,... | --concurrent-specs FILE]}"
+PORT="${1:?usage: run_reference_client.sh <port> [<proto> <variant> | --session PROTO:V1,V2,... | --concurrent-specs FILE | --malformed PROTO:VARIANT]}"
 shift
 
 # This script lives inside the client/ dir alongside the Python it drives.
@@ -37,7 +39,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Pass-through modes: the remaining args are the client's own flags (--session /
 # --concurrent-specs / --proto/--variant), so the port is the only positional one.
 case "${1:-}" in
-  --session|--concurrent-specs)
+  --session|--concurrent-specs|--malformed)
     exec python3 "$HERE/s13_reference_client.py" --port "$PORT" "$@" ;;
 esac
 

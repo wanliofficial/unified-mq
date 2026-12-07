@@ -51,7 +51,9 @@ all() ->
       sl651_reply_isolation_concurrent,
       hj212_reply_isolation_concurrent,
       sl651_session_one_connection,
-      hj212_session_one_connection ].
+      hj212_session_one_connection,
+      sl651_malformed_is_silent_and_conn_survives,
+      hj212_malformed_is_silent_and_conn_survives ].
 
 %% HJ 212 noack (A-bit clear): a replying family, but this frame draws NO reply.
 %% The client must observe silence on its own socket -- the cross-runtime version
@@ -119,6 +121,19 @@ sl651_session_one_connection(Config) ->
 hj212_session_one_connection(Config) ->
     run_session(hj212, "upload_cn2011_flag5,upload_cn2011_flag5", Config).
 
+%% Malformed-frame handling, cross-runtime. A real terminal with a CRC bug sends a
+%% structurally complete frame whose checksum is wrong. The client sends that frame,
+%% asserts the server replies with NOTHING (no spurious/garbled ack a client could
+%% mis-read), then sends the valid frame on the SAME connection and asserts its
+%% normal reply -- proving the connection survived the bad frame. The per-app
+%% listener suites prove the survival half (bad frame then good frame); this proves
+%% the socket-silence half from a foreign runtime, which nothing else checks.
+sl651_malformed_is_silent_and_conn_survives(Config) ->
+    run_malformed(sl651, <<"timing_etx">>, Config).
+
+hj212_malformed_is_silent_and_conn_survives(Config) ->
+    run_malformed(hj212, <<"upload_cn2011_flag5">>, Config).
+
 %% One SL651 spec line: a timing frame re-encoded with a distinct station (CRC
 %% stays valid because encode rebuilds from the frame map) + that station, which
 %% the reply echoes and the client checks as its per-connection discriminator.
@@ -155,6 +170,19 @@ run_session(Proto, VariantsCsv, Config) ->
     Out = os:cmd(Cmd),
     ct:pal("~s session (~s)~n~s", [Proto, VariantsCsv, Out]),
     assert_client_passed({Proto, session}, Out).
+
+%% Boot the front end, then drive the Python client in malformed mode: it sends a
+%% checksum-corrupted version of Variant, asserts the server stays silent, then
+%% sends the valid frame on the same connection and asserts its reply. Asserts PASS.
+run_malformed(Proto, Variant, Config) ->
+    Port = boot(Proto, Config),
+    Script = client_script(),
+    Cmd = "python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
+          " --malformed " ++ atom_to_list(Proto) ++ ":" ++
+          binary_to_list(Variant) ++ " 2>&1",
+    Out = os:cmd(Cmd),
+    ct:pal("~s malformed (~s)~n~s", [Proto, Variant, Out]),
+    assert_client_passed({Proto, malformed}, Out).
 
 write_specs(Specs, Config) ->
     Dir = filename:join([?config(priv_dir, Config), "refclient-concurrent"]),

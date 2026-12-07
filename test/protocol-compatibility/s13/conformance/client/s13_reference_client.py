@@ -89,6 +89,10 @@ REPLY_TIMEOUT_S = 3.0
 # Quiet-gap for the length-unknown concurrency path: how long the socket must stay
 # silent before we consider a fragmented reply complete (must be << REPLY_TIMEOUT_S).
 REPLY_GAP_S = 0.2
+# Settle window after sending a malformed frame: how long to wait for ANY spurious
+# reply before concluding the server stayed silent. A full second (not the tiny gap)
+# so a deliberately slow/queued reply is still caught, not mistaken for silence.
+MALFORMED_SETTLE_S = 1.0
 # The two replying families -- the only vectors whose reply reaches a client socket.
 REPLYING = {"sl651", "hj212"}
 
@@ -338,6 +342,82 @@ def run_session(port, proto, variants_csv, host="127.0.0.1"):
         s.close()
 
 
+def corrupt_checksum(frame, proto):
+    """Flip one byte in the frame's checksum region -- a buggy-terminal simulation.
+
+    The client stays codec-free: it never decodes the frame, it only knows WHERE
+    each replying protocol puts its checksum, so it can build the realistic
+    "structurally complete frame with a bad checksum" that a real terminal emits
+    on a CRC/checksum bug. SL651 ends with 2 raw CRC bytes (flip the last); HJ 212
+    ends with 4 CRC hex chars then CRLF (flip one CRC char at -3, leaving CRLF
+    intact so the frame still completes and the CHECKSUM is what gets rejected,
+    not the terminator).
+    """
+    ba = bytearray(frame)
+    if proto == "sl651":
+        ba[-1] ^= 0xFF
+    elif proto == "hj212":
+        ba[-3] ^= 0x01
+    else:
+        sys.exit(f"[client] malformed mode supports the replying families only "
+                 f"(sl651, hj212); got {proto!r}")
+    return bytes(ba)
+
+
+def run_malformed(port, proto, variant, host="127.0.0.1"):
+    """Send a checksum-corrupted frame, assert the server replies with NOTHING,
+    then send the valid frame on the SAME connection and assert its normal reply.
+
+    This is the realistic buggy-terminal failure that no valid-frame test reaches:
+    a foreign terminal emits a complete frame whose checksum is wrong. The two
+    interop guarantees a client depends on are (a) the server sends no spurious
+    reply/ack for a frame it rejected -- a client that mis-reads one would
+    desynchronise -- and (b) the connection survives, so the next valid upload
+    still works. Neither is observable from a codec unit test, and the per-app
+    listener suites prove the *survival* half (bad frame then good frame) but not
+    that the bad frame drew no bytes. Only the replying families make reply-silence
+    observable on the socket, so only they are valid here.
+    """
+    vectors = load_vectors()
+    if proto not in vectors:
+        sys.exit(f"[client] no vectors for proto {proto!r}")
+    if variant not in vectors[proto]:
+        sys.exit(f"[client] no variant {variant!r} under {proto!r}")
+    v = vectors[proto][variant]
+    reply_hex = v.get("outbound_reply_hex")
+    if reply_hex in (None, "null"):
+        sys.exit(f"[client] malformed variant {variant!r} is publish-only (no "
+                 f"reply) -- need a replying vector to prove the connection survives")
+    inbound = hexstr(v["inbound_hex"])
+    expected = hexstr(reply_hex)
+    bad = corrupt_checksum(inbound, proto)
+
+    print(f"[client] malformed {proto}/{variant} -> {host}:{port}")
+    s = socket.create_connection((host, port), timeout=REPLY_TIMEOUT_S)
+    try:
+        print(f"[client]   sending {len(bad)} bytes with a corrupted checksum")
+        s.sendall(bad)
+        spurious = recv_or_none(s, MALFORMED_SETTLE_S)
+        if spurious not in (None, b""):
+            sys.exit(f"[client] FAIL: server replied to a bad-checksum frame "
+                     f"({len(spurious)} unsolicited bytes: {spurious.hex()})")
+        print("[client]   bad frame drew no reply (silent, as required)")
+        print("[client]   sending the valid frame on the SAME connection")
+        s.sendall(inbound)
+        got = recv_exact(s, len(expected), REPLY_TIMEOUT_S)
+        if got is None:
+            sys.exit("[client] FAIL: connection did not survive the bad frame -- "
+                     "no reply to the subsequent valid frame")
+        if got != expected:
+            sys.exit(f"[client] FAIL: post-malformed reply mismatch\n"
+                     f"  expected: {expected.hex()}\n  received: {got.hex()}")
+        print(f"[client] PASS malformed: bad frame ignored silently, connection "
+              f"survived, valid reply {len(got)} bytes byte-for-byte")
+        return 0
+    finally:
+        s.close()
+
+
 def _one_client(host, port, idx, frame, expect, results):
     """One connection: send `frame`, read the reply, check its discriminator."""
     try:
@@ -378,6 +458,11 @@ def main():
                     help="replay several frames over ONE persistent connection "
                          "(realistic terminal pattern), asserting the reply to each "
                          "before sending the next; replying vectors only")
+    ap.add_argument("--malformed", metavar="PROTO:VARIANT",
+                    help="send a checksum-corrupted frame, assert the server replies "
+                         "with nothing, then send the valid frame on the SAME "
+                         "connection and assert its reply (connection survives); "
+                         "replying families only")
     args = ap.parse_args()
 
     if args.concurrent_specs:
@@ -387,6 +472,11 @@ def main():
         if not proto or not csv:
             ap.error("--session must be PROTO:V1,V2,...")
         sys.exit(run_session(args.port, proto, csv, host=args.host))
+    if args.malformed:
+        proto, _, variant = args.malformed.partition(":")
+        if not proto or not variant:
+            ap.error("--malformed must be PROTO:VARIANT")
+        sys.exit(run_malformed(args.port, proto, variant, host=args.host))
     if not args.proto or not args.variant:
         ap.error("single mode requires --proto and --variant")
     sys.exit(run_variant(args.port, args.proto, args.variant, host=args.host))
