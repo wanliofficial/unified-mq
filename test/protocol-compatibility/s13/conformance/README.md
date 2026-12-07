@@ -160,6 +160,18 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 - `sl651-go/`：公开 Go 库 `github.com/comger/sl651`（钉死提交 `a20a6ae8`，编解码在其 `internal/sl651` 包，README 声明 MIT 但**无 LICENSE 文件**，故按提交号 clone、把 `driver/main.go` 注入模块内部驱动真实 codec，不 vendor/不重分发）。**双向**——(a) 用它自己的 `Parse` 解我们已提交的 golden `timing_etx` 上行帧，station/function/body 与我们 `sl651_codec` 完全一致；(b) 用它自己的 `BuildMessage` 造一条真实终端→中心 `0x31` 定时报帧（51 字节线上、34 字节体），被 `sl651_codec` + 真实监听器逐字节接受、发布到 `sl651/3031323334/31`（`s13_e2e_conformance_SUITE:sl651_thirdparty_go`）。因库把真实时刻 + 随机流水号写进不透明 body，`run.sh` 只 diff 确定性字段 + 固定 golden 解码，CT 钉一份抓取样本。**编码 + 解码双向互认**。
 - `dlt376-java/`：公开 Java 库 `github.com/turtlerrrrr/protocol376.1`（钉死提交 `fab6207f`，Maven 工程但**无 LICENSE 文件**，故同样按提交号 clone 编译驱动、不 vendor/不重分发；其**父 POM 未发布**，故 `run.sh` 用 `javac` + 从 Maven Central 取它声明的 8 个依赖 + 代码里实际用到但 pom 漏列的 `spring-expression`/`spring-core` 编译**未改源码**）。**双向独立**（独立于我们 codec 建模参考的 Go `go3761`，另一语言/另一作者）——(a) 用它自己的 `IProtocal.encode` 造出真实终端→主站多 AFN 帧（Confirm/Deny〔AFN 0〕、login/logout〔AFN 2〕、terminalTime〔AFN 12〕），五帧全部被 `dlt376_codec` + 真实监听器逐字节接受、`encode/1` 逐字节回环、发布到 `dlt376/341278562C`（`s13_e2e_conformance_SUITE:dlt376_thirdparty_java` 回放 Confirm 帧）；(b) 用它自己的 `IProtocal.decode` 把其中较简单的帧解回来，`command`/`terminalAddress`（`12345678`）与我们对同一线上字节的解码一致。库按**低字节在前**渲染 A1/A2（逻辑 `12345678` → 线上 `34 12 78 56` + A3 `2C`），我们的前端发布**原始地址字节**（`dlt376/341278562C`），两边在线上字节层一致；`terminalTime` 的库内解码不完整（`BufferUnderflowException`）如实记录，不拿它充数。**编码 + 解码双向互认**。
 
+### 可复现性审计（2026-12-07）
+
+`../thirdparty/run_all.sh` 一次跑完全部八个 harness（六族主证据 + `jt808-cld/`、`jt1078-assettrack/` 两个解码侧交叉校验），逐个 `run.sh` 重生成/解码并与已提交产物（`frame.json` / `decoded.json`）逐字节 diff，最后打印 `PASS/FAIL/SKIP`，任一 `FAIL` 即非零退出：
+
+```bash
+bash test/protocol-compatibility/s13/thirdparty/run_all.sh
+# ---- reproducibility audit ----
+# PASS=8  FAIL=0  SKIP=0
+```
+
+本轮在本仓当前环境（Go 1.26.10 + 缓存 Go 1.27.4、Python 3.12、JDK 17、OTP 29.1.2，`goproxy.cn`/Maven Central 可达）实测 **PASS=8 FAIL=0 SKIP=0**。如实说明：`run.sh` 首次需要网络或已填充的模块缓存；`jt1078-assettrack` 因库的 `go.mod` 下限需要 Go ≥ 1.27（脚本会自动发现缓存工具链，并清掉可能冲突的 `GOROOT`），前置缺失时记 **SKIP 而非 PASS**——`SKIP` 不算通过。
+
 **HJ 212 这条证据的价值不止「多一票」**：它暴露了我们 `hj212_codec:crc16/1` 的一个真实 CRC bug——我们用的是标准 Modbus（`crc ^= byte`），而 HJ 212-2017 附录 A 规定 `crc_reg = (crc_reg>>8) ^ byte`（异或进高字节）。结果是标准自带的示例帧、以及任何真实设备帧都会被我们 `bad_crc` 拒绝。此前所有 golden/样例 CRC 都由这个错误 codec 生成，形成自洽闭环，四套 CT 一直绿；**第三方实现是第一条外部校验**，才把它揪出来。已修正并重算全部样例 CRC（标准示例 `1C80` 现被正确复现）。
 
 **边界**：六处第三方库都只当**编解码器/编码器**用（服务端框架 / 终端编码器 / 电表从站侧帧编解码器 / 水文终端双向帧编解码器 / 电力 376.1 终端侧双向帧编解码器），不是完整终端 SDK 会话；只覆盖各自的 JT/T 808 上行 / HJ 212 上行+应答 / JT/T 1078 音频上行 / DL/T 645 电表响应上行 / SL651 上行报+应答 / DL/T 376.1 终端→主站多 AFN 编码+简单帧解码一条链路。**六个非串口族现已全部有真实第三方实现参与**，这把「完全没有第三方实现参与」收窄为「六族各有一条第三方编解码器产出被逐字节接受、并进了回归门禁」，**不关闭**「需要一台真正外部终端 SDK 做完整会话」这一项。
