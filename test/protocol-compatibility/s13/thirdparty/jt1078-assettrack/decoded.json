@@ -1,0 +1,91 @@
+{
+  "library": "github.com/assettrackhq/jt808/stream",
+  "version": "v0.3.0",
+  "note": "V/P/X/CC and (for video) the two frame intervals are not exposed by this library's Packet; only the fields below are compared. SIM is rendered both as raw hex (our front end's destination key) and as BCD digits (the library's Camera()).",
+  "frames": [
+    {
+      "name": "thirdparty_audio",
+      "source": "../jt1078-go/frame.json (cuteLittleDevil encoder; our server accepts it)",
+      "inbound_hex": "303163648106000701391234567801300000018fce3c280000080001020304050607",
+      "inbound_len_bytes": 34,
+      "consumed_bytes": 34,
+      "decode_error": null,
+      "header": {
+        "seq": 7,
+        "sim_raw_hex": "013912345678",
+        "camera_digits": "13912345678",
+        "pt": 6,
+        "mark": false,
+        "channel": 1,
+        "data_type": 3,
+        "subpackage": 0,
+        "timestamp": 1717152000000
+      },
+      "payload_hex": "0001020304050607",
+      "payload_len_bytes": 8
+    },
+    {
+      "name": "golden_audio",
+      "source": "conformance/results/golden_vectors.json jt1078.audio (header shape: audio)",
+      "inbound_hex": "303163648186000501123456781001300000000000000BB8000401020304",
+      "inbound_len_bytes": 30,
+      "consumed_bytes": 30,
+      "decode_error": null,
+      "header": {
+        "seq": 5,
+        "sim_raw_hex": "011234567810",
+        "camera_digits": "11234567810",
+        "pt": 6,
+        "mark": true,
+        "channel": 1,
+        "data_type": 3,
+        "subpackage": 0,
+        "timestamp": 3000
+      },
+      "payload_hex": "01020304",
+      "payload_len_bytes": 4
+    },
+    {
+      "name": "golden_video_p",
+      "source": "conformance/results/golden_vectors.json jt1078.video_p (header shape: video)",
+      "inbound_hex": "3031636481E20001011234567810011000000000000003E8028000280005000001AABB",
+      "inbound_len_bytes": 35,
+      "consumed_bytes": 35,
+      "decode_error": null,
+      "header": {
+        "seq": 1,
+        "sim_raw_hex": "011234567810",
+        "camera_digits": "11234567810",
+        "pt": 98,
+        "mark": true,
+        "channel": 1,
+        "data_type": 1,
+        "subpackage": 0,
+        "timestamp": 1000
+      },
+      "payload_hex": "000001aabb",
+      "payload_len_bytes": 5
+    },
+    {
+      "name": "golden_transparent",
+      "source": "conformance/results/golden_vectors.json jt1078.transparent (header shape: pass-through)",
+      "inbound_hex": "303163648180000601123456781001400003090909",
+      "inbound_len_bytes": 21,
+      "consumed_bytes": 21,
+      "decode_error": null,
+      "header": {
+        "seq": 6,
+        "sim_raw_hex": "011234567810",
+        "camera_digits": "11234567810",
+        "pt": 0,
+        "mark": true,
+        "channel": 1,
+        "data_type": 4,
+        "subpackage": 0,
+        "timestamp": 0
+      },
+      "payload_hex": "090909",
+      "payload_len_bytes": 3
+    }
+  ]
+}

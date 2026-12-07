@@ -2648,7 +2648,7 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 - **坏帧与伪魔法字不可区分**：坏包头丢弃一字节后从下一 `30 31 63 64` 重扫。
 - **跨帧拼接风险**：同通道同 PT 交错发多帧而未置位边界标志时，理论上会跨帧拼接（按协议 M 位/分包标记应正确置位）。
 - **SIM 长度**：仅支持 `sim_bytes=6`（2016）与 `10`（粤标）；其它厂商变体需以实际抓包复核。
-- **第三方实现证据（2026-12-07，部分收窄）**：`test/protocol-compatibility/s13/thirdparty/jt1078-go/` 引入真实公开 Go 库 `github.com/cuteLittleDevil/go-jt808/protocol/jt1078` v1.18.2（作者独立于 808 那份），用其编码器产出真实 JT/T 1078-2016 G.711A 音频帧（34 字节线上 / 8 字节媒体体），被 `jt1078_codec` + 真实监听器逐字节接受、发布媒体体到 `jt1078/013912345678/01`（`s13_e2e_conformance_SUITE:jt1078_thirdparty_go` 进回归门禁）。仍是**编码器**而非完整终端的「注册→推流→断线重连」会话，仅覆盖音频上行一条链路；不替换仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+- **第三方实现证据（2026-12-07，部分收窄）**：`test/protocol-compatibility/s13/thirdparty/jt1078-go/` 引入真实公开 Go 库 `github.com/cuteLittleDevil/go-jt808/protocol/jt1078` v1.18.2（作者独立于 808 那份），用其编码器产出真实 JT/T 1078-2016 G.711A 音频帧（34 字节线上 / 8 字节媒体体），被 `jt1078_codec` + 真实监听器逐字节接受、发布媒体体到 `jt1078/013912345678/01`（`s13_e2e_conformance_SUITE:jt1078_thirdparty_go` 进回归门禁）。仍是**编码器**而非完整终端的「注册→推流→断线重连」会话，仅覆盖音频上行一条链路；不替换仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。**2026-12-07 追加（解码侧交叉校验，补齐该族唯一单方向）**：`test/protocol-compatibility/s13/thirdparty/jt1078-assettrack/` 再用**另一份独立公开实现** `github.com/assettrackhq/jt808`（`stream` 子包 v0.3.0，Apache-2.0、零依赖、与 cuteLittleDevil 不同作者）对**上面那条被接受的 34 字节帧**以及 `golden_vectors.json` 的 `audio`/`video_p`/`transparent` 三帧做**解码**（覆盖音频/视频/透传三种头型），SIM/信道/PT/marker/SN/类型/分包/时间戳/载荷与 `jt1078_codec` 逐字段一致，`run.sh` 复现 `decoded.json`。这是解码侧第三方 ↔ 第三方交叉校验，**不新增 server 级 case**；如实标出该库不暴露 V/P/X/CC 与视频帧间隔、SIM 以 BCD 数字串而非原始字节 hex 呈现（同一 6 字节、两种表示）。
 
 ### 4.32.6 证据路径
 
