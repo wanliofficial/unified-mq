@@ -1,0 +1,4 @@
+github.com/cuteLittleDevil/go-jt808/protocol v1.18.2 h1:J0+CAB0Wp95AybSj0uiQ6qqO5tqCQIFKUQRR1L+uIS8=
+github.com/cuteLittleDevil/go-jt808/protocol v1.18.2/go.mod h1:5wF2o2JCjVVj/oAqkwvCzgu23UYMrnDO+PkhiS0/egs=
+golang.org/x/text v0.21.0 h1:zyQAAkrwaneQ066sspRyJaG9VNi/YJ1NfzcGB3hZ/qo=
+golang.org/x/text v0.21.0/go.mod h1:4IBbMaMmOPCJ8SecivzSH54+73PCFmPWxNTLm+vZkEQ=

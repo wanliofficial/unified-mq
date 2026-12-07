@@ -1,0 +1,12 @@
+{
+  "body_hex": "0001020304050607",
+  "body_len_bytes": 8,
+  "channel": 1,
+  "data_type": "audio_frame",
+  "dst_expect": "jt1078/013912345678/01",
+  "inbound_hex": "303163648106000701391234567801300000018fce3c280000080001020304050607",
+  "inbound_len_bytes": 34,
+  "library": "github.com/cuteLittleDevil/go-jt808/protocol/jt1078",
+  "sim": "013912345678",
+  "version": "v1.18.2"
+}

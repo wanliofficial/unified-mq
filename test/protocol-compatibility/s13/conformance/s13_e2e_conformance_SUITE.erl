@@ -23,7 +23,7 @@
 %% a client, this fails -- not the codec unit tests.
 %%
 %% NOT a full third-party client session. This is primarily server-side evidence:
-%% the server honours the contract it publishes. Two cases bring real public
+%% the server honours the contract it publishes. Three cases bring real public
 %% third-party implementations in:
 %%   * jt808_thirdparty_go -- github.com/flash520/jtt808 (Go) encodes a genuine
 %%     0x0200 location report; we replay its byte-exact output (UPLINK only).
@@ -32,10 +32,14 @@
 %%     (BIDIRECTIONAL). Building this evidence is also what exposed a real CRC
 %%     bug in hj212_codec (canonical Modbus vs the standard's (crc>>8)^byte), now
 %%     fixed -- see ../thirdparty/hj212-go/.
-%% Both are codecs, not a full terminal SDK session, and cover only their one
-%% protocol; the other four families have no third-party implementation evidence
-%% yet (see conformance/README.md). It also does NOT re-prove codec
-%% decode/round-trip -- that is the freshness guard's job.
+%%   * jt1078_thirdparty_go -- github.com/cuteLittleDevil/go-jt808/protocol/jt1078
+%%     (Go, a DIFFERENT author from the JT/T 808 lib) encodes a genuine G.711A
+%%     audio media frame; we replay its byte-exact output (UPLINK only).
+%% All three are codecs, not a full terminal SDK session, and each covers only
+%% its one protocol; the other three families (SL651 / DL/T 376.1 / DL/T 645)
+%% have no third-party implementation evidence yet (see conformance/README.md).
+%% It also does NOT re-prove codec decode/round-trip -- that is the freshness
+%% guard's job.
 -module(s13_e2e_conformance_SUITE).
 
 -compile([export_all, nowarn_export_all]).
@@ -45,7 +49,7 @@
 -include_lib("broker_core/include/broker_message.hrl").
 
 all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go,
-          hj212_thirdparty_go].
+          hj212_thirdparty_go, jt1078_thirdparty_go].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -186,6 +190,34 @@ hj212_thirdparty_go(Config) ->
                      {hj212, thirdparty_go, reply, Got}),
         assert_deliver(hj212, <<"thirdparty_go">>, Dest, SegmentHex),
         gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% The THIRD real third-party implementation case: JT/T 1078 (ingest-only media).
+%% A public Go library (github.com/cuteLittleDevil/go-jt808/protocol/jt1078 -- a
+%% DIFFERENT author from the JT/T 808 evidence above) encodes a genuine
+%% single-packet atomic G.711A audio frame. We replay its byte-exact output
+%% through the real listener. JT/T 1078 is ingest-only and flushes a partial
+%% media frame only on close, so we send then close then assert exactly one
+%% publish: the 8 opaque media bytes the library encoded must arrive verbatim on
+%% jt1078/013912345678/01.
+%%
+%% Bytes pinned from the library; provenance/reproducibility in
+%% ../thirdparty/jt1078-go/ (main.go encodes, run.sh diffs frame.json).
+%% Scope: JT/T 1078 audio frame uplink only (video frames use the same header
+%% plus 4 bytes of interval fields, already covered by the golden vectors).
+jt1078_thirdparty_go(Config) ->
+    InboundHex = <<"303163648106000701391234567801300000018fce3c280000080001020304050607">>,
+    BodyHex = <<"0001020304050607">>,
+    Dest = <<"jt1078/013912345678/01">>,
+    {Port, _} = boot(jt1078, <<"thirdparty_go">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        gen_tcp:close(S),
+        assert_deliver(jt1078, <<"thirdparty_go">>, Dest, BodyHex)
     after
         stop_all()
     end.
