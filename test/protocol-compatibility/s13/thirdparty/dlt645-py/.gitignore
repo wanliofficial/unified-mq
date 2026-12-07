@@ -1,0 +1,3 @@
+# Local, uncommitted dependency install + interpreter cache for this harness.
+.vendor/
+__pycache__/

@@ -23,7 +23,7 @@
 %% a client, this fails -- not the codec unit tests.
 %%
 %% NOT a full third-party client session. This is primarily server-side evidence:
-%% the server honours the contract it publishes. Three cases bring real public
+%% the server honours the contract it publishes. Four cases bring real public
 %% third-party implementations in:
 %%   * jt808_thirdparty_go -- github.com/flash520/jtt808 (Go) encodes a genuine
 %%     0x0200 location report; we replay its byte-exact output (UPLINK only).
@@ -35,9 +35,13 @@
 %%   * jt1078_thirdparty_go -- github.com/cuteLittleDevil/go-jt808/protocol/jt1078
 %%     (Go, a DIFFERENT author from the JT/T 808 lib) encodes a genuine G.711A
 %%     audio media frame; we replay its byte-exact output (UPLINK only).
-%% All three are codecs, not a full terminal SDK session, and each covers only
-%% its one protocol; the other three families (SL651 / DL/T 376.1 / DL/T 645)
-%% have no third-party implementation evidence yet (see conformance/README.md).
+%%   * dlt645_thirdparty_py -- the Python `dlt645` v3.2.0 lib builds a genuine
+%%     METER-SIDE response (0x91, "read data" answer) -- the CORRECT direction
+%%     for a master/slave meter family our collecting front end RECEIVES; it also
+%%     reproduces our golden frame and independently decodes it (UPLINK only).
+%% All four are codecs, not a full terminal SDK session, and each covers only
+%% its one protocol; the other two families (SL651 / DL/T 376.1) have no
+%% third-party implementation evidence yet (see conformance/README.md).
 %% It also does NOT re-prove codec decode/round-trip -- that is the freshness
 %% guard's job.
 -module(s13_e2e_conformance_SUITE).
@@ -49,7 +53,7 @@
 -include_lib("broker_core/include/broker_message.hrl").
 
 all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go,
-          hj212_thirdparty_go, jt1078_thirdparty_go].
+          hj212_thirdparty_go, jt1078_thirdparty_go, dlt645_thirdparty_py].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -218,6 +222,40 @@ jt1078_thirdparty_go(Config) ->
         ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
         gen_tcp:close(S),
         assert_deliver(jt1078, <<"thirdparty_go">>, Dest, BodyHex)
+    after
+        stop_all()
+    end.
+
+%% The FOURTH real third-party implementation case -- and the FIRST for a
+%% master/slave (meter/telemetry) family, in the CORRECT direction. A public
+%% Python library `dlt645` v3.2.0 (Apache-2.0) builds a genuine METER-SIDE
+%% response frame (control 0x91, a "read data" answer) -- exactly the frame our
+%% collecting front end RECEIVES from a meter. We replay its byte-exact output
+%% through the real listener. DL/T 645 here is uplink-landing only (it never
+%% answers, ADR-042 D4), so we send then assert the published data equals the
+%% library's decoded data byte-for-byte and that nothing is replied.
+%%
+%% Bytes pinned from the library; provenance/reproducibility in
+%% ../thirdparty/dlt645-py/ (main.py builds, run.sh diffs frame.json). The same
+%% Python library also byte-reproduces our committed golden `read_response` and
+%% independently deserializes it (see that frame.json), so both encoders and
+%% both decoders are shown to agree -- not just one direction.
+%% Scope: DL/T 645-2007 meter response (0x91) uplink only.
+dlt645_thirdparty_py(Config) ->
+    %% meter 010203040506 answering a read with decoded energy 34 12 00 00;
+    %% on the wire address is reversed (060504030201) and data is +0x33
+    %% (67453333), checksum 8C.
+    InboundHex = <<"68060504030201689104674533338c16">>,
+    PayloadHex = <<"34120000">>,
+    Dest = <<"dlt645/010203040506">>,
+    {Port, _} = boot(dlt645, <<"thirdparty_py">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(dlt645, <<"thirdparty_py">>, Dest, PayloadHex),
+        assert_no_reply(dlt645, <<"thirdparty_py">>, S),
+        gen_tcp:close(S)
     after
         stop_all()
     end.

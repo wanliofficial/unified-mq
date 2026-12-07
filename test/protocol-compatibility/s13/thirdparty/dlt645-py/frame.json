@@ -1,0 +1,21 @@
+{
+  "control": "0x91",
+  "data_hex": "34120000",
+  "deserialize_golden": {
+    "addr_wire": "121078563412",
+    "ctrl_code": "0x91",
+    "data_hex": "0000000078563412"
+  },
+  "dst_expect": "dlt645/010203040506",
+  "golden_matches_committed": true,
+  "golden_reproduce_hex": "6812107856341268910833333333ab8967454b16",
+  "inbound_hex": "68060504030201689104674533338c16",
+  "inbound_len_bytes": 16,
+  "library": "dlt645",
+  "license": "Apache-2.0",
+  "meter_addr_bcd": "010203040506",
+  "payload_expect_hex": "34120000",
+  "role": "meter-side response encoder + independent decoder (the direction our collecting front end receives)",
+  "source": "https://gitee.com/chen-dongyu123/dlt645",
+  "version": "3.2.0"
+}
