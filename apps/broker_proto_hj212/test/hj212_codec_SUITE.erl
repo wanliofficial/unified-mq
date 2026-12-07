@@ -29,29 +29,37 @@ end_per_testcase(_, _) -> ok.
 
 -define(UPLOAD, <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
                   "MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;"
-                  "a21001-Rtd=25.40,a21001-Flag=N&&101F\r\n">>).
+                  "a21001-Rtd=25.40,a21001-Flag=N&&E981\r\n">>).
 -define(NOACK, <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
                  "MN=010000A8900016F000169DC0;Flag=4;CP=&&DataTime=20240101123045;"
-                 "a21001-Rtd=25.40,a21001-Flag=N&&D05F\r\n">>).
+                 "a21001-Rtd=25.40,a21001-Flag=N&&EA41\r\n">>).
 -define(MULTI, <<"##0154QN=20240101123045123;ST=32;CN=2051;PW=123456;"
                  "MN=010000A8900016F000169DC0;Flag=6;PNUM=2;PNO=1;"
-                 "CP=&&DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N&&F5A7\r\n">>).
+                 "CP=&&DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N&&0D80\r\n">>).
 -define(EMPTY, <<"##0087QN=20240101123045123;ST=32;CN=2011;PW=123456;"
-                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&47EA\r\n">>).
+                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&60C0\r\n">>).
 -define(RESP,  <<"##0087QN=20240101123045123;ST=32;CN=9014;PW=123456;"
-                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&9B67\r\n">>).
+                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&B681\r\n">>).
 
 crc16_empty_is_ffff(_) ->
     ?assertEqual(16#FFFF, hj212_codec:crc16(<<>>)).
 
 crc16_known_vector(_) ->
-    ?assertEqual(16#4B37, hj212_codec:crc16(<<"123456789">>)).
+    %% HJ 212-2017 Appendix A worked example: the segment below prints CRC 1C80.
+    %% This is the authoritative check value -- it is reproduced ONLY by the
+    %% standard's `(crc >> 8) ^ byte' form, NOT canonical Modbus (`crc ^= byte').
+    %% (The old assertion here pinned 16#4B37 = Modbus, i.e. the bug itself; real
+    %%  third-party frames -- see test/protocol-compatibility/s13/thirdparty --
+    %%  are what exposed it.)
+    StdSeg = <<"QN=20160801085857223;ST=32;CN=1062;PW=100000;"
+               "MN=010000A8900016F000169DC0;Flag=5;CP=&&RtdInterval=30&&">>,
+    ?assertEqual(16#1C80, hj212_codec:crc16(StdSeg)).
 
 decodes_upload_frame(_) ->
     {ok, P, <<>>} = hj212_codec:decode(?UPLOAD),
     ?assertEqual(<<"##">>, maps:get(header, P)),
     ?assertEqual(141, maps:get(length, P)),
-    ?assertEqual(16#101F, maps:get(crc, P)),
+    ?assertEqual(16#E981, maps:get(crc, P)),
     ?assertEqual(<<"QN=20240101123045123;ST=32;CN=2011;PW=123456;"
                  "MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;"
                  "a21001-Rtd=25.40,a21001-Flag=N&&">>, maps:get(segment, P)),

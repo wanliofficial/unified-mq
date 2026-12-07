@@ -6,7 +6,7 @@
 
 S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/Go 参考终端、SDK 或厂家模拟器跑打过这六个前端。这个缺口在 ADR-039~044 与各报告里**如实声明**。
 
-> **更新（JT/T 808 上行，部分收窄）**：`../thirdparty/jt808-go/` 现有一份**真实公开第三方 Go 实现**（`github.com/flash520/jtt808` v0.0.1）——用它的终端侧编码器产出真实的 `0x0200` 位置汇报帧，我们的 `jt808_codec` 与**真实监听器**都逐字节接受了它（`s13_e2e_conformance_SUITE:jt808_thirdparty_go` 进了回归门禁）。这把「**完全没有**第三方实现参与」收窄成「**JT/T 808 上行已有第三方编码器产出被逐字节接受**」；但它是**编码器**而非完整终端 SDK 会话，且**其余五个族仍无第三方证据**。所以本目录**仍不关闭**「需要一台真正的外部终端 SDK 做完整会话」这一项。
+> **更新（第三方实现参与，部分收窄）**：`../thirdparty/` 现有两份**真实公开第三方 Go 实现**：`jt808-go/`（`github.com/flash520/jtt808` v0.0.1，终端侧编码器产出真实 `0x0200` 位置汇报帧）与 `hj212-go/`（`github.com/flash520/hj212` v0.0.6，**双向**：编码真实 `CN=2011` 上行 + 用它自己的解码器/`CRCCheckout` 校验我们的 `CN=9014` 应答）。两帧都被我们 codec 与**真实监听器**逐字节接受，并进了回归门禁（`jt808_thirdparty_go` / `hj212_thirdparty_go`）。**HJ 212 这条还抓到一个真实、会阻断互操作的 CRC bug**：`hj212_codec:crc16/1` 原用标准 Modbus（`crc^=byte`）、导致真实帧乃至标准自带示例帧被拒（`bad_crc`），已修正为附录 A 的 `(crc>>8)^byte` 并重算全部样例 CRC。这把「**完全没有**第三方实现参与」收窄成「**JT/T 808 上行 + HJ 212 双向已有第三方编解码器产出被逐字节接受**」；但两者都是**编解码器**而非完整终端 SDK 会话，且**其余四个族仍无第三方证据**。所以本目录**仍不关闭**「需要一台真正的外部终端 SDK 做完整会话」这一项。
 
 本目录做的是两件事。第一件是把「一个合规客户端**必须**对上的契约」用**出厂代码本身**钉死成 golden vectors。也就是说：
 
@@ -102,7 +102,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 `golden_vectors.json` 里的字节是契约，但光有字节不等于「服务器真会这么收、这么发」。三个 CT 套件把它接上：
 
 - **`s13_conformance_golden_SUITE`**（codec 级漂移护栏）：用出厂 codec 重算这些向量，逐字节 diff 已提交的 `golden_vectors.json`。任一 codec 改了行为、和契约对不上，CI 立刻红。
-- **`s13_e2e_conformance_SUITE`**（单前端真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`、且订阅端收到的 body 逐字节 == `expected_payload_hex`**（此前只断言「是任意二进制」——服务器在正确 topic 上发个空/错 body 也能过；现在 body 错就红），且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布（其 body 由两半按 `pkg_seq` 拼接）、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。**另有一条第三方实现的 case**（`jt808_thirdparty_go`，见下「第三方实现参与」）：把真实公开 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧原样回放，断言订阅端 body 逐字节 == 该库产出的 28 字节体——这不只是「契约自我守」，而是**第三方实现产出被我们 codec+监听器逐字节接受**，且进了 `rebar3 ct` 回归门禁。**变异自检**（照每 codec 的惯例，但这次打在**真发布路径**上）：把 `sl651_publish:message/1` 的 `payload = Body` 改成 `payload = <<0>>`（并 `_ = Body` 保住编译），`s13_e2e_conformance_SUITE:sl651` 立刻红——`?assertEqual` 报 `expected {sl651,<<"timing_etx">>,payload,<<1,2,3>>}` vs `got {sl651,<<"timing_etx">>,payload,<<0>>}`；这比此前「塞一个错的期望值」更强，证明这条断言抓的是**发布模块真的写错 body**，而不只是常量对不上。随后还原。第三方 case 另有自己的非空证明：把期望体改成 `<<0>>` → 该 case 立刻红（实际收到 28 字节体）。
+- **`s13_e2e_conformance_SUITE`**（单前端真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`、且订阅端收到的 body 逐字节 == `expected_payload_hex`**（此前只断言「是任意二进制」——服务器在正确 topic 上发个空/错 body 也能过；现在 body 错就红），且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布（其 body 由两半按 `pkg_seq` 拼接）、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。**另有一条第三方实现的 case**（`jt808_thirdparty_go`，见下「第三方实现参与」）：把真实公开 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧原样回放，断言订阅端 body 逐字节 == 该库产出的 28 字节体——这不只是「契约自我守」，而是**第三方实现产出被我们 codec+监听器逐字节接受**，且进了 `rebar3 ct` 回归门禁。**变异自检**（照每 codec 的惯例，但这次打在**真发布路径**上）：把 `sl651_publish:message/1` 的 `payload = Body` 改成 `payload = <<0>>`（并 `_ = Body` 保住编译），`s13_e2e_conformance_SUITE:sl651` 立刻红——`?assertEqual` 报 `expected {sl651,<<"timing_etx">>,payload,<<1,2,3>>}` vs `got {sl651,<<"timing_etx">>,payload,<<0>>}`；这比此前「塞一个错的期望值」更强，证明这条断言抓的是**发布模块真的写错 body**，而不只是常量对不上。随后还原。第三方 case 另有自己的非空证明：把期望体改成 `<<0>>` → 该 case 立刻红（实际收到 28 字节体）。**另一条第三方 case**（`hj212_thirdparty_go`，见下「第三方实现参与」）：真实 Go 库 `flash520/hj212` 编码的真实 `CN=2011` 上行帧原样回放，断言发布 body + `CN=9014` 回包逐字节命中（非空证明：期望体改 `<<1>>` 即红）；**正是这条证据抓到并促成修复了我们的 `hj212_codec:crc16/1` CRC bug**。
 - **`s13_multi_front_end_SUITE`**（六前端同框 + 并发回复隔离）：把**六个**前端一起起在**同一个**内核上（此前每个监听器套件只起一个），断言六族各自把帧落到互不相同的 `destination` 命名空间、不串扰；再对两应答族各开**三个并发客户端**、每个带**不同标识**（HJ 212 QN / SL651 站号，重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的标识**——这是单连接测试抓不到的「回复串到别的 socket」类 bug 的护栏。
 
 > 边界：这四个里前三个都是 **server 侧**证据——证明「我们发布的契约，服务器真的照做」，不是「第三方客户端照做」。
@@ -145,8 +145,15 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 - 前端**容量**（两族 socket 实测）：`docs/benchmarks/2026-12-07-s13-hj212-capacity.md`、`docs/benchmarks/2026-12-07-s13-sl651-capacity.md`。
 - 六族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`。
 - 各 app 的 `*_listener_SUITE`：六族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
-- 本目录补的是**互操作契约**（不是容量、不是 codec 成本）。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布**落地到精确 topic + body 逐字节**、应答字节；并含一条**第三方实现** case：真实 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧被我们 codec+监听器逐字节接受，见 `../thirdparty/jt808-go/`）+ `s13_multi_front_end_SUITE`（六前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时——含单帧 / 并发 / 持久连接多帧 / 坏校验帧四条路径）。
+- 本目录补的是**互操作契约**（不是容量、不是 codec 成本）。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布**落地到精确 topic + body 逐字节**、应答字节；并含**两条**第三方实现 case：真实 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧被逐字节接受（`../thirdparty/jt808-go/`）、真实 Go 库 `flash520/hj212` 编码的 `CN=2011` 帧被逐字节接受且其 `CN=9014` 应答能被该库解码/校验 CRC（`../thirdparty/hj212-go/`，双向））+ `s13_multi_front_end_SUITE`（六前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时——含单帧 / 并发 / 持久连接多帧 / 坏校验帧四条路径）。
 
-## 第三方实现参与（目前只有 JT/T 808 上行）
+## 第三方实现参与（JT/T 808 上行 + HJ 212 双向）
 
-`../thirdparty/jt808-go/` 是唯一一处**真实第三方实现**参与：公开 Go 库 `github.com/flash520/jtt808` v0.0.1 用其终端侧编码器产出真实 `0x0200` 位置汇报帧（`main.go`），`run.sh` 重新生成并与提交的 `frame.json` 逐字节 diff（证明 pin 住的是库的真实产出、非手改）。该帧随后被 `s13_e2e_conformance_SUITE:jt808_thirdparty_go` 原样回放进真实监听器、断言 body 逐字节命中，已进 `rebar3 ct` 回归门禁。**边界**：第三方库只当**编码器**用（它是服务端框架），不是完整终端 SDK 会话；只覆盖 **JT/T 808 上行**；**其余五个族仍无第三方实现证据**。所以这是把「完全没有第三方实现参与」收窄为「JT/T 808 上行已有第三方编码器产出被逐字节接受」，**不关闭**「需要一台真正外部终端 SDK 做完整会话」这一项。
+`../thirdparty/` 是**真实第三方实现**参与处，共两份：
+
+- `jt808-go/`：公开 Go 库 `github.com/flash520/jtt808` v0.0.1 用其终端侧编码器产出真实 `0x0200` 位置汇报帧（`main.go`），`run.sh` 重新生成并与提交的 `frame.json` 逐字节 diff。该帧被 `s13_e2e_conformance_SUITE:jt808_thirdparty_go` 原样回放进真实监听器、断言 body 逐字节命中。**只上行、编码器**。
+- `hj212-go/`：公开 Go 库 `github.com/flash520/hj212` v0.0.6，**双向**——编码真实 `CN=2011/ST=32/Flag=5` 上行帧（被我们 codec+监听器逐字节接受、发布 body 命中），又用**它自己的 `Header.Decode` + `CRCCheckout`** 解码并校验我们回的 `CN=9014` 应答（`crc_ok=true`，其 CRC 实现独立于我们）。`run.sh` 同时验「重生成 `frame.json` 一致」+「第三方解码我们的应答 CRC 通过」。
+
+**HJ 212 这条证据的价值不止「多一票」**：它暴露了我们 `hj212_codec:crc16/1` 的一个真实 CRC bug——我们用的是标准 Modbus（`crc ^= byte`），而 HJ 212-2017 附录 A 规定 `crc_reg = (crc_reg>>8) ^ byte`（异或进高字节）。结果是标准自带的示例帧、以及任何真实设备帧都会被我们 `bad_crc` 拒绝。此前所有 golden/样例 CRC 都由这个错误 codec 生成，形成自洽闭环，四套 CT 一直绿；**第三方实现是第一条外部校验**，才把它揪出来。已修正并重算全部样例 CRC（标准示例 `1C80` 现被正确复现）。
+
+**边界**：两处第三方库都只当**编解码器**用（都是服务端框架），不是完整终端 SDK 会话；只覆盖各自的 JT/T 808 上行 / HJ 212 上行+应答一条链路；**其余四个族（SL651 / DL/T 376 / DL/T 645 / JT/T 1078）仍无第三方实现证据**。所以这是把「完全没有第三方实现参与」收窄为「JT/T 808 上行 + HJ 212 双向已有第三方编解码器产出被逐字节接受」，**不关闭**「需要一台真正外部终端 SDK 做完整会话」这一项。

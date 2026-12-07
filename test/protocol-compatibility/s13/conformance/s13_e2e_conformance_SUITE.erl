@@ -23,13 +23,18 @@
 %% a client, this fails -- not the codec unit tests.
 %%
 %% NOT a full third-party client session. This is primarily server-side evidence:
-%% the server honours the contract it publishes. One case (jt808_thirdparty_go)
-%% DOES bring a real public third-party implementation in: github.com/flash520/jtt808
-%% (a Go JT/T 808 library) encodes a genuine 0x0200 location report and we replay
-%% its byte-exact output through the live listener -- but that is an encoder, not a
-%% full terminal SDK running a registration->position session, and it covers JT/T
-%% 808 uplink only. The other five families have no third-party implementation
-%% evidence yet (see conformance/README.md). It also does NOT re-prove codec
+%% the server honours the contract it publishes. Two cases bring real public
+%% third-party implementations in:
+%%   * jt808_thirdparty_go -- github.com/flash520/jtt808 (Go) encodes a genuine
+%%     0x0200 location report; we replay its byte-exact output (UPLINK only).
+%%   * hj212_thirdparty_go -- github.com/flash520/hj212 (Go) encodes a genuine
+%%     CN=2011 upload AND its own decoder/CRCCheckout accepts our CN=9014 reply
+%%     (BIDIRECTIONAL). Building this evidence is also what exposed a real CRC
+%%     bug in hj212_codec (canonical Modbus vs the standard's (crc>>8)^byte), now
+%%     fixed -- see ../thirdparty/hj212-go/.
+%% Both are codecs, not a full terminal SDK session, and cover only their one
+%% protocol; the other four families have no third-party implementation evidence
+%% yet (see conformance/README.md). It also does NOT re-prove codec
 %% decode/round-trip -- that is the freshness guard's job.
 -module(s13_e2e_conformance_SUITE).
 
@@ -39,7 +44,8 @@
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("broker_core/include/broker_message.hrl").
 
-all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go].
+all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go,
+          hj212_thirdparty_go].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -130,6 +136,55 @@ jt808_thirdparty_go(Config) ->
         ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
         assert_deliver(jt808, <<"thirdparty_go">>, Dest, BodyHex),
         assert_no_reply(jt808, <<"thirdparty_go">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% The SECOND real third-party implementation case -- and this one is
+%% BIDIRECTIONAL. A public Go HJ 212 library (github.com/flash520/hj212 v0.0.6)
+%% encodes a genuine CN=2011 real-time-data upload (ST=32, A-bit set). Two things
+%% are asserted:
+%%   1. our codec + live listener accept its byte-exact frame and publish its
+%%      140-byte data segment to hj212/010000A8900016F000169DC0/2011;
+%%   2. our CN=9014 reply is byte-exact the frame the library's OWN decoder +
+%%      CRCCheckout accept (proven in ../thirdparty/hj212-go/run.sh: crc_ok=true).
+%%
+%% This case is also what exposed a real bug: our crc16 used canonical Modbus,
+%% while HJ 212-2017 appendix A uses (crc>>8)^byte. The library's frame -- and
+%% the standard's own worked example -- were rejected until we fixed
+%% hj212_codec:crc16/1 and recomputed every pinned sample CRC.
+%%
+%% Bytes pinned from the library; provenance/reproducibility in
+%% ../thirdparty/hj212-go/ (main.go encodes, run.sh diffs frame.json AND checks
+%% the reply's CRC with the third-party decoder). Scope: HJ 212 CN=2011 upload ->
+%% CN=9014 ack only.
+hj212_thirdparty_go(Config) ->
+    InboundHex = <<"232330313430514e3d32303234303130313132333034353030303b53"
+                   "543d33323b434e3d323031313b50573d3132333435363b4d4e3d3031"
+                   "303030304138393030303136463030303136394443303b466c61673d"
+                   "353b43503d26264461746154696d653d323032343031303131323330"
+                   "34353b6132313030312d4176673d32352e342c6132313030312d466c"
+                   "61673d4e2626304534300d0a">>,
+    SegmentHex = <<"514e3d32303234303130313132333034353030303b53543d33323b43"
+                   "4e3d323031313b50573d3132333435363b4d4e3d3031303030304138"
+                   "393030303136463030303136394443303b466c61673d353b43503d26"
+                   "264461746154696d653d32303234303130313132333034353b613231"
+                   "3030312d4176673d32352e342c6132313030312d466c61673d4e2626">>,
+    ReplyHex = <<"232330303837514e3d32303234303130313132333034353030303b53"
+                 "543d33323b434e3d393031343b50573d3132333435363b4d4e3d3031"
+                 "303030304138393030303136463030303136394443303b466c61673d"
+                 "343b43503d26262626393234310d0a">>,
+    Dest = <<"hj212/010000A8900016F000169DC0/2011">>,
+    {Port, _} = boot(hj212, <<"thirdparty_go">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        Got = recv(S),
+        ?assertEqual({hj212, thirdparty_go, reply, binary:decode_hex(ReplyHex)},
+                     {hj212, thirdparty_go, reply, Got}),
+        assert_deliver(hj212, <<"thirdparty_go">>, Dest, SegmentHex),
         gen_tcp:close(S)
     after
         stop_all()

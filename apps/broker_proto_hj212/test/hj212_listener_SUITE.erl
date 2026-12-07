@@ -111,17 +111,17 @@ subscribe_live(Destination) ->
 -define(MN, <<"010000A8900016F000169DC0">>).
 -define(UPLOAD, <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
                   "MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;"
-                  "a21001-Rtd=25.40,a21001-Flag=N&&101F\r\n">>).
+                  "a21001-Rtd=25.40,a21001-Flag=N&&E981\r\n">>).
 -define(NOACK, <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
                  "MN=010000A8900016F000169DC0;Flag=4;CP=&&DataTime=20240101123045;"
-                 "a21001-Rtd=25.40,a21001-Flag=N&&D05F\r\n">>).
+                 "a21001-Rtd=25.40,a21001-Flag=N&&EA41\r\n">>).
 -define(MULTI, <<"##0154QN=20240101123045123;ST=32;CN=2051;PW=123456;"
                  "MN=010000A8900016F000169DC0;Flag=6;PNUM=2;PNO=1;"
-                 "CP=&&DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N&&F5A7\r\n">>).
+                 "CP=&&DataTime=20240101123000;a21001-Avg=25.40,a21001-Flag=N&&0D80\r\n">>).
 -define(EMPTY, <<"##0087QN=20240101123045123;ST=32;CN=2011;PW=123456;"
-                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&47EA\r\n">>).
+                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&60C0\r\n">>).
 -define(RESP,  <<"##0087QN=20240101123045123;ST=32;CN=9014;PW=123456;"
-                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&9B67\r\n">>).
+                 "MN=010000A8900016F000169DC0;Flag=4;CP=&&&&B681\r\n">>).
 
 single_upload_is_published_and_answered(_) ->
     Port = start_listener(),

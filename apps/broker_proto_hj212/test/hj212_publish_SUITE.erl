@@ -68,7 +68,7 @@ create_partitions() ->
 
 -define(UPLOAD, <<"##0141QN=20240101123045123;ST=32;CN=2011;PW=123456;"
                   "MN=010000A8900016F000169DC0;Flag=5;CP=&&DataTime=20240101123045;"
-                  "a21001-Rtd=25.40,a21001-Flag=N&&101F\r\n">>).
+                  "a21001-Rtd=25.40,a21001-Flag=N&&E981\r\n">>).
 
 packet() ->
     {ok, P, <<>>} = hj212_codec:decode(?UPLOAD),

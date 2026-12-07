@@ -1,0 +1,16 @@
+gitee.com/lu_jian_wei/hj212 v0.0.8 h1:zPl5hsn0s6PdH1p7gmxbi0k0PTPJD7w/ZcOWxnGUFyg=
+gitee.com/lu_jian_wei/hj212 v0.0.8/go.mod h1:XZ8OXrj7izh6UTeexdRZB74xQHS/vLeIanob/FP/Qj4=
+github.com/flash520/hj212 v0.0.6 h1:1gkxii/gSeUn5lRbQ316OiF2+UsebZx9BMTpmcpgfh0=
+github.com/flash520/hj212 v0.0.6/go.mod h1:Rx5loFE9FjWAqJrc/MYYJDL6X3j8WTXS+EwfhfupK3s=
+github.com/funny/link v0.0.0-20190805113223-98708916287b h1:10z91K3w/nwTxulupVpdrR+8NhzyWufPbGgvy3zYscQ=
+github.com/funny/link v0.0.0-20190805113223-98708916287b/go.mod h1:ajJ48jAHusPjnL6cGCP4+f2JoOjBUttNeVas4w9NXtc=
+github.com/sirupsen/logrus v1.10.2 h1:G2SED73/qrAu6YwbdxOD6peLkCBI3z7L+ykJFTXJBBo=
+github.com/sirupsen/logrus v1.10.2/go.mod h1:SLEg8TqYulVKKfIGHldVp2K2aYz2DKSVBq4g/H5bR7Q=
+github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
+github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
+go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+golang.org/x/sys v0.13.0 h1:Af8nKPmuFypiUBjVoU9V20FiaFXOcuZI21p0ycVYYGE=
+golang.org/x/sys v0.13.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.24.0 h1:Twjiwq9dn6R1fQcyiK+wQyHWfaz/BJB+YIpzU/Cv3Xg=
+golang.org/x/sys v0.24.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=

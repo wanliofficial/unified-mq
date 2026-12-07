@@ -10,8 +10,9 @@
 %% The data area uses `key=value', `;' between projects, `,' between values of
 %% the same project, wrapped in `&&'.
 %%
-%% CRC16/IBM: init 0xFFFF, poly 0xA001, over the whole data segment; written as
-%% four uppercase hex digits (the full 16-bit register, zero padded).
+%% CRC16/IBM per HJ 212-2017 Appendix A: init 0xFFFF, poly 0xA001, the byte is
+%% XORed into the register's HIGH byte before the 8 shifts; written as four
+%% uppercase hex digits (the full 16-bit register, zero padded). See `crc16/1'.
 -module(hj212_codec).
 
 -export([crc16/1, frame_size/1, decode/1, encode/1, parse_segment/1,
@@ -38,10 +39,16 @@
 %%%_* CRC -------------------------------------------------------------------
 
 -spec crc16(binary()) -> non_neg_integer().
+%% CRC16/IBM as specified by HJ 212-2017 Appendix A: init 0xFFFF, poly 0xA001,
+%% and the incoming byte is XORed into the HIGH byte of the register
+%% (step 3 of the standard: `crc_reg = (crc_reg >> 8) ^ byte'), NOT the low byte
+%% as canonical Modbus does. This is verified against the standard's own worked
+%% example (`...CP=&&RtdInterval=30&&1C80') and three independent third-party
+%% implementations (see test/protocol-compatibility/s13/thirdparty/hj212-go).
 crc16(Bin) -> crc16(Bin, 16#FFFF).
 
 crc16(<<>>, Crc) -> Crc;
-crc16(<<B, Rest/binary>>, Crc0) -> crc16(Rest, crc_bits(Crc0 bxor B, 8)).
+crc16(<<B, Rest/binary>>, Crc0) -> crc16(Rest, crc_bits((Crc0 bsr 8) bxor B, 8)).
 
 crc_bits(Crc, 0) -> Crc;
 crc_bits(Crc, N) when Crc band 1 =:= 1 ->
