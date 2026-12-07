@@ -16,6 +16,12 @@
 #   - Python 3 for dlt645-py.
 #   - Java 17 + Maven-resolvable deps for dlt376-java (it clones a pinned
 #     commit and compiles a driver; needs network on first run).
+#   - .NET SDK (8.0 seen) for the four C# harnesses. Each clones a pinned
+#     commit and builds a driver (network on first run), or can be pointed at an
+#     existing clone via JT32960_UPSTREAM / JT905_UPSTREAM / JT809_UPSTREAM /
+#     JTACTIVE_UPSTREAM (its HEAD must equal the pin). The upstreams target
+#     net10.0 except jt32960 (netstandard2.0); run.sh retargets a private copy's
+#     build to net8.0 without editing any upstream source line.
 #   - Network / a populated module cache on first run for the Go modules.
 #
 # A SKIP means the harness's own prerequisites are missing (it exits 2); it is

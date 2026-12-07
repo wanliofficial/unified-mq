@@ -67,7 +67,9 @@
 all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt809, jt905, jt32960,
           jtactive, jt808_thirdparty_go, hj212_thirdparty_go,
           jt1078_thirdparty_go, dlt645_thirdparty_py, sl651_thirdparty_go,
-          dlt376_thirdparty_java].
+          dlt376_thirdparty_java, jt32960_thirdparty_csharp,
+          jt905_thirdparty_csharp, jt809_thirdparty_csharp,
+          jtactive_thirdparty_csharp].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -359,6 +361,116 @@ dlt376_thirdparty_java(Config) ->
         stop_all()
     end.
 
+%% GB/T 32960 vehicle LOGOUT (0x04) encoded by the real third-party C# library
+%% github.com/SmallChi/JTNewEnergy (JTNE.Protocol, MIT, pinned commit 16c058c)
+%% -- see ../thirdparty/jt32960-csharp/, whose frame.json this case replays.
+%%
+%% Boundary stated plainly: our jt32960_codec was MODELED on this library, so
+%% this is a byte-level cross-check against the reference implementation, not
+%% an independent implementation. It is still the first evidence that a
+%% non-Erlang implementation produces a frame our front end accepts, and it
+%% covers 0x04 (logout), which the golden vectors do not.
+jt32960_thirdparty_csharp(Config) ->
+    %% 2019-01-22 23:55:56 + logout serial 7, VIN "123456789".
+    InboundHex = <<"232304FE3132333435363738390000000000000000010008"
+                   "1301161737380007D9">>,
+    BodyHex = <<"1301161737380007">>,
+    Dest = <<"jt32960/123456789/04">>,
+    {Port, _} = boot(jt32960, <<"thirdparty_csharp">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(jt32960, <<"thirdparty_csharp">>, Dest, BodyHex),
+        assert_no_reply(jt32960, <<"thirdparty_csharp">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% JT/T 905 0x0200 location report encoded by the real third-party C# library
+%% github.com/SmallChi/JT905 (MIT, pinned commit 8fe20a5) -- see
+%% ../thirdparty/jt905-csharp/. The message serial 126 (0x007E) forces the
+%% 7D/7E escaping on the wire, so this also exercises the unescape path.
+%%
+%% Same honest boundary as the GB/T 32960 case: our jt905_codec was MODELED on
+%% this library, so it is a byte-level cross-check against the reference
+%% implementation, not an independent one.
+jt905_thirdparty_csharp(Config) ->
+    InboundHex = <<"7E02000023103456789012007D02"
+                   "000000010000000200BA7F0E07E4F11C003C00"
+                   "2110152110100104000000640202007D01347E">>,
+    BodyHex = <<"000000010000000200BA7F0E07E4F11C003C00"
+                "2110152110100104000000640202007D">>,
+    Dest = <<"jt905/103456789012/0200">>,
+    {Port, _} = boot(jt905, <<"thirdparty_csharp">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(jt905, <<"thirdparty_csharp">>, Dest, BodyHex),
+        assert_no_reply(jt905, <<"thirdparty_csharp">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% JT/T 809 0x1200 (UP_EXG_MSG) carrying sub-type 0x1201 (vehicle registration
+%% upload), encoded by the real third-party C# library github.com/SmallChi/JT809
+%% (MIT, pinned commit 4e3d2ce) -- see ../thirdparty/jt809-csharp/. Its
+%% EncryptKey is 0x5B5A5D5E, so the library's own escaping emits all four pairs
+%% (5A01 5A02 5E01 5E02) and this case exercises unescape + re-escape.
+%%
+%% Same honest boundary as above: our jt809_codec was MODELED on this library, so
+%% it is a byte-level cross-check against the reference implementation, not an
+%% independent one.
+jt809_thirdparty_csharp(Config) ->
+    InboundHex = <<"5B000000730000068212000133EFB8010000005A015A025E015E02D4C141"
+                   "3132333435000000000000000000000000000212010000003D3131313131"
+                   "313131313100313131313131313131310031313131313131310000000000"
+                   "0000000000000031313131314141323232323232323232323232BD7F5D">>,
+    BodyHex = <<"D4C1413132333435000000000000000000000000000212010000003D3131"
+                "313131313131313100313131313131313131310031313131313131310000"
+                "0000000000000000000031313131314141323232323232323232323232">>,
+    Dest = <<"jt809/0133EFB8/1200">>,
+    {Port, _} = boot(jt809, <<"thirdparty_csharp">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(jt809, <<"thirdparty_csharp">>, Dest, BodyHex),
+        assert_no_reply(jt809, <<"thirdparty_csharp">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% JT/T active-safety attachment second chunk (offset 5) of "alarm.xlsx",
+%% encoded by the real third-party C# library github.com/SmallChi/JTActiveSafety
+%% (MIT, pinned commit c75e065) -- see ../thirdparty/jtactive-csharp/.
+%%
+%% Same honest boundary: our jtactive_codec was MODELED on this library, so it is
+%% a byte-level cross-check against the reference implementation, not an
+%% independent one. The golden vectors only cover offset 0 and a zero-length
+%% chunk; this case pins a non-zero offset.
+jtactive_thirdparty_csharp(Config) ->
+    InboundHex = <<"30316364616C61726D2E786C737800000000000000000000000000000000"
+                   "000000000000000000000000000000000000000000000000000000050000"
+                   "0006060708090A0B">>,
+    BodyHex = <<"060708090A0B">>,
+    Dest = <<"jtactive/alarm.xlsx">>,
+    {Port, _} = boot(jtactive, <<"thirdparty_csharp">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(jtactive, <<"thirdparty_csharp">>, Dest, BodyHex),
+        assert_no_reply(jtactive, <<"thirdparty_csharp">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
 %%%_* Generic single-frame replay -------------------------------------------
 
 replay_each(Proto, Variants, Config) ->
@@ -493,6 +605,11 @@ apply_extra_env(sl651, _) -> application:set_env(broker_proto_sl651, confirm_upl
 apply_extra_env(hj212, _) -> application:set_env(broker_proto_hj212, respond_uplink, true);
 apply_extra_env(jt809, <<"time_header_2019">>) ->
     application:set_env(broker_proto_jt809, version2019, true);
+%% Reset explicitly: application env outlives a case, and a stale version2019
+%% would make a later 2011 frame lose its first 8 body bytes to a bogus time
+%% field (the 2019 header is config-explicit, the wire does not advertise it).
+apply_extra_env(jt809, _) ->
+    application:set_env(broker_proto_jt809, version2019, false);
 apply_extra_env(_, _) -> ok.
 
 start_listener(Proto, App) ->

@@ -1,0 +1,25 @@
+{
+  "library": "github.com/SmallChi/JTActiveSafety",
+  "commit": "c75e065d27426e30be804f36ec43cb2ce6f42b3c",
+  "device_to_platform": {
+    "chunk2_0x30316364": "30316364616C61726D2E786C7378000000000000000000000000000000000000000000000000000000000000000000000000000000000000000500000006060708090A0B"
+  },
+  "decoded_by_library": {
+    "golden_alarm_xlsx": {
+      "fh_flag": "30316364",
+      "file_name": "alarm.xlsx",
+      "file_name_field_bytes": 50,
+      "offset": 1,
+      "length": 5,
+      "body": "0102030405"
+    },
+    "golden_empty_bin": {
+      "fh_flag": "30316364",
+      "file_name": "empty.bin",
+      "file_name_field_bytes": 50,
+      "offset": 0,
+      "length": 0,
+      "body": ""
+    }
+  }
+}

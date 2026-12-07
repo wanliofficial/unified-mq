@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Driven by run.sh: UpstreamDir points at the pinned clone of
+       github.com/SmallChi/JTNewEnergy outside the repo tree. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>Driver</AssemblyName>
+    <RootNamespace>Driver</RootNamespace>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS0168;CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(UpstreamDir)/src/JTNE.Protocol/JTNE.Protocol.csproj" />
+  </ItemGroup>
+</Project>

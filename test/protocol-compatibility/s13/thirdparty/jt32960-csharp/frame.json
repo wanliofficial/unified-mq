@@ -1,0 +1,27 @@
+{
+  "library": "github.com/SmallChi/JTNewEnergy",
+  "commit": "16c058c89d42f124f4653328c24fc74f6d9372e5",
+  "device_to_platform": {
+    "login_0x01": "232301FE313233343536373839000000000000000001002A130116173738000131323334353637383939383736353433323130300304313233343435363739383730FD",
+    "logout_0x04": "232304FE31323334353637383900000000000000000100081301161737380007D9"
+  },
+  "decoded_by_library": {
+    "login_0x01": {
+      "vin": "123456789",
+      "msg_id": 1,
+      "ask_id": 254,
+      "encrypt_method": 1,
+      "data_unit_length": 42,
+      "pda_time": "2019-01-22 23:55:56",
+      "login_num": 1,
+      "sim": "12345678998765432100"
+    },
+    "heartbeat_0x07": {
+      "vin": "123456789",
+      "msg_id": 7,
+      "ask_id": 254,
+      "data_unit_length": 0,
+      "bodies_is_null": true
+    }
+  }
+}

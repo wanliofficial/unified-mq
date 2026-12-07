@@ -1,0 +1,37 @@
+{
+  "library": "github.com/SmallChi/JT905",
+  "commit": "8fe20a5ad02ae92dba09710801c4605214f9f464",
+  "device_to_platform": {
+    "location_0x0200": "7E02000023103456789012007D02000000010000000200BA7F0E07E4F11C003C002110152110100104000000640202007D01347E"
+  },
+  "decoded_by_library": {
+    "location_0x0200": {
+      "msg_id": 512,
+      "data_length": 35,
+      "isu": "103456789012",
+      "msg_num": 126,
+      "alarm_flag": 1,
+      "gps_time": "2021-10-15 21:10:10",
+      "lat": 12222222,
+      "lng": 132444444,
+      "speed": 60,
+      "direction": 0,
+      "status_flag": 2,
+      "mileage": 100,
+      "oil": 125
+    },
+    "golden_location_0x0200": {
+      "msg_id": 512,
+      "data_length": 39,
+      "isu": "112233445566",
+      "msg_num": 1,
+      "alarm_flag": 1,
+      "gps_time": "2021-10-15 21:10:10",
+      "lat": 12222222,
+      "lng": 132444444,
+      "speed": 60,
+      "status_flag": 2,
+      "attach_count": 3
+    }
+  }
+}

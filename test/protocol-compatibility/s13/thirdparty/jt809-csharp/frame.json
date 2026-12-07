@@ -1,0 +1,40 @@
+{
+  "library": "github.com/SmallChi/JT809",
+  "commit": "4e3d2ce2c7bcdd914bdf8754201079dfe3b6a897",
+  "device_to_platform": {
+    "exg_0x1200_0x1201": "5B000000730000068212000133EFB8010000005A015A025E015E02D4C1413132333435000000000000000000000000000212010000003D31313131313131313131003131313131313131313100313131313131313100000000000000000000000031313131314141323232323232323232323232BD7F5D"
+  },
+  "decoded_by_library": {
+    "exg_0x1200_0x1201": {
+      "msg_length": 115,
+      "msg_sn": 1666,
+      "business_type": 4608,
+      "gnss_center_id": 20180920,
+      "version": "1.0.0",
+      "encrypt_flag": "None",
+      "encrypt_key": 1532648798,
+      "vehicle_no": "粤A12345",
+      "vehicle_color": "黄色",
+      "sub_business_type": "1201",
+      "data_length": 61,
+      "platform_id": "1111111111",
+      "producer_id": "1111111111",
+      "terminal_id": "11111AA",
+      "terminal_model_type": "11111111",
+      "terminal_sim_code": "222222222222"
+    },
+    "golden_login_0x1001": {
+      "msg_length": 72,
+      "msg_sn": 133,
+      "business_type": 4097,
+      "gnss_center_id": 20180920,
+      "version": "1.0.0",
+      "encrypt_flag": "None",
+      "encrypt_key": 9999,
+      "user_id": 20180920,
+      "password": "20180920",
+      "down_link_ip": "127.0.0.1",
+      "down_link_port": 809
+    }
+  }
+}
