@@ -2427,7 +2427,7 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 - **不做字节级重组**：`PNUM/PNO` 仅进 meta，broker 内不重排，排序在平台侧。
 - **坏帧与伪 `##` 不可区分**：坏帧丢弃后从下一 `##` 重扫。
 - **规范示例 CRC 有勘误**：以算法自洽向量为准。
-- **未做外部第三方客户端证据**：参考仓库为 Java/Jackson 实现，非可直连的终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+- **第三方实现证据（2026-12-07）**：真实公开 Go 库 `github.com/flash520/hj212` v0.0.6 参与取证（`test/protocol-compatibility/s13/thirdparty/hj212-go/`）——它编码的真实 `CN=2011` 上行帧被我方 codec + 真实监听器逐字节接受，且它自己的解码器/`CRCCheckout` 校验我方 `CN=9014` 应答 `crc_ok=true`（**双向**）；正是这条证据暴露并促成了 `hj212_codec:crc16/1` 的 CRC 修正（见 §4.28.1）。它仍是**编解码器**而非完整第三方终端 SDK 会话（不覆盖完整「上电→登录→上报→确认→重连」流程）。
 
 ### 4.28.6 证据路径
 
@@ -2480,7 +2480,7 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 - **不做协议确认**：这是与 SL651（EOT/ACK）、HJ 212（CN=9014）的关键差异。
 - **坏帧与伪 `68` 不可区分**：坏帧丢弃后从下一 `68` 重扫。
 - **长度域解释**以 `go3761` 源码与真实样例为准；遇终端变体需以实际抓包复核。
-- **未做外部第三方客户端证据**：参考仓库为 Go/Netty 实现，非可直连的终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+- **第三方实现证据（2026-12-07，独立、双向）**：`test/protocol-compatibility/s13/thirdparty/dlt376-java/` 引入真实公开 Java 库 `github.com/turtlerrrrr/protocol376.1`（钉死提交 `fab6207f`，Maven 工程、**无 LICENSE 文件**，故按提交号 clone 编译驱动、不 vendor/不重分发；父 POM 未发布、用 `javac` + Maven Central 依赖编译未改源码）。该库 (a) 用它自己的 `encode` 造出真实终端→主站多 AFN 帧（Confirm/Deny（AFN 0）、login/logout（AFN 2）、terminalTime（AFN 12）），五帧全部被 `dlt376_codec` + 真实监听器逐字节接受、`encode/1` 逐字节回环、发布到 `dlt376/341278562C`（`s13_e2e_conformance_SUITE:dlt376_thirdparty_java` 回放 Confirm 帧进回归门禁）；(b) 用它自己的 `decode` 把 AFN 0/2 的简单帧解回来，command/地址与我们对同一线上字节的解码一致。它是**独立**于 `go3761`（我们 codec 的建模参考）的另一实现。注意库按**低字节在前**渲染 A1/A2（逻辑地址 `12345678` → 线上 `34 12 78 56`），我们的前端发布**原始地址字节**（`dlt376/341278562C`），两边在线上字节层一致。仍是帧编解码器而非完整第三方终端 SDK 会话；`terminalTime` 的库内解码不完整已如实记录。
 
 ### 4.29.6 证据路径
 

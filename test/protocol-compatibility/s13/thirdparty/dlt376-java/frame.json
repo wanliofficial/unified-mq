@@ -1,0 +1,37 @@
+{
+  "codec": "com.sx.frontend.protocal376_1",
+  "decoded": {
+    "Confirm": {
+      "command": "Confirm",
+      "result": 3,
+      "terminal_address": "12345678"
+    },
+    "Deny": {
+      "command": "Deny",
+      "result": 3,
+      "terminal_address": "12345678"
+    },
+    "login": {
+      "command": "login",
+      "result": 3,
+      "terminal_address": "12345678"
+    },
+    "logout": {
+      "command": "logout",
+      "result": 3,
+      "terminal_address": "12345678"
+    },
+    "terminalTime": {
+      "error": "BufferUnderflowException"
+    }
+  },
+  "encoded": {
+    "Confirm": "68330033006840341278562C006100000100E216",
+    "Deny": "68330033006840341278562C006100000200E316",
+    "login": "68330033006849341278562C026100000100ED16",
+    "logout": "68330033006849341278562C026100000200EE16",
+    "terminalTime": "6833003300684B341278562C0C6100000200FA16"
+  },
+  "library": "github.com/turtlerrrrr/protocol376.1",
+  "pin": "fab6207f77f5fe07cc66f049b414251498a36a3b"
+}

@@ -23,7 +23,7 @@
 %% a client, this fails -- not the codec unit tests.
 %%
 %% NOT a full third-party client session. This is primarily server-side evidence:
-%% the server honours the contract it publishes. Five cases bring real public
+%% the server honours the contract it publishes. Six cases bring real public
 %% third-party implementations in:
 %%   * jt808_thirdparty_go -- github.com/flash520/jtt808 (Go) encodes a genuine
 %%     0x0200 location report; we replay its byte-exact output (UPLINK only).
@@ -43,9 +43,14 @@
 %%     terminal->central timing report (0x31) our codec+listener accept, AND
 %%     parses our golden uplink frame agreeing on station/function/body
 %%     (BIDIRECTIONAL). See ../thirdparty/sl651-go/.
-%% All five are codecs, not a full terminal SDK session, and each covers only
-%% its one protocol; the remaining family (DL/T 376.1) has no third-party
-%% implementation evidence yet (see conformance/README.md).
+%%   * dlt376_thirdparty_java -- github.com/turtlerrrrr/protocol376.1 (Java)
+%%     builds genuine terminal->master frames for several AFNs (Confirm/Deny/
+%%     login/logout/terminalTime) our codec+listener accept, AND decodes the
+%%     simple ones back agreeing on the wire bytes (BIDIRECTIONAL). See
+%%     ../thirdparty/dlt376-java/.
+%% All six are codecs, not a full terminal SDK session, and each covers only
+%% its one protocol. Together they cover all six non-serial families with
+%% real third-party implementation evidence (see conformance/README.md).
 %% It also does NOT re-prove codec decode/round-trip -- that is the freshness
 %% guard's job.
 -module(s13_e2e_conformance_SUITE).
@@ -58,7 +63,7 @@
 
 all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go,
           hj212_thirdparty_go, jt1078_thirdparty_go, dlt645_thirdparty_py,
-          sl651_thirdparty_go].
+          sl651_thirdparty_go, dlt376_thirdparty_java].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -292,6 +297,34 @@ sl651_thirdparty_go(Config) ->
         ok = subscribe(Dest),
         ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
         assert_deliver(sl651, <<"thirdparty_go">>, Dest, BodyHex),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% The SIXTH real third-party implementation case: DL/T 376.1. A real, public
+%% Java library (github.com/turtlerrrrr/protocol376.1, pinned fab6207f) builds
+%% genuine terminal->master frames for several AFNs; this case replays one: a
+%% 20-byte Confirm (AFN=0) frame whose 6-byte user data our dlt376_codec + real
+%% listener accept and publish to dlt376/341278562C. The same library also
+%% decodes Confirm/Deny/login/logout back and reports the same wire bytes (see
+%% ../thirdparty/dlt376-java/), so interop is bidirectional.
+%%
+%% Honest boundary: the library renders the A1/A2 address low-byte-first, so its
+%% logical terminalAddress "12345678" appears on the wire as 34 12 78 56 (plus
+%% A3=2C). Our front-end publishes the RAW address bytes (dlt376/341278562C);
+%% both agree at the byte level. Scope: DL/T 376.1 ingest-only, no reply.
+dlt376_thirdparty_java(Config) ->
+    InboundHex = <<"68330033006840341278562C006100000100E216">>,
+    BodyHex = <<"006100000100">>,
+    Dest = <<"dlt376/341278562C">>,
+    {Port, _} = boot(dlt376, <<"thirdparty_java">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(dlt376, <<"thirdparty_java">>, Dest, BodyHex),
+        assert_no_reply(dlt376, <<"thirdparty_java">>, S),
         gen_tcp:close(S)
     after
         stop_all()
