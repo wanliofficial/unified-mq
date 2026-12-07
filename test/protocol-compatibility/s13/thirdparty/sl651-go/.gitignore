@@ -1,0 +1,3 @@
+# The upstream checkout lives outside the repo tree (see run.sh CACHE path);
+# nothing generated here needs ignoring beyond stray caches.
+__pycache__/

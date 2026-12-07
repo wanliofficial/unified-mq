@@ -23,7 +23,7 @@
 %% a client, this fails -- not the codec unit tests.
 %%
 %% NOT a full third-party client session. This is primarily server-side evidence:
-%% the server honours the contract it publishes. Four cases bring real public
+%% the server honours the contract it publishes. Five cases bring real public
 %% third-party implementations in:
 %%   * jt808_thirdparty_go -- github.com/flash520/jtt808 (Go) encodes a genuine
 %%     0x0200 location report; we replay its byte-exact output (UPLINK only).
@@ -39,9 +39,13 @@
 %%     METER-SIDE response (0x91, "read data" answer) -- the CORRECT direction
 %%     for a master/slave meter family our collecting front end RECEIVES; it also
 %%     reproduces our golden frame and independently decodes it (UPLINK only).
-%% All four are codecs, not a full terminal SDK session, and each covers only
-%% its one protocol; the other two families (SL651 / DL/T 376.1) have no
-%% third-party implementation evidence yet (see conformance/README.md).
+%%   * sl651_thirdparty_go -- github.com/comger/sl651 (Go) builds a genuine
+%%     terminal->central timing report (0x31) our codec+listener accept, AND
+%%     parses our golden uplink frame agreeing on station/function/body
+%%     (BIDIRECTIONAL). See ../thirdparty/sl651-go/.
+%% All five are codecs, not a full terminal SDK session, and each covers only
+%% its one protocol; the remaining family (DL/T 376.1) has no third-party
+%% implementation evidence yet (see conformance/README.md).
 %% It also does NOT re-prove codec decode/round-trip -- that is the freshness
 %% guard's job.
 -module(s13_e2e_conformance_SUITE).
@@ -53,7 +57,8 @@
 -include_lib("broker_core/include/broker_message.hrl").
 
 all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go,
-          hj212_thirdparty_go, jt1078_thirdparty_go, dlt645_thirdparty_py].
+          hj212_thirdparty_go, jt1078_thirdparty_go, dlt645_thirdparty_py,
+          sl651_thirdparty_go].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -255,6 +260,38 @@ dlt645_thirdparty_py(Config) ->
         ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
         assert_deliver(dlt645, <<"thirdparty_py">>, Dest, PayloadHex),
         assert_no_reply(dlt645, <<"thirdparty_py">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
+
+%% The FIFTH real third-party implementation case: SL651-2014. A real, public
+%% Go codec (github.com/comger/sl651, codec in its internal/sl651 package) builds
+%% a genuine terminal->central timing report (function 0x31) whose wire bytes our
+%% sl651_codec + real listener accept. The same library ALSO parses our committed
+%% golden uplink frame and agrees on station/function/body (see
+%% ../thirdparty/sl651-go/), so interop is shown in both directions.
+%%
+%% The library stamps the real send-time and a random serial into the opaque
+%% body, so its output is NOT byte-reproducible run to run; run.sh therefore
+%% diffs deterministic structural fields + the golden decode, and this case pins
+%% ONE captured library-built sample. Our codec treats the body as opaque and
+%% publishes it verbatim, so the assertion is exact for the pinned sample.
+%% Scope: SL651-2014 terminal->central timing report (0x31) uplink only.
+sl651_thirdparty_go(Config) ->
+    %% One captured comger/sl651 BuildMessage("3031323334", 0x31, ...) output;
+    %% body is the 34 opaque bytes the library produced.
+    InboundHex = <<"7e7e013031323334a0003100220234e3261207161628f1f1"
+                   "303132333450f0f02612071616221900012239210000025203b53f">>,
+    BodyHex = <<"34E3261207161628F1F1303132333450F0F0"
+                "26120716162219000122392100000252">>,
+    Dest = <<"sl651/3031323334/31">>,
+    {Port, _} = boot(sl651, <<"thirdparty_go">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(sl651, <<"thirdparty_go">>, Dest, BodyHex),
         gen_tcp:close(S)
     after
         stop_all()

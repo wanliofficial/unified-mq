@@ -2373,7 +2373,7 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 - **不做业务解析**：元素字典、告警、单位换算在平台侧；`payload` 是原始正文。
 - **M3 重组是单连接内状态**：跨连接/跨节点不共享。
 - **坏帧与伪起始符不可区分**：坏帧丢弃后从下一起始符重扫。
-- **未做外部第三方客户端证据**：参考仓库为 Java/Netty 实现，非可直连的终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+- **第三方实现证据（2026-12-07，双向互认）**：`test/protocol-compatibility/s13/thirdparty/sl651-go/` 引入真实公开 Go 库 `github.com/comger/sl651`（钉死提交 `a20a6ae8`，编解码在其 `internal/sl651` 包，README 声明 MIT 但**无 LICENSE 文件**，故按提交号 clone 驱动、不 vendor/不重分发）。该库 (a) 用它自己的 `Parse` 解我们已提交的 golden `timing_etx` 上行帧，station/function/body 与我们 `sl651_codec` 完全一致（`3031323334`/`0x32`/`010203`）；(b) 用它自己的 `BuildMessage` 造一条真实终端→中心 `0x31` 定时报帧，被 `sl651_codec` + 真实监听器逐字节接受、发布到 `sl651/3031323334/31`（`s13_e2e_conformance_SUITE:sl651_thirdparty_go` 进回归门禁）。因库把真实时刻 + 随机流水号写进不透明 body，逐字节输出每次不同，`run.sh` 只 diff 确定性字段 + 固定 golden 解码，CT 钉一份抓取样本。仍是帧编解码器而非完整第三方终端 SDK 会话，只覆盖上行报方向；不替换仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
 
 ### 4.27.6 证据路径
 

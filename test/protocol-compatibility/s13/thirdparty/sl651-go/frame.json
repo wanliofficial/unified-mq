@@ -1,0 +1,16 @@
+{
+  "built_structure": {
+    "body_len_field": 34,
+    "frame_len_bytes": 51,
+    "function_code": "31",
+    "station_id": "3031323334"
+  },
+  "codec": "sl651-platform/internal/sl651",
+  "golden_hex": "7E7E013031323334000032000302010203032C7A",
+  "golden_parse": {
+    "function_code": "32",
+    "payload_hex": "010203",
+    "station_id": "3031323334"
+  },
+  "library": "github.com/comger/sl651"
+}
