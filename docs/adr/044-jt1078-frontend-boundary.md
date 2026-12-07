@@ -97,6 +97,6 @@ JT/T 1078《道路运输车辆卫星定位系统车载视频通信协议》是 J
   - 分帧靠 `jt1078_frame` 的「魔法字 + 长度字」，坏包头（未知 DataType / 不可信长度）丢弃一字节后重扫，无法区分「坏帧」与「噪声里的伪 `30 31 63 64`」。
   - 聚合以 `{sim, channel, pt}` 为键；若终端在同一通道对同一 PT 交错发多帧而未置位边界标志，理论上会跨帧拼接（按协议 M 位与分包标记应正确置位）。
   - 仅支持 JT/T 1078-2016 的 `SimBytes=6` 与粤标的 `SimBytes=10` 两种 SIM 长度；其它厂商变体需以实际抓包复核。
-  - 未做外部第三方客户端证据：参考仓库为 Java/Go 服务端实现，非可直连的车载终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+  - 未做外部第三方客户端证据：参考仓库为 Java/Go 服务端实现，非可直连的车载终端模拟；证据为仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。（**更新 2026-12-07**：已补 `test/protocol-compatibility/s13/thirdparty/jt1078-go/`——真实公开 Go 库 `github.com/cuteLittleDevil/go-jt808/protocol/jt1078`（作者独立于 JT/T 808 那份）编码的一条真实 G.711A 音频帧被我方 `jt1078_codec` + 真实监听器逐字节接受、发布 8 字节媒体体到 `jt1078/013912345678/01`、并进了回归门禁 `s13_e2e_conformance_SUITE:jt1078_thirdparty_go`；仍是**编码器**而非完整车载终端 SDK 会话，见该目录 README。）
 - **可观测**：分帧错误、聚合错误、发布失败均经 `logger` 告警；指标沿用内核既有口径（ADR-016），本前端不新增外部依赖。
 - **验收证据**：`apps/broker_proto_jt1078/test/` 六个套件（app / codec / frame / aggregate / publish / listener，共 39 例）覆盖出厂零 socket、逐字节媒体头（视频/音频/透传/SIM=10）、`30 31 63 64` 重同步/粘包/拆包/坏头、按 `{sim,channel,pt}` 帧聚合与上限截断、真实 WAL 发布、真实 TCP 收流落地与半帧关闭 flush。变异自检：视频长度偏移、魔法字校验、帧边界谓词、上限截断阈值、sim-hex 大小写五处改动均使测试变红（sim-hex 为补齐大小写覆盖新增向量后变红）。
