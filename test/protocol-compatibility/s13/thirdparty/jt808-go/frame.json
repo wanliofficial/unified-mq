@@ -1,0 +1,11 @@
+{
+  "body_hex": "00000000000000000254fa0006ebe74000640258005a261207163000",
+  "body_len_bytes": 28,
+  "dst_expect": "jt808/013912345678/0200",
+  "inbound_hex": "7e0200001c013912345678000100000000000000000254fa0006ebe74000640258005a261207163000b87e",
+  "inbound_len_bytes": 43,
+  "library": "github.com/flash520/jtt808",
+  "msg_id": 512,
+  "phone_bcd_hex": "013912345678",
+  "version": "v0.0.1"
+}

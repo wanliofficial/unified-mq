@@ -22,10 +22,15 @@
 %% If the shipped codecs/listeners drift from what golden_vectors.json promises
 %% a client, this fails -- not the codec unit tests.
 %%
-%% NOT a third-party client. This is server-side evidence: the server honours
-%% the contract it publishes. As of this suite no external Java/Go client has
-%% run against these front-ends (see conformance/README.md). It also does NOT
-%% re-prove codec decode/round-trip -- that is the freshness guard's job.
+%% NOT a full third-party client session. This is primarily server-side evidence:
+%% the server honours the contract it publishes. One case (jt808_thirdparty_go)
+%% DOES bring a real public third-party implementation in: github.com/flash520/jtt808
+%% (a Go JT/T 808 library) encodes a genuine 0x0200 location report and we replay
+%% its byte-exact output through the live listener -- but that is an encoder, not a
+%% full terminal SDK running a registration->position session, and it covers JT/T
+%% 808 uplink only. The other five families have no third-party implementation
+%% evidence yet (see conformance/README.md). It also does NOT re-prove codec
+%% decode/round-trip -- that is the freshness guard's job.
 -module(s13_e2e_conformance_SUITE).
 
 -compile([export_all, nowarn_export_all]).
@@ -34,7 +39,7 @@
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("broker_core/include/broker_message.hrl").
 
-all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078].
+all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -95,6 +100,40 @@ jt808(Config) ->
 %% socket closes, so send then close then expect exactly one publish.
 jt1078(Config) ->
     replay_each(jt1078, [<<"video_p">>, <<"audio">>, <<"transparent">>], Config).
+
+%% The ONE case where a real THIRD-PARTY implementation participates. A public
+%% Go JT/T 808 library (github.com/flash520/jtt808 v0.0.1) encodes a genuine
+%% 0x0200 location report -- exactly the uplink a real vehicle terminal sends.
+%% We replay its byte-exact output through the real listener and assert the
+%% published body equals the library's 28-byte 0x0200 body byte-for-byte.
+%%
+%% The bytes below are pinned from that library; provenance + reproducibility
+%% live in ../thirdparty/jt808-go/ (main.go encodes them, run.sh diffs the
+%% committed frame.json). Pinning them here (rather than reading a file) keeps
+%% the suite hermetic: no Go, no network, no path juggling at CT time -- yet the
+%% third-party frame is now a regression guard, because if our codec/publish path
+%% ever stops accepting it, rebar3 ct goes red.
+%%
+%% Scope is honest: this is JT/T 808 UPLINK only. The other five families remain
+%% first-party-only evidence (see conformance/README.md).
+jt808_thirdparty_go(Config) ->
+    InboundHex = <<"7e0200001c0139123456780001000000000000"
+                   "00000254fa0006ebe74000640258005a26120716"
+                   "3000b87e">>,
+    BodyHex = <<"00000000000000000254fa0006ebe740006402"
+                "58005a261207163000">>,
+    Dest = <<"jt808/013912345678/0200">>,
+    {Port, _} = boot(jt808, <<"thirdparty_go">>, Config),
+    try
+        S = connect(Port),
+        ok = subscribe(Dest),
+        ok = gen_tcp:send(S, binary:decode_hex(InboundHex)),
+        assert_deliver(jt808, <<"thirdparty_go">>, Dest, BodyHex),
+        assert_no_reply(jt808, <<"thirdparty_go">>, S),
+        gen_tcp:close(S)
+    after
+        stop_all()
+    end.
 
 %%%_* Generic single-frame replay -------------------------------------------
 
