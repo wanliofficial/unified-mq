@@ -1,19 +1,19 @@
-%% @doc Multi-front-end integration: the six S13 front ends on ONE kernel.
+%% @doc Multi-front-end integration: the industry front ends on ONE kernel.
 %%
 %% Every listener suite -- and s13_e2e_conformance_SUITE -- boots exactly ONE
-%% front end. But the six share one kernel and one publish seam
+%% front end. But they share one kernel and one publish seam
 %% (broker_event:apply_policy/2 -> broker_router -> broker_queue ->
 %% broker_subscription:dispatch/2), and the two replying families (SL651, HJ 212)
-%% write replies back onto the client socket. Nothing verified that the six apps
+%% write replies back onto the client socket. Nothing verified that all of them
 %% coexist on a single broker, route independently, and -- under real
 %% concurrency -- route each reply back to the socket that earned it.
 %%
 %% This suite closes that. It boots the named front ends against one shared kernel
 %% and drives them concurrently:
 %%
-%%   1. six_front_ends_coexist_on_one_kernel -- one client per front end, each
+%%   1. all_front_ends_coexist_on_one_kernel -- one client per front end, each
 %%      sends a golden single-frame vector; a frame lands on each front end's
-%%      exact `destination` (six distinct namespaces, no cross-talk), and the two
+%%      exact `destination` (distinct namespaces, no cross-talk), and the two
 %%      replying front ends send their exact golden reply.
 %%   2. reply_isolation_under_concurrency -- THREE concurrent clients per
 %%      replying front end, each with a DISTINCT identifier (HJ 212 QN / SL651
@@ -31,7 +31,7 @@
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("broker_core/include/broker_message.hrl").
 
-all() -> [six_front_ends_coexist_on_one_kernel, reply_isolation_under_concurrency].
+all() -> [all_front_ends_coexist_on_one_kernel, reply_isolation_under_concurrency].
 
 init_per_suite(Config) ->
     lists:foreach(fun(A) -> _ = application:load(A) end, apps()),
@@ -46,9 +46,12 @@ apps() ->
     [broker_storage, broker_router, broker_queue, broker_subscription,
      broker_retain, broker_event, broker_security,
      broker_proto_sl651, broker_proto_hj212, broker_proto_dlt376,
-     broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078].
+     broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078,
+     broker_proto_jt809, broker_proto_jt905, broker_proto_jt32960,
+     broker_proto_jtactive].
 
-protos() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078].
+protos() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt809, jt905,
+             jt32960, jtactive].
 
 replying() -> [sl651, hj212].
 
@@ -57,7 +60,11 @@ app_for(hj212)  -> broker_proto_hj212;
 app_for(dlt376) -> broker_proto_dlt376;
 app_for(dlt645) -> broker_proto_dlt645;
 app_for(jt808)  -> broker_proto_jt808;
-app_for(jt1078) -> broker_proto_jt1078.
+app_for(jt1078) -> broker_proto_jt1078;
+app_for(jt809)  -> broker_proto_jt809;
+app_for(jt905)  -> broker_proto_jt905;
+app_for(jt32960) -> broker_proto_jt32960;
+app_for(jtactive) -> broker_proto_jtactive.
 
 %% One golden single-frame vector per front end (avoids multi-frame vectors).
 single_variant(sl651)  -> <<"timing_etx">>;
@@ -65,11 +72,15 @@ single_variant(hj212)  -> <<"upload_cn2011_flag5">>;
 single_variant(dlt376) -> <<"synth_l8">>;
 single_variant(dlt645) -> <<"read_data">>;
 single_variant(jt808)  -> <<"loc_2013">>;
-single_variant(jt1078) -> <<"video_p">>.
+single_variant(jt1078) -> <<"video_p">>;
+single_variant(jt809)  -> <<"login_2011">>;
+single_variant(jt905)  -> <<"location_0200">>;
+single_variant(jt32960) -> <<"heartbeat_07">>;
+single_variant(jtactive) -> <<"attachment_alarm_xlsx">>.
 
-%%%_* Test 1: six front ends coexist on one kernel ---------------------------
+%%%_* Test 1: all front ends coexist on one kernel ---------------------------
 
-six_front_ends_coexist_on_one_kernel(Config) ->
+all_front_ends_coexist_on_one_kernel(Config) ->
     Ports = boot(protos(), Config),
     Sock = maps:from_list([{Proto, connect(Port)} || {Proto, Port} <- Ports]),
     try
@@ -92,7 +103,7 @@ six_front_ends_coexist_on_one_kernel(Config) ->
                                       ?assertEqual(Expected, recv(maps:get(Proto, Sock)))
                               end
                           end, replying()),
-        %% Six distinct namespaces, six publishes, no cross-talk.
+        %% Ten distinct namespaces, ten publishes, no cross-talk.
         drain_destinations([dest(variant(Proto)) || Proto <- protos()], length(protos())),
         maps:foreach(fun(_P, S) -> close_quiet(S) end, Sock)
     after
@@ -207,6 +218,8 @@ stop_all() ->
     lists:foreach(fun(A) -> _ = application:stop(A) end,
                   [broker_proto_sl651, broker_proto_hj212, broker_proto_dlt376,
                    broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078,
+                   broker_proto_jt809, broker_proto_jt905, broker_proto_jt32960,
+                   broker_proto_jtactive,
                    broker_subscription, broker_event, broker_security,
                    broker_retain, broker_queue, broker_router, broker_storage]),
     ok.

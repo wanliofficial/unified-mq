@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # S13 third-party conformance scaffold: regenerate the server-side golden
-# vectors for all six industry-protocol front-ends.
+# vectors for the industry-protocol front-ends (the six S13 families plus the
+# four P6-P9 additions: JT/T 809, JT/T 905, GB/T 32960, JTActiveSafety
+# attachment).
 #
 # Produces results/golden_vectors.json: for each protocol, the canonical inbound
 # wire sample (verbatim from that protocol's codec_SUITE), the parse map the

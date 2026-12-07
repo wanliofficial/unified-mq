@@ -1,11 +1,16 @@
 %% @doc S13 third-party conformance scaffold: pin the SERVER-side wire contract
-%% for all six industry-protocol front-ends as golden vectors.
+%% for the industry-protocol front-ends as golden vectors.
 %%
 %% Why this exists. S13 ships six front-ends (SL651, HJ 212, DL/T 376, DL/T 645,
 %% JT/T 808, JT/T 1078) but has NO third-party client evidence -- no real
 %% Java/Go reference terminal or SDK has been run against them. That gap is
 %% declared honestly in the ADRs and reports; it is not closed here, because
 %% closing it requires an external client this environment does not have.
+%%
+%% The P6-P9 additions (JT/T 809, JT/T 905, GB/T 32960 / JTNewEnergy, and the
+%% JTActiveSafety attachment layout) are pinned the same way. They, too, are
+%% ingest-only (no platform reply) and have NO third-party client evidence --
+%% only their own codec_SUITE vectors cross-checked against the C# reference.
 %%
 %% What this harness does instead: it captures the contract a conformant client
 %% MUST interoperate with, produced entirely from the shipped codecs -- the same
@@ -63,7 +68,8 @@ beam_dir() ->
 run(Opts) ->
     OutDir = maps:get(out_dir, Opts),
     ok = filelib:ensure_dir(filename:join(OutDir, "x")),
-    Protocols = [sl651(), hj212(), dlt376(), dlt645(), jt808(), jt1078()],
+    Protocols = [sl651(), hj212(), dlt376(), dlt645(), jt808(), jt1078(),
+                 jt809(), jt905(), jt32960(), jtactive()],
     Vectors = vectors(Protocols),
     File = filename:join(OutDir, "golden_vectors.json"),
     ok = file:write_file(File, json(vectors_doc(Vectors))),
@@ -91,7 +97,8 @@ vectors(Protocols) ->
 %% The full vector set, for the CT freshness guard to re-derive and diff
 %% against the committed results/golden_vectors.json.
 vectors() ->
-    vectors([sl651(), hj212(), dlt376(), dlt645(), jt808(), jt1078()]).
+    vectors([sl651(), hj212(), dlt376(), dlt645(), jt808(), jt1078(),
+             jt809(), jt905(), jt32960(), jtactive()]).
 
 %% The exact bytes run/1 writes to golden_vectors.json, so the CT freshness
 %% guard can diff the committed artifact against a freshly generated copy in
@@ -123,7 +130,9 @@ vector(Proto, VName, Spec) ->
 %% The published payload is a pure projection of `decoded': exactly the field
 %% the matching *_publish module copies into #broker_message.payload (see
 %% sl651_publish: payload = body; hj212_publish: segment; dlt376_publish:
-%% user_data; dlt645_publish: data; jt808_publish: body; jt1078_publish: body).
+%% user_data; dlt645_publish: data; jt808_publish: body; jt1078_publish: body;
+%% jt809/jt905/jt32960/jtactive_publish: body).
+%%
 %% It is null where no message is published for this vector alone: an M3
 %% fragment (reassembly incomplete) and an individual JT/T 808 split piece
 %% (only the reassembled pair publishes, which the e2e suite checks directly).
@@ -138,6 +147,10 @@ payload_hex(jt808, _VName, {ok, P}) ->
         false -> hex(maps:get(body, P))
     end;
 payload_hex(jt1078, _VName, {ok, P}) -> hex(maps:get(body, P, <<>>));
+payload_hex(jt809, _VName, {ok, P}) -> hex(maps:get(body, P));
+payload_hex(jt905, _VName, {ok, P}) -> hex(maps:get(body, P));
+payload_hex(jt32960, _VName, {ok, P}) -> hex(maps:get(body, P));
+payload_hex(jtactive, _VName, {ok, P}) -> hex(maps:get(body, P));
 payload_hex(_Proto, _VName, _Decoded) -> null.
 
 %%%_* Protocols (each returns {Name, [VariantName => Spec]}) -----------------
@@ -319,6 +332,111 @@ jt1078() ->
          destination => fun({ok, P}) -> jt1078_publish:destination(blob(P)); (_) -> null end,
          reply => fun(_) -> <<>> end}}]}.
 
+%% JT/T 809 (P6): ingest-only platform-to-platform. The 72-byte login is the
+%% C# reference `JT809_0x1001PackageTest' vector; the 34-byte 2019 frame pins
+%% the 8-byte time field (config-explicit, since the wire does not advertise the
+%% revision). Both re-encode byte-for-byte through jt809_codec:encode/1.
+jt809() ->
+    {jt809,
+     [{<<"login_2011">>,
+       #{sample =>
+         h(<<"5B000000480000008510010133EFB8010000000000270F"
+             "0133EFB832303138303932303132372E302E302E31"
+             "00000000000000000000000000000000000000000000000329"
+             "6A915D">>),
+         source => <<"jt809_codec_SUITE ?login2011 (C# reference 0x1001, 72-byte frame)">>,
+         decode => fun jt809_decode/1, reencode => fun jt809_reencode/1,
+         destination => fun jt809_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"JT/T 809 is ingest-only; the 0x1001/0x1002 login "
+                         "handshake is platform business (ADR-045)">>}},
+      {<<"time_header_2019">>,
+       #{sample =>
+         h(<<"5B00000022000000071005010203040100000000000000"
+             "202401011200000017045D">>),
+         source => <<"jt809_codec_SUITE ?decodes_2019_time_header (8-byte time, version2019)">>,
+         decode => fun jt809_decode_2019/1, reencode => fun jt809_reencode/1,
+         destination => fun jt809_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"the 2019 header is config-explicit: the wire does not "
+                         "advertise the revision, so version2019 => true is required">>}}]}.
+
+%% JT/T 905 (P7): ingest-only. 6-byte BCD ISU, 7E-delimited, XOR checksum.
+%% `location_0200` re-encodes byte-for-byte; `escaping_0700` pins the 7D/7E
+%% escaping on a body that contains both delimiters.
+jt905() ->
+    {jt905,
+     [{<<"location_0200">>,
+       #{sample =>
+         h(<<"7E020000271122334455660001"
+             "000000010000000200BA7F0E07E4F11C003C00"
+             "2110152110100104000004B00202006F0302006F"
+             "1C7E">>),
+         source => <<"jt905_codec_SUITE ?location (C# reference 0x0200, 43-byte frame)">>,
+         decode => fun jt905_decode/1, reencode => fun jt905_reencode/1,
+         destination => fun jt905_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"JT/T 905 is ingest-only (ADR-046)">>}},
+      {<<"escaping_0700">>,
+       #{sample => h(<<"7E0700000511223344556600097D027D01007D027D017C7E">>),
+         source => <<"jt905_codec_SUITE ?encode_roundtrips_with_escaping (0x0700)">>,
+         decode => fun jt905_decode/1, reencode => fun jt905_reencode/1,
+         destination => fun jt905_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"body contains 7E/7D, so the whole frame is escaped">>}}]}.
+
+%% GB/T 32960 (P8): `##` magic, 17-byte VIN, BCC over [2..len-2]. Both the
+%% 25-byte zero-body heartbeat (0x07) and the 67-byte login (0x01, 42-byte data
+%% unit) re-encode byte-for-byte.
+jt32960() ->
+    {jt32960,
+     [{<<"heartbeat_07">>,
+       #{sample => h(<<"232307FE3132333435363738390000000000000000010000C9">>),
+         source => <<"jt32960_codec_SUITE ?heartbeat (C# reference 0x07, 25-byte frame)">>,
+         decode => fun jt32960_decode/1, reencode => fun jt32960_reencode/1,
+         destination => fun jt32960_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"GB/T 32960 is ingest-only (ADR-047); only "
+                         "EncryptMethod=0x01 is landed">>}},
+      {<<"login_01">>,
+       #{sample =>
+         h(<<"232301FE313233343536373839000000000000000001002A"
+             "130116173738000131323334353637383939383736353433323130300304"
+             "313233343435363739383730FD">>),
+         source => <<"jt32960_codec_SUITE ?login (0x01, 42-byte data unit)">>,
+         decode => fun jt32960_decode/1, reencode => fun jt32960_reencode/1,
+         destination => fun jt32960_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"VIN is NUL-padded on the wire; destination uses the trimmed VIN">>}}]}.
+
+%% JTActiveSafety attachment (P9): `30 31 63 64` + 50-byte NUL-padded file name
+%% + offset(4 BE) + length(4 BE) + body. `attachment_alarm_xlsx` is the C#
+%% reference vector; `attachment_empty_bin` pins a zero-length chunk (62-byte
+%% frame) so the header-only boundary is covered.
+jtactive() ->
+    {jtactive,
+     [{<<"attachment_alarm_xlsx">>,
+       #{sample =>
+         h(<<"30316364616C61726D2E786C737800000000000000000000000000000000000000"
+             "00000000000000000000000000000000000000000000000001000000050102030405">>),
+         source => <<"jtactive_codec_SUITE ?reference (C# reference, 67-byte frame)">>,
+         decode => fun jtactive_decode/1, reencode => fun jtactive_reencode/1,
+         destination => fun jtactive_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"JTActiveSafety attachment is ingest-only; offset/length "
+                         "ride in proto_meta for consumer reassembly (ADR-048)">>}},
+      {<<"attachment_empty_bin">>,
+       #{sample =>
+         h(<<"30316364656D7074792E62696E"
+             "00000000000000000000000000000000000000000000"
+             "00000000000000000000000000000000000000"
+             "00000000" "00000000">>),
+         source => <<"jtactive_codec_SUITE ?zero_length_body_roundtrip (62-byte frame)">>,
+         decode => fun jtactive_decode/1, reencode => fun jtactive_reencode/1,
+         destination => fun jtactive_dest/1,
+         reply => fun(_) -> <<>> end,
+         reply_note => <<"zero-length chunk: header only, no body">>}}]}.
+
 %% jt1078_publish:destination/1 keys off sim_hex; the conn derives it from the
 %% raw sim bytes. Mirror that so the recorded destination is the real one.
 blob(P) when is_map(P) ->
@@ -356,6 +474,32 @@ jt808_reencode({ok, P}) -> jt808_codec:encode(P); jt808_reencode(_) -> <<>>.
 jt808_dest({ok, P}) -> jt808_publish:destination(P); jt808_dest(_) -> null.
 
 jt1078_decode(S) -> decode3(jt1078_codec, S).
+
+jt809_decode(S) -> decode3(jt809_codec, S).
+
+%% The 2019 header is config-explicit at the listener (version2019 => true), so
+%% the golden vector carries its own decode fun rather than relying on the
+%% default (2011) arity-1 path.
+jt809_decode_2019(S) ->
+    case jt809_codec:decode(S, true) of
+        {ok, P, <<>>} -> {ok, P};
+        Other -> Other
+    end.
+
+jt809_reencode({ok, P}) -> jt809_codec:encode(P); jt809_reencode(_) -> <<>>.
+jt809_dest({ok, P}) -> jt809_publish:destination(P); jt809_dest(_) -> null.
+
+jt905_decode(S) -> decode3(jt905_codec, S).
+jt905_reencode({ok, P}) -> jt905_codec:encode(P); jt905_reencode(_) -> <<>>.
+jt905_dest({ok, P}) -> jt905_publish:destination(P); jt905_dest(_) -> null.
+
+jt32960_decode(S) -> decode3(jt32960_codec, S).
+jt32960_reencode({ok, P}) -> jt32960_codec:encode(P); jt32960_reencode(_) -> <<>>.
+jt32960_dest({ok, P}) -> jt32960_publish:destination(P); jt32960_dest(_) -> null.
+
+jtactive_decode(S) -> decode3(jtactive_codec, S).
+jtactive_reencode({ok, P}) -> jtactive_codec:encode(P); jtactive_reencode(_) -> <<>>.
+jtactive_dest({ok, P}) -> jtactive_publish:destination(P); jtactive_dest(_) -> null.
 
 decode3(Mod, S) ->
     case Mod:decode(S) of

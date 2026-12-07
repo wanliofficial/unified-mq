@@ -1,10 +1,13 @@
 %% @doc Freshness guard for the S13 golden vectors (results/golden_vectors.json).
 %%
-%% The conformance scaffold pins the SERVER-side wire contract for the six S13
-%% front-ends as golden vectors. This suite makes that contract *self-checking*:
-%% if a codec changes its decode/re-encode/reply behaviour, the committed
-%% golden_vectors.json silently goes stale -- and this suite is the regression
-%% guard that fails CI the moment the codecs and the committed artifact diverge.
+%% The conformance scaffold pins the SERVER-side wire contract for the industry
+%% front-ends as golden vectors: the original six S13 families (SL651, HJ 212,
+%% DL/T 376, DL/T 645, JT/T 808, JT/T 1078) plus the four P6-P9 additions
+%% (JT/T 809, JT/T 905, GB/T 32960, JTActiveSafety attachment). This suite makes
+%% that contract *self-checking*: if a codec changes its decode/re-encode/reply
+%% behaviour, the committed golden_vectors.json silently goes stale -- and this
+%% suite is the regression guard that fails CI the moment the codecs and the
+%% committed artifact diverge.
 %%
 %% It does NOT boot a broker, bind a port, or run any external client. It
 %% re-derives the vectors from the live codecs and diffs them against what is
@@ -86,6 +89,17 @@ reply_rule(_Config) ->
                  reply_binary(reply_hex(sl651, <<"timing_etx">>, Vs))),
     ?assertEqual(hj212_reply(hj212_decode_sample(<<"upload_cn2011_flag5">>)),
                  reply_binary(reply_hex(hj212, <<"upload_cn2011_flag5">>, Vs))),
+    %% The four P6-P9 additions are ingest-only: no codec-level reply on any
+    %% vector, so every outbound_reply_hex must be null.
+    lists:foreach(
+      fun(Proto) ->
+              maps:foreach(
+                fun(Variant, V) ->
+                        ?assertEqual(null, maps:get("outbound_reply_hex", V),
+                                     io_lib:format("~s/~s must not reply",
+                                                   [Proto, Variant]))
+                end, maps:get(Proto, Vs))
+      end, [jt809, jt905, jt32960, jtactive]),
     ok.
 
 %% Pull the recorded outbound reply hex out of a variant map.

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-07T04:36:31Z",
+  "generated_at": "2026-12-07T16:06:26Z",
   "note": "server-side wire contract from the shipped codecs; NO third-party client has run against these front-ends",
   "otp_release": "29",
   "vectors": {
@@ -331,6 +331,52 @@
   "variant": "video_p"
 }
 },
+  "jt32960": {
+  "heartbeat_07": {
+  "decode_ok": true,
+  "decoded": {
+  "ask_id": 254,
+  "body": "",
+  "checksum": 201,
+  "data_unit_length": 0,
+  "encrypt_method": 1,
+  "msg_id": 7,
+  "vin": "123456789\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "wire_length": 25
+},
+  "destination": "jt32960/123456789/07",
+  "expected_payload_hex": "",
+  "inbound_hex": "232307FE3132333435363738390000000000000000010000C9",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "232307FE3132333435363738390000000000000000010000C9",
+  "reply_note": "GB/T 32960 is ingest-only (ADR-047); only EncryptMethod=0x01 is landed",
+  "round_trip_ok": true,
+  "sample_source": "jt32960_codec_SUITE ?heartbeat (C# reference 0x07, 25-byte frame)",
+  "variant": "heartbeat_07"
+},
+  "login_01": {
+  "decode_ok": true,
+  "decoded": {
+  "ask_id": 254,
+  "body": "\u0013\u0001\u0016\u001778\u0000\u000112345678998765432100\u0003\u0004123445679870",
+  "checksum": 253,
+  "data_unit_length": 42,
+  "encrypt_method": 1,
+  "msg_id": 1,
+  "vin": "123456789\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "wire_length": 67
+},
+  "destination": "jt32960/123456789/01",
+  "expected_payload_hex": "130116173738000131323334353637383939383736353433323130300304313233343435363739383730",
+  "inbound_hex": "232301FE313233343536373839000000000000000001002A130116173738000131323334353637383939383736353433323130300304313233343435363739383730FD",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "232301FE313233343536373839000000000000000001002A130116173738000131323334353637383939383736353433323130300304313233343435363739383730FD",
+  "reply_note": "VIN is NUL-padded on the wire; destination uses the trimmed VIN",
+  "round_trip_ok": true,
+  "sample_source": "jt32960_codec_SUITE ?login (0x01, 42-byte data unit)",
+  "variant": "login_01"
+}
+},
   "jt808": {
   "loc_2013": {
   "decode_ok": true,
@@ -432,6 +478,146 @@
   "round_trip_ok": true,
   "sample_source": "jt808_codec_SUITE ?SPLIT_B (subpackage 2/2)",
   "variant": "split_b"
+}
+},
+  "jt809": {
+  "login_2011": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u00013\u00EF\u00B820180920127.0.0.1\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0003)",
+  "body_len": 46,
+  "business_type": 4097,
+  "checksum": 27281,
+  "encrypt_flag": 0,
+  "encrypt_key": 9999,
+  "gnss_center_id": 20180920,
+  "msg_length": 72,
+  "msg_sn": 133,
+  "time": "undefined",
+  "version": "\u0001\u0000\u0000",
+  "version2019": false,
+  "wire_length": 72
+},
+  "destination": "jt809/0133EFB8/1001",
+  "expected_payload_hex": "0133EFB832303138303932303132372E302E302E3100000000000000000000000000000000000000000000000329",
+  "inbound_hex": "5B000000480000008510010133EFB8010000000000270F0133EFB832303138303932303132372E302E302E31000000000000000000000000000000000000000000000003296A915D",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "5B000000480000008510010133EFB8010000000000270F0133EFB832303138303932303132372E302E302E31000000000000000000000000000000000000000000000003296A915D",
+  "reply_note": "JT/T 809 is ingest-only; the 0x1001/0x1002 login handshake is platform business (ADR-045)",
+  "round_trip_ok": true,
+  "sample_source": "jt809_codec_SUITE ?login2011 (C# reference 0x1001, 72-byte frame)",
+  "variant": "login_2011"
+},
+  "time_header_2019": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "",
+  "body_len": 0,
+  "business_type": 4101,
+  "checksum": 5892,
+  "encrypt_flag": 0,
+  "encrypt_key": 0,
+  "gnss_center_id": 16909060,
+  "msg_length": 34,
+  "msg_sn": 7,
+  "time": " $\u0001\u0001\u0012\u0000\u0000\u0000",
+  "version": "\u0001\u0000\u0000",
+  "version2019": true,
+  "wire_length": 34
+},
+  "destination": "jt809/01020304/1005",
+  "expected_payload_hex": "",
+  "inbound_hex": "5B00000022000000071005010203040100000000000000202401011200000017045D",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "5B00000022000000071005010203040100000000000000202401011200000017045D",
+  "reply_note": "the 2019 header is config-explicit: the wire does not advertise the revision, so version2019 => true is required",
+  "round_trip_ok": true,
+  "sample_source": "jt809_codec_SUITE ?decodes_2019_time_header (8-byte time, version2019)",
+  "variant": "time_header_2019"
+}
+},
+  "jt905": {
+  "escaping_0700": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "~}\u0000~}",
+  "body_len": 5,
+  "checksum": 124,
+  "isu": "\u0011\"3DUf",
+  "msg_id": 1792,
+  "msg_num": 9
+},
+  "destination": "jt905/112233445566/0700",
+  "expected_payload_hex": "7E7D007E7D",
+  "inbound_hex": "7E0700000511223344556600097D027D01007D027D017C7E",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "7E0700000511223344556600097D027D01007D027D017C7E",
+  "reply_note": "body contains 7E/7D, so the whole frame is escaped",
+  "round_trip_ok": true,
+  "sample_source": "jt905_codec_SUITE ?encode_roundtrips_with_escaping (0x0700)",
+  "variant": "escaping_0700"
+},
+  "location_0200": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0002\u0000\u00BA\u007F\u000E\u0007\u00E4\u00F1\u001C\u0000<\u0000!\u0010\u0015!\u0010\u0010\u0001\u0004\u0000\u0000\u0004\u00B0\u0002\u0002\u0000o\u0003\u0002\u0000o",
+  "body_len": 39,
+  "checksum": 28,
+  "isu": "\u0011\"3DUf",
+  "msg_id": 512,
+  "msg_num": 1
+},
+  "destination": "jt905/112233445566/0200",
+  "expected_payload_hex": "000000010000000200BA7F0E07E4F11C003C002110152110100104000004B00202006F0302006F",
+  "inbound_hex": "7E020000271122334455660001000000010000000200BA7F0E07E4F11C003C002110152110100104000004B00202006F0302006F1C7E",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "7E020000271122334455660001000000010000000200BA7F0E07E4F11C003C002110152110100104000004B00202006F0302006F1C7E",
+  "reply_note": "JT/T 905 is ingest-only (ADR-046)",
+  "round_trip_ok": true,
+  "sample_source": "jt905_codec_SUITE ?location (C# reference 0x0200, 43-byte frame)",
+  "variant": "location_0200"
+}
+},
+  "jtactive": {
+  "attachment_alarm_xlsx": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "\u0001\u0002\u0003\u0004\u0005",
+  "file_name": "alarm.xlsx\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "file_name_trimmed": "alarm.xlsx",
+  "length": 5,
+  "offset": 1,
+  "wire_length": 67
+},
+  "destination": "jtactive/alarm.xlsx",
+  "expected_payload_hex": "0102030405",
+  "inbound_hex": "30316364616C61726D2E786C73780000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000050102030405",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "30316364616C61726D2E786C73780000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000050102030405",
+  "reply_note": "JTActiveSafety attachment is ingest-only; offset/length ride in proto_meta for consumer reassembly (ADR-048)",
+  "round_trip_ok": true,
+  "sample_source": "jtactive_codec_SUITE ?reference (C# reference, 67-byte frame)",
+  "variant": "attachment_alarm_xlsx"
+},
+  "attachment_empty_bin": {
+  "decode_ok": true,
+  "decoded": {
+  "body": "",
+  "file_name": "empty.bin\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+  "file_name_trimmed": "empty.bin",
+  "length": 0,
+  "offset": 0,
+  "wire_length": 62
+},
+  "destination": "jtactive/empty.bin",
+  "expected_payload_hex": "",
+  "inbound_hex": "30316364656D7074792E62696E00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "outbound_reply_hex": null,
+  "reencoded_hex": "30316364656D7074792E62696E00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "reply_note": "zero-length chunk: header only, no body",
+  "round_trip_ok": true,
+  "sample_source": "jtactive_codec_SUITE ?zero_length_body_roundtrip (62-byte frame)",
+  "variant": "attachment_empty_bin"
 }
 },
   "sl651": {

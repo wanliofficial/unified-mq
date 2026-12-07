@@ -1,11 +1,14 @@
-%% @doc End-to-end replay of the S13 golden vectors through the REAL listeners.
+%% @doc End-to-end replay of the golden vectors through the REAL listeners.
 %%
 %% The conformance scaffold (conformance_golden / results/golden_vectors.json)
-%% pins the server-side wire contract as golden vectors, and the freshness guard
-%% (s13_conformance_golden_SUITE) proves the codecs still reproduce it. Both are
-%% codec-level: they never touch a socket. The per-app listener suites exercise
-%% the socket path, but each with its OWN hardcoded samples, so nothing replays
-%% the ARTIFACT's exact bytes through a live listener.
+%% pins the server-side wire contract as golden vectors for the original six S13
+%% front-ends (SL651, HJ 212, DL/T 376, DL/T 645, JT/T 808, JT/T 1078) plus the
+%% four P6-P9 additions (JT/T 809, JT/T 905, GB/T 32960, JTActiveSafety
+%% attachment). The freshness guard (s13_conformance_golden_SUITE) proves the
+%% codecs still reproduce it. Both are codec-level: they never touch a socket.
+%% The per-app listener suites exercise the socket path, but each with its OWN
+%% hardcoded samples, so nothing replays the ARTIFACT's exact bytes through a
+%% live listener.
 %%
 %% This suite closes that gap. For every golden vector it runs the exact path a
 %% third-party terminal will: boot the real kernel + the protocol front end on
@@ -61,9 +64,10 @@
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("broker_core/include/broker_message.hrl").
 
-all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt808_thirdparty_go,
-          hj212_thirdparty_go, jt1078_thirdparty_go, dlt645_thirdparty_py,
-          sl651_thirdparty_go, dlt376_thirdparty_java].
+all() -> [sl651, hj212, dlt376, dlt645, jt808, jt1078, jt809, jt905, jt32960,
+          jtactive, jt808_thirdparty_go, hj212_thirdparty_go,
+          jt1078_thirdparty_go, dlt645_thirdparty_py, sl651_thirdparty_go,
+          dlt376_thirdparty_java].
 
 init_per_suite(Config) ->
     %% Load every kernel/proto app up front so per-case set_env overrides the
@@ -81,14 +85,20 @@ apps() ->
     [broker_storage, broker_router, broker_queue, broker_subscription,
      broker_retain, broker_event, broker_security,
      broker_proto_sl651, broker_proto_hj212, broker_proto_dlt376,
-     broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078].
+     broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078,
+     broker_proto_jt809, broker_proto_jt905, broker_proto_jt32960,
+     broker_proto_jtactive].
 
 app_for(sl651)   -> broker_proto_sl651;
 app_for(hj212)   -> broker_proto_hj212;
 app_for(dlt376)  -> broker_proto_dlt376;
 app_for(dlt645)  -> broker_proto_dlt645;
 app_for(jt808)   -> broker_proto_jt808;
-app_for(jt1078)  -> broker_proto_jt1078.
+app_for(jt1078)  -> broker_proto_jt1078;
+app_for(jt809)   -> broker_proto_jt809;
+app_for(jt905)   -> broker_proto_jt905;
+app_for(jt32960) -> broker_proto_jt32960;
+app_for(jtactive) -> broker_proto_jtactive.
 
 %%%_* Per-protocol test cases ------------------------------------------------
 
@@ -124,6 +134,25 @@ jt808(Config) ->
 %% socket closes, so send then close then expect exactly one publish.
 jt1078(Config) ->
     replay_each(jt1078, [<<"video_p">>, <<"audio">>, <<"transparent">>], Config).
+
+%% JT/T 809 (P6): ingest-only. The 2011 login and the config-explicit 2019
+%% frame both publish their opaque body; no reply is sent.
+jt809(Config) ->
+    replay_each(jt809, [<<"login_2011">>, <<"time_header_2019">>], Config).
+
+%% JT/T 905 (P7): ingest-only location and an escaped 0x0700 frame.
+jt905(Config) ->
+    replay_each(jt905, [<<"location_0200">>, <<"escaping_0700">>], Config).
+
+%% GB/T 32960 (P8): ingest-only heartbeat and login.
+jt32960(Config) ->
+    replay_each(jt32960, [<<"heartbeat_07">>, <<"login_01">>], Config).
+
+%% JTActiveSafety (P9): ingest-only attachment chunks. The zero-length chunk is
+%% header-only and still publishes an empty body on `jtactive/<file-name>'.
+jtactive(Config) ->
+    replay_each(jtactive, [<<"attachment_alarm_xlsx">>,
+                           <<"attachment_empty_bin">>], Config).
 
 %% The ONE case where a real THIRD-PARTY implementation participates. A public
 %% Go JT/T 808 library (github.com/flash520/jtt808 v0.0.1) encodes a genuine
@@ -435,7 +464,7 @@ boot(Proto, Tag, Config) ->
     ok = application:set_env(App, enabled, true),
     ok = application:set_env(App, idle_timeout_ms, 1000),
     ok = application:set_env(App, listeners, []),
-    apply_extra_env(Proto),
+    apply_extra_env(Proto, Tag),
     {ok, _} = application:ensure_all_started(broker_storage),
     ok = create_partitions(),
     %% Bring up the front end and its deps (ranch, ...) with no listeners, then
@@ -458,10 +487,13 @@ configure_kernel(DataDir) ->
     ok = application:set_env(broker_security, require_auth, []),
     ok.
 
-%% Protocol-specific switches that make the front end answer uplinks.
-apply_extra_env(sl651) -> application:set_env(broker_proto_sl651, confirm_uplink, true);
-apply_extra_env(hj212) -> application:set_env(broker_proto_hj212, respond_uplink, true);
-apply_extra_env(_) -> ok.
+%% Protocol-specific switches that make the front end answer uplinks, plus the
+%% one vector whose wire semantics are config-explicit at the listener.
+apply_extra_env(sl651, _) -> application:set_env(broker_proto_sl651, confirm_uplink, true);
+apply_extra_env(hj212, _) -> application:set_env(broker_proto_hj212, respond_uplink, true);
+apply_extra_env(jt809, <<"time_header_2019">>) ->
+    application:set_env(broker_proto_jt809, version2019, true);
+apply_extra_env(_, _) -> ok.
 
 start_listener(Proto, App) ->
     Port = free_port(),
@@ -475,6 +507,8 @@ stop_all() ->
     lists:foreach(fun(A) -> _ = application:stop(A) end,
                   [broker_proto_sl651, broker_proto_hj212, broker_proto_dlt376,
                    broker_proto_dlt645, broker_proto_jt808, broker_proto_jt1078,
+                   broker_proto_jt809, broker_proto_jt905, broker_proto_jt32960,
+                   broker_proto_jtactive,
                    broker_subscription, broker_event, broker_security,
                    broker_retain, broker_queue, broker_router, broker_storage]),
     ok.

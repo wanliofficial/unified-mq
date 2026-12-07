@@ -1,10 +1,12 @@
 # S13 第三方互操作证据脚手架（第三方客户端 conformance）
 
-本目录是 S13 六个非串口行业协议前端（SL651 / HJ 212 / DL/T 376 / DL/T 645 / JT/T 808 / JT/T 1078）**第三方客户端互操作证据**的脚手架。
+本目录是 S13 六个非串口行业协议前端（SL651 / HJ 212 / DL/T 376 / DL/T 645 / JT/T 808 / JT/T 1078）**以及后续 P6–P9 四个新前端（JT/T 809 / JT/T 905 / GB/T 32960 / 主动安全附件 JTActiveSafety）**的互操作证据脚手架。
 
 ## 先说清楚边界（别误读）
 
 S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/Go 参考终端、SDK 或厂家模拟器跑打过这六个前端。这个缺口在 ADR-039~044 与各报告里**如实声明**。
+
+P6–P9 的四个新前端同样**只入不回**（无平台应答），也**没有**第三方客户端证据；它们的 golden 向量只是把各自 `codec_SUITE`/C# 参考向量的线上契约钉住，并进 freshness 与真实监听器回放护栏。下文的第三方实现参与 case **只覆盖原六个 S13 族**，不替这四个新前端冒充外部证据。
 
 > **更新（第三方实现参与，六族全覆盖）**：`../thirdparty/` 现有六份**真实公开第三方实现（Go + Python + Java）**：`jt808-go/`（`github.com/flash520/jtt808` v0.0.1，终端侧编码器产出真实 `0x0200` 位置汇报帧）、`hj212-go/`（`github.com/flash520/hj212` v0.0.6，**双向**：编码真实 `CN=2011` 上行 + 用它自己的解码器/`CRCCheckout` 校验我们的 `CN=9014` 应答）、`jt1078-go/`（`github.com/cuteLittleDevil/go-jt808/protocol/jt1078` v1.18.2，**作者与 808 那份不同、独立**，编码真实 JT/T 1078 G.711A 音频帧）、`dlt645-py/`（Python `dlt645` v3.2.0，Apache-2.0，站在**电表从站侧**编码真实 `0x91` 读数据响应帧——主从族里方向正确的取证）与 `sl651-go/`（Go `github.com/comger/sl651` 钉死提交 `a20a6ae8`，**双向**：用它自己的 `Parse` 解我们的 golden `timing_etx` 上行帧 + 用它自己的 `BuildMessage` 造真实 `0x31` 定时报帧被我们接受），以及 `dlt376-java/`（Java `github.com/turtlerrrrr/protocol376.1` 钉死提交 `fab6207f`，**双向独立**（独立于 `go3761`）：用它自己的 `encode` 造真实终端→主站多 AFN 帧（Confirm/Deny/login/logout/terminalTime）被我们 codec+真实监听器逐字节接受、又用它自己的 `decode` 把简单帧解回来、command/地址与我们一致）。六帧/帧集都被我们 codec 与**真实监听器**逐字节接受，并进了回归门禁（`jt808_thirdparty_go` / `hj212_thirdparty_go` / `jt1078_thirdparty_go` / `dlt645_thirdparty_py` / `sl651_thirdparty_go` / `dlt376_thirdparty_java`）。**HJ 212 这条还抓到一个真实、会阻断互操作的 CRC bug**：`hj212_codec:crc16/1` 原用标准 Modbus（`crc^=byte`）、导致真实帧乃至标准自带示例帧被拒（`bad_crc`），已修正为附录 A 的 `(crc>>8)^byte` 并重算全部样例 CRC。这把「**完全没有**第三方实现参与」收窄成「**JT/T 808 上行 + HJ 212 双向 + JT/T 1078 上行 + DL/T 645 电表响应上行 + SL651 双向 + DL/T 376.1 双向已有第三方编解码器产出被逐字节接受**」——六个非串口族**全部**已有真实第三方实现参与；但六者都是**编解码器/编码器**而非完整终端 SDK 会话。所以本目录**仍不关闭**「需要一台真正的外部终端 SDK 做完整会话」这一项。
 
@@ -29,9 +31,9 @@ S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/G
 | `outbound_reply_hex` | codec 级自动应答的**确切回包字节**；无则为 `null` |
 | `reply_note` | 当「有应答但不在 codec 层」或「按协议不该应答」时的说明 |
 | `destination` | 前端把解出的帧路由到的 topic |
-| `expected_payload_hex` | **订阅端在这条 topic 上收到的确切 body**——即 `*_publish` 模块写进 `#broker_message.payload` 的那个字段（SL651 `body`、HJ 212 `segment`、DL/T 376 `user_data`、DL/T 645 `data`、JT/T 808/1078 `body`）从 `decoded` 投影而来。这是**订阅端（服务端内）契约**，不是终端在 socket 上能看到的东西（终端只看 `inbound_hex`→`outbound_reply_hex`）；单独不发布的向量（M3 单分片、JT/T 808 未配对分包）为 `null` |
+| `expected_payload_hex` | **订阅端在这条 topic 上收到的确切 body**——即 `*_publish` 模块写进 `#broker_message.payload` 的那个字段（SL651 `body`、HJ 212 `segment`、DL/T 376 `user_data`、DL/T 645 `data`、JT/T 808/1078/809/905/32960/jtactive `body`）从 `decoded` 投影而来。这是**订阅端（服务端内）契约**，不是终端在 socket 上能看到的东西（终端只看 `inbound_hex`→`outbound_reply_hex`）；单独不发布的向量（M3 单分片、JT/T 808 未配对分包）为 `null` |
 
-本轮生成（2026-12-07，OTP 29，共 **18** 条向量）：
+本轮生成（2026-12-07，OTP 29，共 **26** 条向量）：
 
 | 协议 | 变体（`variant`） | 覆盖点 |
 |---|---|---|
@@ -41,8 +43,12 @@ S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/G
 | DL/T 645-2007 | `read_data` / `read_addr` / `read_response` | 读数据（ctrl 0x11）/ 读地址空数据（0x13）/ 读数据响应（0x91） |
 | JT/T 808 | `loc_2013` / `loc_2019` / `split_a` / `split_b` | 2013 位置 / 2019 版本化位置 / 分包 1-of-2、2-of-2 |
 | JT/T 1078 | `video_p` / `audio` / `transparent` | 视频 P 帧 / 音频 / 透传（媒体体不透明，均无 1:1 重编码） |
+| JT/T 809 | `login_2011` / `time_header_2019` | C# 参考 0x1001 登录（72 字节）/ 2019 头 8 字节时间字段（`version2019` 配置显式，线上不自报版本） |
+| JT/T 905 | `location_0200` / `escaping_0700` | C# 参考 0x0200 位置汇报（43 字节）/ 0x0700 含 `7E`/`7D` 的转义帧 |
+| GB/T 32960 | `heartbeat_07` / `login_01` | 零体心跳（25 字节）/ 登录（67 字节、42 字节数据单元） |
+| 主动安全附件 | `attachment_alarm_xlsx` / `attachment_empty_bin` | C# 参考附件块（67 字节）/ 零长度块（62 字节、仅头） |
 
-本轮全部 `decode_ok=true`；round-trip 除 JT/T 1078 三条（媒体体不透明）外均为 `true`。`outbound_reply_hex` 非 `null` 的只有 SL651 的 `timing_etx`/`ascii_etx` 与 HJ 212 的 `upload_cn2011_flag5`——其余见各自 `reply_note`（例如 SL651 M3 的 EOT/NAK、JT/T 808 的 0x8100 平台应答都在 conn 层，不在 codec 层）。`expected_payload_hex` 除两条单独不发布的向量（SL651 `m3_packet_reassembly`、JT/T 808 `split_a`/`split_b`）外均非 `null`——即这些帧在各自 `destination` 上确有该 body。
+本轮全部 `decode_ok=true`；round-trip 除 JT/T 1078 三条（媒体体不透明）外均为 `true`（含 P6–P9 八条）。`outbound_reply_hex` 非 `null` 的只有 SL651 的 `timing_etx`/`ascii_etx` 与 HJ 212 的 `upload_cn2011_flag5`——其余见各自 `reply_note`（例如 SL651 M3 的 EOT/NAK、JT/T 808 的 0x8100 平台应答都在 conn 层，不在 codec 层；P6–P9 四族本身只入不回）。`expected_payload_hex` 除两条单独不发布的向量（SL651 `m3_packet_reassembly`、JT/T 808 `split_a`/`split_b`）外均非 `null`——即这些帧在各自 `destination` 上确有该 body（P6–P9 八条全部非 `null`，`jtactive` 零长度块的 body 为空二进制 `<<>>`）。
 
 > 二进制字段（CRC 字节、BCD 地址、媒体体）在 JSON 里以 `\u00NN` 转义逐字节记录（合法 JSON 且无损）；可读文本字段（如 `station=01234`、`cn=2011`）是原样文本。
 
@@ -64,7 +70,7 @@ export TMPDIR=/home/wanli/.cache/rebar3-tmp
 # codec 级漂移护栏 + 真实监听器回放（server 侧 e2e）
 rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_conformance_golden_SUITE
 rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_e2e_conformance_SUITE
-# 六前端同框 + 并发回复隔离
+# 十前端同框 + 并发回复隔离
 rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_multi_front_end_SUITE
 # 跨运行时：拉起 Python 参考客户端对真实监听器验应答（第一方，非第三方）
 rebar3 ct --suite test/protocol-compatibility/s13/conformance/s13_reference_client_SUITE
@@ -103,7 +109,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 
 - **`s13_conformance_golden_SUITE`**（codec 级漂移护栏）：用出厂 codec 重算这些向量，逐字节 diff 已提交的 `golden_vectors.json`。任一 codec 改了行为、和契约对不上，CI 立刻红。
 - **`s13_e2e_conformance_SUITE`**（单前端真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`、且订阅端收到的 body 逐字节 == `expected_payload_hex`**（此前只断言「是任意二进制」——服务器在正确 topic 上发个空/错 body 也能过；现在 body 错就红），且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布（其 body 由两半按 `pkg_seq` 拼接）、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。**另有一条第三方实现的 case**（`jt808_thirdparty_go`，见下「第三方实现参与」）：把真实公开 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧原样回放，断言订阅端 body 逐字节 == 该库产出的 28 字节体——这不只是「契约自我守」，而是**第三方实现产出被我们 codec+监听器逐字节接受**，且进了 `rebar3 ct` 回归门禁。**变异自检**（照每 codec 的惯例，但这次打在**真发布路径**上）：把 `sl651_publish:message/1` 的 `payload = Body` 改成 `payload = <<0>>`（并 `_ = Body` 保住编译），`s13_e2e_conformance_SUITE:sl651` 立刻红——`?assertEqual` 报 `expected {sl651,<<"timing_etx">>,payload,<<1,2,3>>}` vs `got {sl651,<<"timing_etx">>,payload,<<0>>}`；这比此前「塞一个错的期望值」更强，证明这条断言抓的是**发布模块真的写错 body**，而不只是常量对不上。随后还原。第三方 case 另有自己的非空证明：把期望体改成 `<<0>>` → 该 case 立刻红（实际收到 28 字节体）。**另一条第三方 case**（`hj212_thirdparty_go`，见下「第三方实现参与」）：真实 Go 库 `flash520/hj212` 编码的真实 `CN=2011` 上行帧原样回放，断言发布 body + `CN=9014` 回包逐字节命中（非空证明：期望体改 `<<1>>` 即红）；**正是这条证据抓到并促成修复了我们的 `hj212_codec:crc16/1` CRC bug**。**第三条第三方 case**（`jt1078_thirdparty_go`）：真实 Go 库 `cuteLittleDevil/go-jt808`（作者独立于 808 那份）编码的真实 JT/T 1078 G.711A 音频帧原样回放（ingest-only，send 后关连接冲刷），断言发布 8 字节媒体体逐字节命中（非空证明：期望体改 `<<1>>` 即红）。**第四条第三方 case**（`dlt645_thirdparty_py`，见下「第三方实现参与」）：真实 Python 库 `dlt645` v3.2.0 站在**电表从站侧**编码的真实 `0x91` 读数据响应帧原样回放，断言发布解码数据 `34120000` 逐字节命中、且前端不回包（非空证明：期望体改 `<<1>>` 即红）。**第五条第三方 case**（`sl651_thirdparty_go`，见下「第三方实现参与」）：真实 Go 库 `comger/sl651` 用它的 `BuildMessage` 造的一条真实 `0x31` 定时报帧（51 字节线上、34 字节体）原样回放，断言发布到 `sl651/3031323334/31` 的 body 逐字节命中（非空证明：期望体改等长全零即红）；该库的 `Parse` 另解我们的 golden `timing_etx` 与 `sl651_codec` 一致，双向互认。**第六条第三方 case**（`dlt376_thirdparty_java`）：真实 Java 库 `turtlerrrrr/protocol376.1` 用它的 `encode` 造的一条真实终端→主站 Confirm 帧（20 字节、AFN=0、body `006100000100`）原样回放，断言发布到 `dlt376/341278562C` 的 body 逐字节命中、且前端不回包（ingest-only，非空证明：期望体改等长全零即红）；该库的 `decode` 另把 Confirm/Deny/login/logout 简单帧解回来、command/地址与我们一致，双向互认（见下「第三方实现参与」）。
-- **`s13_multi_front_end_SUITE`**（六前端同框 + 并发回复隔离）：把**六个**前端一起起在**同一个**内核上（此前每个监听器套件只起一个），断言六族各自把帧落到互不相同的 `destination` 命名空间、不串扰；再对两应答族各开**三个并发客户端**、每个带**不同标识**（HJ 212 QN / SL651 站号，重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的标识**——这是单连接测试抓不到的「回复串到别的 socket」类 bug 的护栏。
+- **`s13_multi_front_end_SUITE`**（十前端同框 + 并发回复隔离）：把**十个**前端（原六族 + P6–P9 四族）一起起在**同一个**内核上（此前每个监听器套件只起一个），断言十族各自把帧落到互不相同的 `destination` 命名空间、不串扰；再对两应答族各开**三个并发客户端**、每个带**不同标识**（HJ 212 QN / SL651 站号，重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的标识**——这是单连接测试抓不到的「回复串到别的 socket」类 bug 的护栏。
 
 > 边界：这四个里前三个都是 **server 侧**证据——证明「我们发布的契约，服务器真的照做」，不是「第三方客户端照做」。
 
@@ -145,7 +151,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 - 前端**容量**（两族 socket 实测）：`docs/benchmarks/2026-12-07-s13-hj212-capacity.md`、`docs/benchmarks/2026-12-07-s13-sl651-capacity.md`。
 - 六族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`。
 - 各 app 的 `*_listener_SUITE`：六族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
-- 本目录补的是**互操作契约**（不是容量、不是 codec 成本）。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布**落地到精确 topic + body 逐字节**、应答字节；并含**六条**第三方实现 case：真实 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧被逐字节接受（`../thirdparty/jt808-go/`）、真实 Go 库 `flash520/hj212` 编码的 `CN=2011` 帧被逐字节接受且其 `CN=9014` 应答能被该库解码/校验 CRC（`../thirdparty/hj212-go/`，双向）、真实 Go 库 `cuteLittleDevil/go-jt808` 编码的 `JT/T 1078` 音频帧被逐字节接受（`../thirdparty/jt1078-go/`，不同作者，独立）、真实 Python 库 `dlt645` v3.2.0 编码的 `0x91` 电表响应帧被逐字节接受（`../thirdparty/dlt645-py/`，主从族里方向正确的从站侧编码 + 独立解码）、真实 Go 库 `comger/sl651` 编码的 `0x31` 定时报帧被逐字节接受且其 `Parse` 解我们的 golden 帧一致（`../thirdparty/sl651-go/`，双向）、真实 Java 库 `turtlerrrrr/protocol376.1` 编码的终端→主站 Confirm 帧被逐字节接受、发布 body 命中且前端不回包（`../thirdparty/dlt376-java/`，双向））+ `s13_multi_front_end_SUITE`（六前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时——含单帧 / 并发 / 持久连接多帧 / 坏校验帧四条路径）。
+- 本目录补的是**互操作契约**（不是容量、不是 codec 成本）。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布**落地到精确 topic + body 逐字节**、应答字节；并含**六条**第三方实现 case：真实 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧被逐字节接受（`../thirdparty/jt808-go/`）、真实 Go 库 `flash520/hj212` 编码的 `CN=2011` 帧被逐字节接受且其 `CN=9014` 应答能被该库解码/校验 CRC（`../thirdparty/hj212-go/`，双向）、真实 Go 库 `cuteLittleDevil/go-jt808` 编码的 `JT/T 1078` 音频帧被逐字节接受（`../thirdparty/jt1078-go/`，不同作者，独立）、真实 Python 库 `dlt645` v3.2.0 编码的 `0x91` 电表响应帧被逐字节接受（`../thirdparty/dlt645-py/`，主从族里方向正确的从站侧编码 + 独立解码）、真实 Go 库 `comger/sl651` 编码的 `0x31` 定时报帧被逐字节接受且其 `Parse` 解我们的 golden 帧一致（`../thirdparty/sl651-go/`，双向）、真实 Java 库 `turtlerrrrr/protocol376.1` 编码的终端→主站 Confirm 帧被逐字节接受、发布 body 命中且前端不回包（`../thirdparty/dlt376-java/`，双向））+ `s13_multi_front_end_SUITE`（十前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时——含单帧 / 并发 / 持久连接多帧 / 坏校验帧四条路径）。
 
 ## 第三方实现参与（JT/T 808 上行 + HJ 212 双向 + JT/T 1078 上行 + DL/T 645 电表响应上行 + SL651 双向 + DL/T 376.1 双向）
 
