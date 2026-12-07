@@ -4,8 +4,9 @@
 #
 # Produces results/golden_vectors.json: for each protocol, the canonical inbound
 # wire sample (verbatim from that protocol's codec_SUITE), the parse map the
-# front-end extracts, the round-trip re-encode, the publish destination, and --
-# for the two replying families -- the exact outbound reply bytes.
+# front-end extracts, the round-trip re-encode, the publish destination, the
+# published body a subscriber receives (expected_payload_hex), and -- for the
+# two replying families -- the exact outbound reply bytes.
 #
 # This is the SERVER-side contract. It does NOT run any third-party client; it
 # pins what a conformant Java/Go client must interoperate with. See README.md

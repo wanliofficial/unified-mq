@@ -20,7 +20,15 @@
 %%                     one (SL651 ETX->EOT, HJ 212 A-bit->CN=9014); otherwise
 %%                     null, with a reply_note if a reply exists but is
 %%                     conn-level rather than codec-level;
-%%   * destination  -- the topic the front-end routes the decoded frame to.
+%%   * destination  -- the topic the front-end routes the decoded frame to;
+%%   * expected_payload_hex -- the exact body a subscriber receives on that
+%%                     destination: the field the *_publish module copies into
+%%                     #broker_message.payload, projected from `decoded'. This is
+%%                     a server-side (subscriber-facing) contract, NOT something
+%%                     the terminal sees on the wire -- the terminal only observes
+%%                     inbound_hex -> outbound_reply_hex. It is null for vectors
+%%                     that do not publish on their own (an incomplete M3
+%%                     fragment, an unpaired JT/T 808 split piece).
 %%
 %% These golden vectors are the agreement point: a Java/Go client is conformant
 %% iff it produces these inbound bytes and interprets these outbound bytes the
@@ -76,7 +84,8 @@ run(Opts) ->
 %% Protocols -> #{Protocol => #{Variant => Vector}}
 vectors(Protocols) ->
     maps:from_list(
-      [{Proto, maps:from_list([{VN, vector(VN, Spec)} || {VN, Spec} <- VarList])}
+      [{Proto, maps:from_list([{VN, vector(Proto, VN, Spec)}
+                               || {VN, Spec} <- VarList])}
        || {Proto, VarList} <- Protocols]).
 
 %% The full vector set, for the CT freshness guard to re-derive and diff
@@ -90,7 +99,7 @@ vectors() ->
 vectors_json() ->
     iolist_to_binary(json(vectors_doc(vectors()))).
 
-vector(VName, Spec) ->
+vector(Proto, VName, Spec) ->
     Sample = maps:get(sample, Spec),
     Source = maps:get(source, Spec),
     Decode = maps:get(decode, Spec),
@@ -107,8 +116,29 @@ vector(VName, Spec) ->
       "round_trip_ok" => round_trip(Sample, Reencoded),
       "reencoded_hex" => hex(Reencoded),
       "destination" => Dest(Decoded),
+      "expected_payload_hex" => payload_hex(Proto, VName, Decoded),
       "outbound_reply_hex" => reply_hex(Reply(Decoded)),
       "reply_note" => maps:get(reply_note, Spec, null)}.
+
+%% The published payload is a pure projection of `decoded': exactly the field
+%% the matching *_publish module copies into #broker_message.payload (see
+%% sl651_publish: payload = body; hj212_publish: segment; dlt376_publish:
+%% user_data; dlt645_publish: data; jt808_publish: body; jt1078_publish: body).
+%% It is null where no message is published for this vector alone: an M3
+%% fragment (reassembly incomplete) and an individual JT/T 808 split piece
+%% (only the reassembled pair publishes, which the e2e suite checks directly).
+payload_hex(sl651, <<"m3_packet_reassembly">>, _) -> null;
+payload_hex(sl651, _VName, {ok, F}) -> hex(maps:get(body, F));
+payload_hex(hj212, _VName, {ok, P}) -> hex(maps:get(segment, P));
+payload_hex(dlt376, _VName, {ok, P}) -> hex(maps:get(user_data, P));
+payload_hex(dlt645, _VName, {ok, P}) -> hex(maps:get(data, P));
+payload_hex(jt808, _VName, {ok, P}) ->
+    case maps:get(has_pkg, P, false) of
+        true -> null;                       %% split piece: wait for the pair
+        false -> hex(maps:get(body, P))
+    end;
+payload_hex(jt1078, _VName, {ok, P}) -> hex(maps:get(body, P, <<>>));
+payload_hex(_Proto, _VName, _Decoded) -> null.
 
 %%%_* Protocols (each returns {Name, [VariantName => Spec]}) -----------------
 

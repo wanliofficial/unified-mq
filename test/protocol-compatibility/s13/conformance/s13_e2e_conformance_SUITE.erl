@@ -12,8 +12,10 @@
 %% an ephemeral port, subscribe a live subscriber to the vector's `destination`,
 %% send the vector's exact `inbound_hex` bytes, and assert that:
 %%
-%%   * a frame is published to that exact `destination` topic, and
-%%   * for the two replying families (SL651, HJ 212) the exact
+%%   * a frame is published to that exact `destination` topic, with the exact
+%%     `expected_payload_hex` body a subscriber receives (not merely "some
+%%     binary body" -- a wrong or empty body fails, not just a wrong topic),
+%%   * and for the two replying families (SL651, HJ 212) the exact
 %%     `outbound_reply_hex` bytes come back on the wire; for the publish-only
 %%     families no reply is sent.
 %%
@@ -117,7 +119,7 @@ replay_single(Proto, VName, V, Config) ->
                     jt1078 -> gen_tcp:close(S);
                     _ -> ok
                 end,
-                assert_deliver(Proto, VName, Dest),
+                assert_deliver(Proto, VName, Dest, payload_hex(V)),
                 case Proto of
                     jt1078 -> ok;
                     _ -> assert_no_reply(Proto, VName, S)
@@ -126,7 +128,7 @@ replay_single(Proto, VName, V, Config) ->
                 Got = recv(S),
                 ?assertEqual({Proto, VName, Expected}, {Proto, VName, Got}),
                 gen_tcp:close(S),
-                assert_deliver(Proto, VName, Dest)
+                assert_deliver(Proto, VName, Dest, payload_hex(V))
         end
     after
         stop_all()
@@ -155,7 +157,7 @@ replay_sl651_m3(Config) ->
         %% publishes and is confirmed.
         ok = gen_tcp:send(S, inbound(Timing)),
         ?assertEqual(reply(Timing), recv(S)),
-        assert_deliver(sl651, <<"timing_etx_after_m3">>, Dest),
+        assert_deliver(sl651, <<"timing_etx_after_m3">>, Dest, payload_hex(Timing)),
         gen_tcp:close(S)
     after
         stop_all()
@@ -175,7 +177,7 @@ replay_jt808_split(Config) ->
         ok = gen_tcp:send(S, inbound(A)),
         assert_no_deliver(jt808, <<"split_a_alone">>, Dest, 500),
         ok = gen_tcp:send(S, inbound(B)),
-        assert_deliver(jt808, <<"split_pair">>, Dest),
+        assert_deliver(jt808, <<"split_pair">>, Dest, split_pair_payload(A, B)),
         %% Exactly one publish for the pair, not two.
         assert_no_deliver(jt808, <<"split_no_second">>, Dest, 500),
         gen_tcp:close(S)
@@ -279,6 +281,20 @@ inbound(V) -> binary:decode_hex(iolist_to_binary(maps:get("inbound_hex", V))).
 
 dest(V) -> iolist_to_binary(maps:get("destination", V)).
 
+%% The exact body a subscriber must receive on the destination (hex string).
+payload_hex(V) -> iolist_to_binary(maps:get("expected_payload_hex", V)).
+
+%% JT/T 808 split pair: the published body is the piece bodies concatenated in
+%% pkg_seq order (mirrors jt808_reassembly:finish/7). Neither piece's own vector
+%% records a payload (has_pkg => true -> expected_payload_hex null); only the
+%% reassembled pair publishes.
+split_pair_payload(A, B) ->
+    DA = maps:get("decoded", A),
+    DB = maps:get("decoded", B),
+    Pieces = lists:sort([{maps:get(pkg_seq, DA), maps:get(body, DA)},
+                         {maps:get(pkg_seq, DB), maps:get(body, DB)}]),
+    binary:encode_hex(iolist_to_binary([Body || {_, Body} <- Pieces])).
+
 %% none | expected reply bytes
 reply(V) ->
     case maps:get("outbound_reply_hex", V) of
@@ -286,11 +302,13 @@ reply(V) ->
         Hex -> binary:decode_hex(iolist_to_binary(Hex))
     end.
 
-assert_deliver(Proto, Tag, Dest) ->
+assert_deliver(Proto, Tag, Dest, ExpectedHex0) ->
+    Expected = binary:decode_hex(iolist_to_binary(ExpectedHex0)),
     receive
         {broker_deliver, _, _, _, {_, _, #broker_message{destination = Dest,
-                                                          payload = Pay}}}
-            when is_binary(Pay) -> ok
+                                                          payload = Pay}}} ->
+            ?assertEqual({Proto, Tag, payload, Expected},
+                         {Proto, Tag, payload, Pay})
     after 3000 -> ct:fail({Proto, Tag, no_delivery_on, Dest})
     end.
 

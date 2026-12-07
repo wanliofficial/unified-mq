@@ -9,7 +9,7 @@ S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/G
 本目录做的是两件事。第一件是把「一个合规客户端**必须**对上的契约」用**出厂代码本身**钉死成 golden vectors。也就是说：
 
 - 这些字节**不是编造**的 —— 每一条都由对应 app 的 `*_codec`（listener 跑的就是这份代码）从一个真实样例帧解析而来；样例帧逐字取自该协议的 `*_codec_SUITE`。
-- 一个 Java/Go 客户端「合规」当且仅当：它能**产出**这些 inbound 字节，并且**理解**这些 outbound 字节（对两族应答而言）与本契合同一致。
+- 一个 Java/Go 客户端「合规」当且仅当：它能**产出**这些 inbound 字节，并且**理解**这些 outbound 字节（对两族应答而言）与本契合同一致。终端在 socket 上只看得到 inbound→outbound；至于服务端把帧**发布到哪个 topic、body 是什么**，那是订阅端（服务端内）的契约面，记录在 `destination` / `expected_payload_hex`。
 
 第二件（较新）：用一个**第一方跨语言参考客户端**（我们自己的 Python，非 Erlang）对真实监听器验一遍应答路径 —— 见下节「换个运行时来验」。这仍是**第一方**证据，不关闭上面的第三方缺口。
 
@@ -27,6 +27,7 @@ S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/G
 | `outbound_reply_hex` | codec 级自动应答的**确切回包字节**；无则为 `null` |
 | `reply_note` | 当「有应答但不在 codec 层」或「按协议不该应答」时的说明 |
 | `destination` | 前端把解出的帧路由到的 topic |
+| `expected_payload_hex` | **订阅端在这条 topic 上收到的确切 body**——即 `*_publish` 模块写进 `#broker_message.payload` 的那个字段（SL651 `body`、HJ 212 `segment`、DL/T 376 `user_data`、DL/T 645 `data`、JT/T 808/1078 `body`）从 `decoded` 投影而来。这是**订阅端（服务端内）契约**，不是终端在 socket 上能看到的东西（终端只看 `inbound_hex`→`outbound_reply_hex`）；单独不发布的向量（M3 单分片、JT/T 808 未配对分包）为 `null` |
 
 本轮生成（2026-12-07，OTP 29，共 **18** 条向量）：
 
@@ -39,7 +40,7 @@ S13 收官时**没有**第三方客户端证据 —— 没有任何真实 Java/G
 | JT/T 808 | `loc_2013` / `loc_2019` / `split_a` / `split_b` | 2013 位置 / 2019 版本化位置 / 分包 1-of-2、2-of-2 |
 | JT/T 1078 | `video_p` / `audio` / `transparent` | 视频 P 帧 / 音频 / 透传（媒体体不透明，均无 1:1 重编码） |
 
-本轮全部 `decode_ok=true`；round-trip 除 JT/T 1078 三条（媒体体不透明）外均为 `true`。`outbound_reply_hex` 非 `null` 的只有 SL651 的 `timing_etx`/`ascii_etx` 与 HJ 212 的 `upload_cn2011_flag5`——其余见各自 `reply_note`（例如 SL651 M3 的 EOT/NAK、JT/T 808 的 0x8100 平台应答都在 conn 层，不在 codec 层）。
+本轮全部 `decode_ok=true`；round-trip 除 JT/T 1078 三条（媒体体不透明）外均为 `true`。`outbound_reply_hex` 非 `null` 的只有 SL651 的 `timing_etx`/`ascii_etx` 与 HJ 212 的 `upload_cn2011_flag5`——其余见各自 `reply_note`（例如 SL651 M3 的 EOT/NAK、JT/T 808 的 0x8100 平台应答都在 conn 层，不在 codec 层）。`expected_payload_hex` 除两条单独不发布的向量（SL651 `m3_packet_reassembly`、JT/T 808 `split_a`/`split_b`）外均非 `null`——即这些帧在各自 `destination` 上确有该 body。
 
 > 二进制字段（CRC 字节、BCD 地址、媒体体）在 JSON 里以 `\u00NN` 转义逐字节记录（合法 JSON 且无损）；可读文本字段（如 `station=01234`、`cn=2011`）是原样文本。
 
@@ -95,7 +96,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 `golden_vectors.json` 里的字节是契约，但光有字节不等于「服务器真会这么收、这么发」。三个 CT 套件把它接上：
 
 - **`s13_conformance_golden_SUITE`**（codec 级漂移护栏）：用出厂 codec 重算这些向量，逐字节 diff 已提交的 `golden_vectors.json`。任一 codec 改了行为、和契约对不上，CI 立刻红。
-- **`s13_e2e_conformance_SUITE`**（单前端真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`**，且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。
+- **`s13_e2e_conformance_SUITE`**（单前端真实监听器回放）：对每个向量，起真实内核 + 该协议前端（`port => 0` 临时端口），订阅其 `destination` topic，把该向量的 `inbound_hex` 原样 `gen_tcp:send` 进真实监听器，然后断言——**有帧落到该精确 `destination`、且订阅端收到的 body 逐字节 == `expected_payload_hex`**（此前只断言「是任意二进制」——服务器在正确 topic 上发个空/错 body 也能过；现在 body 错就红），且对两应答族（SL651 / HJ 212）**回包字节 == `outbound_reply_hex`**、对只入族**无回包**。多帧向量按协议语义回放：SL651 M3 单分片不发布（但连接仍存活、回 conn 层 ACK/NAK）、JT/T 808 分包两半到齐才合成一帧发布（其 body 由两半按 `pkg_seq` 拼接）、JT/T 1078 媒体帧 `send` 后关连接触发冲刷。
 - **`s13_multi_front_end_SUITE`**（六前端同框 + 并发回复隔离）：把**六个**前端一起起在**同一个**内核上（此前每个监听器套件只起一个），断言六族各自把帧落到互不相同的 `destination` 命名空间、不串扰；再对两应答族各开**三个并发客户端**、每个带**不同标识**（HJ 212 QN / SL651 站号，重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的标识**——这是单连接测试抓不到的「回复串到别的 socket」类 bug 的护栏。
 
 > 边界：这四个里前三个都是 **server 侧**证据——证明「我们发布的契约，服务器真的照做」，不是「第三方客户端照做」。
@@ -125,7 +126,7 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 
 - [ ] **客户端 → 前端（inbound）**：客户端发出的上行字节 == `inbound_hex`（或其同构等价帧，语义一致）；前端 `decoded` 与该客户端自报的字段逐一吻合。
 - [ ] **前端 → 客户端（outbound）**：前端回包字节 == `outbound_reply_hex`（仅 SL651 / HJ 212 有应答）；客户端能解析并认可该应答。
-- [ ] **发布落地**：前端把帧路由到 `destination` 所示 topic（订阅端可收到、`proto_meta` 正确）。
+- [ ] **发布落地**：前端把帧路由到 `destination` 所示 topic（订阅端可收到、`proto_meta` 正确、body 逐字节 == `expected_payload_hex`）；单独不发布的向量（M3 分片、未配对分包）确认**无**发布。
 - [ ] **异常帧**：客户端发一个坏 CRC / 坏分帧的帧，前端按该协议 `codec_SUITE` 记录的 `{error, bad_crc|bad_end|...}` 行为拒绝（连接不崩）。
 - [ ] **客户端实现信息**：记下客户端名称 + 版本 + 运行命令 + 原始抓包（pcap/日志），附在本目录 `results/` 下。
 
@@ -136,4 +137,4 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 - 前端**容量**（两族 socket 实测）：`docs/benchmarks/2026-12-07-s13-hj212-capacity.md`、`docs/benchmarks/2026-12-07-s13-sl651-capacity.md`。
 - 六族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`。
 - 各 app 的 `*_listener_SUITE`：六族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
-- 本目录补的是**互操作契约**（不是容量、不是 codec 成本），并明确标注「无第三方客户端已跑」。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布落地 + 应答字节）+ `s13_multi_front_end_SUITE`（六前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时）。
+- 本目录补的是**互操作契约**（不是容量、不是 codec 成本），并明确标注「无第三方客户端已跑」。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布**落地到精确 topic + body 逐字节**、应答字节）+ `s13_multi_front_end_SUITE`（六前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时）。
