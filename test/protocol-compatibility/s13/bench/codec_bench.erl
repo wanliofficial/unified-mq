@@ -1,23 +1,23 @@
 %% @doc S13 cross-family codec-cost bench.
 %%
 %% The HJ 212 capacity bench (`hj212_bench') reports the socket-level numbers
-%% for one family. The other five S13 families are the *same* front-end
+%% for one family. The other S13 families are the *same* front-end
 %% (ranch listener -> <proto>_conn -> <proto>_publish -> the same kernel seam),
 %% so their capacity differs from HJ 212 only by two things: codec cost (this
-%% bench) and whether the family answers an uplink (all six answer; only HJ 212
-%% and SL651 answer a *query*, which is what `hj212_bench' drives). This module
-%% closes the codec-cost half of that gap for all six families in one harness,
-%% so the per-frame numbers are measured identically and are directly
-%% comparable.
+%% bench) and whether the family answers an uplink (only HJ 212 and SL651 answer
+%% a *query*, which is what `hj212_bench' drives). This module closes the
+%% codec-cost half of that gap for all ten families in one harness, so the
+%% per-frame numbers are measured identically and are directly comparable.
 %%
 %% For each family it takes the canonical frame its own codec_SUITE proves
 %% round-trips (decode -> encode == original), then times, separately:
 %%   * decode-only  : `<proto>_codec:decode(Wire)'
 %%   * encode-only  : `<proto>_codec:encode(Map)'   (Map pre-decoded once)
 %% Both in microseconds per frame. The frames are the suite's own bytes (SL651,
-%% DLT376, DLT645, JT808, JT1078 literals; HJ 212 built by the codec so length +
-%% CRC are computed, never hand-written), so what is measured is the codec a real
-%% device's bytes would hit.
+%% DLT376, DLT645, JT808, JT1078 and the four P6-P9 families are the golden
+%% vector literals their conformance suites prove round-trip; HJ 212 built by
+%% the codec so length + CRC are computed, never hand-written), so what is
+%% measured is the codec a real device's bytes would hit.
 %%
 %% This is NOT part of `rebar3 ct'. It is compiled standalone and run with the
 %% project's ebin on the path; it loads no listener and binds no port.
@@ -77,15 +77,21 @@ prep(Codec, Wire) ->
     Wire = Codec:encode(Map),          %% assert round-trip
     Map.
 
-%% A family's canonical frame. SL651/DLT376/DLT645/JT808/JT1078 are the literal
-%% sample bytes from their codec_SUITE; HJ 212 is built by the codec (length +
-%% CRC computed, never hand-written) exactly as a station would emit.
+%% A family's canonical frame. SL651/DLT376/DLT645/JT808/JT1078 and the four
+%% P6-P9 families are the literal sample bytes their codec_SUITE (or the
+%% conformance golden vector set) proves round-trip; HJ 212 is built by the
+%% codec (length + CRC computed, never hand-written) exactly as a station would
+%% emit.
 sample_frames() ->
     [ {sl651, sl651_codec, sl651_frame()}
     , {dlt376, dlt376_codec, dlt376_frame()}
     , {dlt645, dlt645_codec, dlt645_frame()}
     , {jt808, jt808_codec, jt808_frame()}
     , {jt1078, jt1078_codec, jt1078_frame()}
+    , {jt809, jt809_codec, jt809_frame()}
+    , {jt905, jt905_codec, jt905_frame()}
+    , {jt32960, jt32960_codec, jt32960_frame()}
+    , {jtactive, jtactive_codec, jtactive_frame()}
     , {hj212, hj212_codec, hj212_frame()} ].
 
 sl651_frame() ->
@@ -112,6 +118,32 @@ jt808_frame() ->
 jt1078_frame() ->
     binary:decode_hex(
       list_to_binary("3031636481E20001011234567810011000000000000003E8028000280005000001AABB")).
+
+%% P6-P9: the exact golden-vector literals conformance_golden.erl pins, each
+%% already asserted decode_ok + byte-for-byte round-trip by the conformance
+%% suites. JT/T 809 uses the 2011 72-byte login (the 2019 8-byte time is
+%% config-explicit, so the plain decode/1 measures the 2011 path).
+
+jt809_frame() ->
+    binary:decode_hex(
+      list_to_binary("5B000000480000008510010133EFB8010000000000270F"
+                     "0133EFB832303138303932303132372E302E302E31"
+                     "00000000000000000000000000000000000000000000000329"
+                     "6A915D")).
+
+jt905_frame() ->
+    binary:decode_hex(
+      list_to_binary("7E020000271122334455660001000000010000000200BA7F0E07E4F11C003C00"
+                     "2110152110100104000004B00202006F0302006F1C7E")).
+
+jt32960_frame() ->
+    binary:decode_hex(
+      list_to_binary("232307FE3132333435363738390000000000000000010000C9")).
+
+jtactive_frame() ->
+    binary:decode_hex(
+      list_to_binary("30316364616C61726D2E786C737800000000000000000000000000000000000000"
+                     "00000000000000000000000000000000000000000000000001000000050102030405")).
 
 hj212_frame() ->
     %% Built from a real CN=2011 upload segment (the codec suite's ?UPLOAD), so

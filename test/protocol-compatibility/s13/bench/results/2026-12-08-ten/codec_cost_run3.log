@@ -1,0 +1,15 @@
+[codec_bench] wrote /home/wanli/workspace/unified-mq/test/protocol-compatibility/s13/bench/results/2026-12-08-ten/codec_cost.json
+
+== S13 codec cost (50000 iters, 29) ==
+family   codec         bytes    decode_us    encode_us
+sl651    sl651_code       20         2.18         2.50
+dlt376   dlt376_cod       18         0.70         0.48
+dlt645   dlt645_cod       16         1.66         1.22
+jt808    jt808_code       34         3.72         3.00
+jt1078   jt1078_cod       35         0.52         0.42
+jt809    jt809_code       72        11.36        10.84
+jt905    jt905_code       54         4.82         3.90
+jt32960  jt32960_co       25         0.94         0.98
+jtactive jtactive_c       67         4.38         0.88
+hj212    hj212_code      153       105.72        14.76
+

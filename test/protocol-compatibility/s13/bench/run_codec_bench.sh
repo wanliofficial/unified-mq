@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S13 cross-family codec-cost bench: measure decode/encode us/frame for all six
+# S13 cross-family codec-cost bench: measure decode/encode us/frame for all ten
 # S13 protocol codecs in one harness, so the per-frame numbers are directly
 # comparable. Pure CPU -- boots no listener, binds no port, touches no disk.
 #
@@ -13,7 +13,7 @@ mkdir -p "$TMPDIR"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../../../.." && pwd)"
-RESULTS="$HERE/results"
+RESULTS="${BENCH_RESULTS:-$HERE/results}"
 mkdir -p "$RESULTS"
 
 echo "[bench] building the project..."
