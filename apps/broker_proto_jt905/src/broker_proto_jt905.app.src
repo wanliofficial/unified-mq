@@ -1,0 +1,22 @@
+{application, broker_proto_jt905, [
+    {description, "JT/T 905 taxi front-end: TCP server listener, own 7E-escaped frame codec, uplink landing"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {mod, {broker_proto_jt905_app, []}},
+    {applications, [kernel, stdlib, sasl, ssl, ranch,
+                    broker_core, broker_metrics, broker_router, broker_queue,
+                    broker_subscription, broker_event, broker_security,
+                    broker_retain]},
+    {env, [
+        {enabled, false},
+        %% `[#{port => 8905}]'; CT uses `#{port => 0}' so the kernel picks.
+        {listeners, []},
+        {max_frame_bytes, 8192},
+        {max_buffer_bytes, 65536},
+        {idle_timeout_ms, 300000},
+        {max_connections, 1024},
+        %% Destination prefix: `jt905/<isu-hex>/<msg-id-hex>'.
+        {destination_prefix, <<"jt905">>},
+        {tenant_id, undefined}
+    ]}
+]}.

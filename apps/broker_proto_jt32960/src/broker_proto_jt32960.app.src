@@ -1,0 +1,22 @@
+{application, broker_proto_jt32960, [
+    {description, "GB/T 32960 new-energy vehicle front-end: TCP server listener, own ## frame codec with BCC, uplink landing"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {mod, {broker_proto_jt32960_app, []}},
+    {applications, [kernel, stdlib, sasl, ssl, ranch,
+                    broker_core, broker_metrics, broker_router, broker_queue,
+                    broker_subscription, broker_event, broker_security,
+                    broker_retain]},
+    {env, [
+        {enabled, false},
+        %% `[#{port => 32960}]'; CT uses `#{port => 0}' so the kernel picks.
+        {listeners, []},
+        {max_frame_bytes, 8192},
+        {max_buffer_bytes, 65536},
+        {idle_timeout_ms, 300000},
+        {max_connections, 1024},
+        %% Destination prefix: `jt32960/<vin>/<msg-id-hex>'.
+        {destination_prefix, <<"jt32960">>},
+        {tenant_id, undefined}
+    ]}
+]}.

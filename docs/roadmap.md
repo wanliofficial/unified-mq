@@ -589,9 +589,9 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 ---
 
-## 15. S13 — 行业遥测协议前端（**全部交付**：SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 + JT/T 808 + JT/T 1078 已交付）
+## 15. S13 — 行业遥测协议前端（**全部交付**：SL651-2014 + HJ 212-2017 + DL/T 376.1 + DL/T 645-2007 + JT/T 808 + JT/T 1078 + JT/T 809 + JT/T 905 + GB/T 32960 + JT/T 主动安全附件 已交付）
 
-> 目标：为 UnifiedMQ 增加 5 个行业遥测协议族（6 个协议规范）的**非串口**前端，复用既有 `broker_router` destination + `broker_queue` WAL + `broker_subscription` 投递语义。总控计划与各子计划在 `docs/superpowers/plans/2026-12-05-*`。
+> 目标：为 UnifiedMQ 增加行业遥测协议族的**非串口**前端，复用既有 `broker_router` destination + `broker_queue` WAL + `broker_subscription` 投递语义。总控计划与各子计划在 `docs/superpowers/plans/2026-12-05-*`。首批 6 个协议交付后，2026-12-07 追加 JT/T 809、JT/T 905、GB/T 32960、主动安全附件 4 个前端。
 
 ### 15.1 范围裁决
 
@@ -603,6 +603,10 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | DL/T 645-2007 电能表 | ✅ **已交付（S13 P3，仅 TCP）** | TCP | 串口 RTU 主/从 |
 | JT/T 808 车联网 | ✅ **已交付（S13 P4）** | TCP（服务端） | 区域/苏标/粤标主动安全业务逻辑 |
 | JT/T 1078 音视频 | ✅ **已交付（S13 P5，只收流落地）** | TCP | 转码 / RTP / FLV / HLS / WS 分发 |
+| JT/T 809 平台间数据交换 | ✅ **已交付（S13 追加，只收上行）** | TCP（服务端） | 平台登录/应答等平台业务 |
+| JT/T 905 出租汽车 | ✅ **已交付（S13 追加，只收上行）** | TCP（服务端） | 平台应答/下发 |
+| GB/T 32960 新能源汽车 | ✅ **已交付（S13 追加，只收明文上行）** | TCP（服务端） | RSA/AES 加密体解密 |
+| JT/T 主动安全附件 | ✅ **已交付（S13 追加，只收块）** | TCP（服务端） | 文件重组/上传应答 |
 
 ### 15.2 分期
 
@@ -614,6 +618,10 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | P3 | DL/T 645-2007 TCP（`+0x33` 数据域、前导 FE，**已交付**） | P0 验收通过 |
 | P4 | JT/T 808（0x7E 转义 + XOR + BCD 手机号 + 分包，**已交付**） | P0 验收通过 |
 | P5 | JT/T 1078（复用 JT808 信令 + 媒体连接聚合落地，**已交付**） | P4 验收通过 |
+| P6 | JT/T 809 平台间数据交换（`5B`/`5D` 转义 + CRC16，**已交付**） | 模板稳定 |
+| P7 | JT/T 905 出租汽车（`7E` + 6 字节 BCD ISU，**已交付**） | 模板稳定 |
+| P8 | GB/T 32960 新能源汽车（`##` + 长度 + BCC，**已交付**） | 模板稳定 |
+| P9 | JT/T 主动安全附件（`30 31 63 64` + 文件名/偏移/长度，**已交付**） | 模板稳定 |
 
 ### 15.3 已交付：SL651-2014（S13-A，2026-12-05）
 
@@ -689,6 +697,48 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 
 **状态口径**：**S13 六个代码期全部交付、S13 整体收口**（**P0** SL651-2014 → **P1** HJ 212-2017 → **P2** DL/T 376.1 → **P3** DL/T 645-2007〔仅 TCP〕→ **P4** JT/T 808 → **P5** JT/T 1078〔只收流落地〕）。六个非串口行业遥测前端 app（ADR-039~044），出厂默认 `enabled => false` 零 socket、复用 `coap_resource` 同一 publish 缝隙（`broker_event:apply_policy/2` → `broker_router_hash:route/3` → `broker_queue:append/3` → `broker_subscription:dispatch/2`）。每期均按本门禁逐条实跑签认；P5 收口时全量 `rebar3 ct` **2599/2599 全绿**（0 failed / 0 skipped）、`dialyzer` 仅 1 条既有告警、`xref` 8 条 test-only unused export、`rebar3 as prod release` 装配成功、六 app 出厂零 socket 全部实测通过。分支 `feature/industry-protocol-frontends` 已快进合并入 `main`（`526d2ee..c473d57`）并推送 `origin/main`，`progress.md` 头部状态与基线（**2599/2599**）已同步。
 
+**2026-12-07 追加**：`SmallChi` 系列 C# 仓库再落四个前端——**JT/T 809**（平台间数据交换，`5B`/`5D` + CRC-16/CCITT-FALSE，ADR-045）、**JT/T 905**（出租汽车，`7E` + 6 字节 BCD ISU，ADR-046）、**GB/T 32960**（新能源汽车，`##` + 长度 + BCC，只落明文，ADR-047）、**JT/T 主动安全附件**（`30 31 63 64` + 文件名/偏移/长度，ADR-048）。四个 app（`broker_proto_jt809` / `jt905` / `jt32960` / `jtactive`）同为出厂 `enabled => false` 零 socket、只收上行不回任何字节、复用同一 publish 缝隙；验收为 16 个套件 **104/104**（各 app 4 例 app 姿态 + codec/frame/listener），全量 `rebar3 ct` **2734/2734 全绿（185 套件）**、`dialyzer` 仅 1 条既有告警（`pulsar_conn.erl:238`，四个新 app 零新增；过程中据 dialyzer 修掉 `jt809_codec` 的 `packet()` 类型缺 `wire_length` 键这一真实缺陷）、`xref` 504 条全为 unused export（其中四个新 app 32 条 test-only，无 undefined/unreachable）、`rebar3 release` 装配 `unified_mq-0.1.0` 成功且四个新 app 在 release 内出厂 `enabled => false` / `listeners => []` 逐一核对通过。
+
+### 15.10 已交付：JT/T 809 平台间数据交换（S13 追加，2026-12-07）
+
+- **app**：`apps/broker_proto_jt809/`（app/sup/listener/conn + `jt809_codec`/`jt809_frame`/`jt809_publish`），出厂 `enabled => false` 零 socket。
+- **线格式**：`5B` + MsgLength 4（BE）+ MsgSN 4（BE）+ BusinessType 2（BE）+ MsgGNSSCENTERID 4（BE）+ Version 3 + EncryptFlag 1 + EncryptKey 4（BE）+ `[Time 8 仅 2019]` + Body + CRC16 2（BE）+ `5D`；`5B→5A01`/`5A→5A02`/`5D→5E01`/`5E→5E02` 转义；MsgLength 为未转义整帧长（含定界符与 CRC），固定长 2011 26 / 2019 34；CRC-16/CCITT-FALSE 覆盖 header+body；2019 版靠配置 `version2019` 选择。
+- **destination**：`jt809/<gnss-center-id-hex>/<business-type-hex>`；交换类业务另带 `vehicle_no/vehicle_color/sub_business_type` 元数据。
+- **边界**：**只收上行**、**不回任何字节**（登录/注销/链路检测应答等平台业务未做）；加密体只透传不解密。
+- **ADR**：`docs/adr/045-jt809-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.33。
+- **测试**：4 套件（app 4 / codec 9 / frame 6 / listener 6 = 25 例），出厂零 socket 与凭据门控、C# 登录向量逐字节、转义往返、2019 时间头、坏 CRC/坏头、粘包拆包噪声、真实 WAL 发布、真实 TCP 落地与空闲超时。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例（示例端口 8509）。
+
+### 15.11 已交付：JT/T 905 出租汽车（S13 追加，2026-12-07）
+
+- **app**：`apps/broker_proto_jt905/`（app/sup/listener/conn + `jt905_codec`/`jt905_frame`/`jt905_publish`），出厂 `enabled => false` 零 socket。
+- **线格式**：`7E` + MsgID 2（BE）+ DataLength 2（BE）+ ISU 6（BCD）+ MsgNum 2（BE）+ Body + XOR 1 + `7E`；`7D 01→7D`/`7D 02→7E` 转义；无 2019 头、无分包项。
+- **destination**：`jt905/<isu-hex>/<msg-id-hex>`。
+- **边界**：**只收上行**、**不回任何字节**；仅 6 字节 BCD ISU；不做消息体业务解析。
+- **ADR**：`docs/adr/046-jt905-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.34。
+- **测试**：4 套件（app 4 / codec 9 / frame 6 / listener 5 = 24 例），出厂零 socket 与凭据门控、C# `0x0200` 向量逐字节、转义往返、坏校验/坏头、粘包拆包噪声、真实 WAL 发布、真实 TCP 落地与空闲超时。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例（示例端口 8905）。
+
+### 15.12 已交付：GB/T 32960 新能源汽车（S13 追加，2026-12-07）
+
+- **app**：`apps/broker_proto_jt32960/`（app/sup/listener/conn + `jt32960_codec`/`jt32960_frame`/`jt32960_publish`），出厂 `enabled => false` 零 socket。
+- **线格式**：`23 23` + MsgID 1 + AskID 1 + VIN 17（ASCII，NUL 填充）+ EncryptMethod 1 + DataUnitLength 2（BE）+ DataUnit + BCC 1；BCC = `[2..len-2]` 逐字节异或；无转义，靠长度自定界。
+- **destination**：`jt32960/<vin>/<msg-id-hex>`。
+- **边界**：**只收上行**、**不回任何字节**；**仅 `EncryptMethod=0x01` 明文**，RSA/AES 体拒绝落地；数据单元业务明细不解析。
+- **ADR**：`docs/adr/047-jt32960-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.35。
+- **测试**：4 套件（app 4 / codec 12 / frame 8 / listener 6 = 30 例），出厂零 socket 与凭据门控、C# 心跳/登入向量逐字节、BCC、VIN 去填充、短头/短体、坏 BCC/坏头、加密体拒绝、体含 `##`、伪魔法字重同步、真实 WAL 发布、真实 TCP 落地与空闲超时。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例（示例端口 32960）。
+
+### 15.13 已交付：JT/T 主动安全附件（S13 追加，2026-12-07）
+
+- **app**：`apps/broker_proto_jtactive/`（app/sup/listener/conn + `jtactive_codec`/`jtactive_frame`/`jtactive_publish`），出厂 `enabled => false` 零 socket。
+- **线格式**：`30 31 63 64` + FileName 50（UTF-8，NUL 填充）+ Offset 4（BE）+ Length 4（BE）+ Body；头长 62，整帧 = 62+Length；无转义/无校验，靠长度自定界。
+- **destination**：`jtactive/<file-name>`（同文件不同块落同一 destination，消费侧按 `offset` 拼接）。
+- **边界**：**只收块**、**不回任何字节**；**不重组文件**；魔法字与 JT/T 1078 相同，必须分端口。
+- **ADR**：`docs/adr/048-jtactive-frontend-boundary.md`；兼容性：`docs/protocol-compatibility.md` §2 矩阵行 + §4.36。
+- **测试**：4 套件（app 4 / codec 8 / frame 7 / listener 6 = 25 例），出厂零 socket 与凭据门控、C# 附件向量逐字节、文件名去填充、零长体、同文件多偏移、短头/短体、坏头、体含魔法字、伪魔法字重同步、真实 WAL 发布、真实 TCP 落地、offset/length 元数据与空闲超时。
+- **发布**：`rebar.config` 的 `relx` 与 `quic` profile app 列表均已注册；`config/sys.config.src` 已加默认关闭示例（示例端口 8618）。
+
 ---
 
 ## 16. 附录
@@ -729,6 +779,10 @@ S11-F（Observe 跨节点与崩溃恢复）按「spec → 11 个 Task → 文档
 | ADR-042 | DL/T 645-2007 电能表前端边界：仅 TCP、自写二进制帧编解码、只发布上行、不做任何应答 | S13 P3（已采纳） |
 | ADR-043 | JT/T 808 车联网前端边界：自写 0x7E 转义帧编解码、分包重组、只发布上行、不做平台应答与主动安全业务 | S13 P4（已采纳） |
 | ADR-044 | JT/T 1078 音视频流前端边界：自写媒体包头编解码、按 {sim,channel,pt} 帧聚合、只收流落地、不转码不分发 | S13 P5（已采纳） |
+| ADR-045 | JT/T 809 平台间数据交换前端边界：自写 5B/5D 转义帧 + CRC16 编解码、只收上行、不回任何字节 | S13 追加（已采纳） |
+| ADR-046 | JT/T 905 出租汽车前端边界：自写 7E 转义帧编解码、6 字节 BCD ISU、只收上行、不回任何字节 | S13 追加（已采纳） |
+| ADR-047 | GB/T 32960 新能源汽车前端边界：自写 `##` + BCC 帧编解码、只收明文上行、加密体拒绝落地 | S13 追加（已采纳） |
+| ADR-048 | JT/T 主动安全附件前端边界：自写 `30 31 63 64` 附件帧编解码、按块落地、不重组文件 | S13 追加（已采纳） |
 
 ### 15.2 文档产出物
 

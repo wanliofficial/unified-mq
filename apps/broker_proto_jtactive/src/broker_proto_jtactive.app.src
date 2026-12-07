@@ -1,0 +1,23 @@
+{application, broker_proto_jtactive, [
+    {description, "JT/T active-safety attachment front-end: TCP server listener, own 30 31 63 64 attachment codec, chunk uplink landing"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {mod, {broker_proto_jtactive_app, []}},
+    {applications, [kernel, stdlib, sasl, ssl, ranch,
+                    broker_core, broker_metrics, broker_router, broker_queue,
+                    broker_subscription, broker_event, broker_security,
+                    broker_retain]},
+    {env, [
+        {enabled, false},
+        %% `[#{port => 8618}]'; CT uses `#{port => 0}' so the kernel picks.
+        {listeners, []},
+        %% 64 KiB attachment chunks plus the 62-byte header.
+        {max_frame_bytes, 131072},
+        {max_buffer_bytes, 262144},
+        {idle_timeout_ms, 300000},
+        {max_connections, 1024},
+        %% Destination prefix: `jtactive/<file-name>'.
+        {destination_prefix, <<"jtactive">>},
+        {tenant_id, undefined}
+    ]}
+]}.

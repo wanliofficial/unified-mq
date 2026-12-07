@@ -630,6 +630,65 @@
     {idle_timeout_ms, 300000}
   ]},
 
+  {broker_proto_jt809, [
+    %% S13 追加：JT/T 809（2011/2019）平台间数据交换前端，只收不发。
+    %% 出厂关闭：不设置 `enabled => true' 就不开端口。
+    %%   {enabled, true},
+    %%   {listeners, [#{port => 8509, ip => {0,0,0,0}}]},
+    {enabled, false},
+    {listeners, []},
+    %% 2019 版在报文头尾部多 8 字节 UTC 时间，线格式不自我标识，需显式选择。
+    {version2019, false},
+    %% destination 前缀：最终为 `jt809/<gnss-center-id-hex>/<business-type-hex>'。
+    {destination_prefix, <<"jt809">>},
+    {max_frame_bytes, 8192},
+    {max_buffer_bytes, 65536},
+    {idle_timeout_ms, 300000}
+  ]},
+
+  {broker_proto_jt905, [
+    %% S13 追加：JT/T 905 出租汽车前端，只收不发。
+    %% 出厂关闭：不设置 `enabled => true' 就不开端口。
+    %%   {enabled, true},
+    %%   {listeners, [#{port => 8905, ip => {0,0,0,0}}]},
+    {enabled, false},
+    {listeners, []},
+    %% destination 前缀：最终为 `jt905/<isu-hex>/<msg-id-hex>'。
+    {destination_prefix, <<"jt905">>},
+    {max_frame_bytes, 8192},
+    {max_buffer_bytes, 65536},
+    {idle_timeout_ms, 300000}
+  ]},
+
+  {broker_proto_jt32960, [
+    %% S13 追加：GB/T 32960 新能源汽车前端，只收不发。
+    %% 出厂关闭：不设置 `enabled => true' 就不开端口。
+    %%   {enabled, true},
+    %%   {listeners, [#{port => 32960, ip => {0,0,0,0}}]},
+    {enabled, false},
+    {listeners, []},
+    %% destination 前缀：最终为 `jt32960/<vin>/<msg-id-hex>'。
+    {destination_prefix, <<"jt32960">>},
+    {max_frame_bytes, 8192},
+    {max_buffer_bytes, 65536},
+    {idle_timeout_ms, 300000}
+  ]},
+
+  {broker_proto_jtactive, [
+    %% S13 追加：JT/T 主动安全附件服务端，只收不发。附件块可达 64 KiB。
+    %% 出厂关闭：不设置 `enabled => true' 就不开端口。
+    %%   {enabled, true},
+    %%   {listeners, [#{port => 8618, ip => {0,0,0,0}}]},
+    {enabled, false},
+    {listeners, []},
+    %% destination 前缀：最终为 `jtactive/<file-name>'。
+    {destination_prefix, <<"jtactive">>},
+    %% 62 字节头 + 64 KiB 数据体，留余量。
+    {max_frame_bytes, 131072},
+    {max_buffer_bytes, 262144},
+    {idle_timeout_ms, 300000}
+  ]},
+
   {broker_meta, [
     %% S4 control plane: Mnesia appends `Mnesia.<node>' below this directory.
     %% Absolute and OUTSIDE the release tree (J8), in its own subdirectory so

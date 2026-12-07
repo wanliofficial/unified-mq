@@ -67,6 +67,10 @@ S5 为每个协议交付「一份独立测试套件 + 能力矩阵的一行」�
 | DL/T 645-2007（电能表，S13 P3，**仅 TCP**） | **已支持（只收上行；TCP 二进制转义帧；逐帧独立发布；不做任何应答；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `dlt645_codec` 解码 `[前导 FE*]` + `68` + 地址域 6（BCD，低字节先发）+ `68` + 控制码 1 + 数据长度 1 + 数据域（线上每字节 `+0x33`，解码 `-0x33`）+ 算术校验和 1（第一个 `68` 到数据域末模 256，含地址/第二 `68`/控制/长度/编码数据，**不含前导**）+ `16`；`dlt645_frame` 处理粘包/拆包/噪声/前导重同步与缓冲上限（`max_frame_bytes` 267 / `max_buffer_bytes` 65536）；destination = `dlt645/<addr-bcd-hex>`（显示序 6 字节地址大写十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 解码后的数据域、`proto_meta` 含 `addr/addr_bcd/control/func_code/is_response/abnormal/data_len/checksum/preamble_len`；**不回任何字节**（主从问答的协议侧留给平台）；凭据 6 字节地址不是身份，`require_auth` 命名 `dlt645` 时拒绝启动 | **仅 TCP**（串口 RTU 主/从全部排除）；**仅上行**（不充当主站发请求、也不回响应）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `68` 重扫，无法区分「坏帧」与「噪声里的伪 `68`」；流式路径不保留前导计数；见 ADR-042 与 §4.30 | `apps/broker_proto_dlt645/test/`（CT 5 套件，共 32 例：app/codec/frame/publish/listener） |
 | JT/T 808（车联网，S13 P4） | **已支持（只收上行；TCP `0x7E` 定界 + 转义 + XOR；分包重组；逐消息独立发布；不回任何字节；不做主动安全业务；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt808_codec` 解码 `7E` + MsgID 2（BE）+ 消息体属性 2（BE）+ `[版本 1 = 0x01 + 手机号 10（BCD）]` 或 `手机号 6（BCD）` + 流水号 2（BE）+ `[总包数 2 | 包序号 2]`（分包项共 4 字节，无 pkg id）+ 消息体（BodyLen）+ XOR 校验 1 + `7E`；正文 `7D 01`→`7D`、`7D 02`→`7E` 转义还原（裸 `7E` 只在边界）；消息体属性低 10 位（`0x03FF`）= BodyLen、bit13（`0x2000`）= 分包、bit14（`0x4000`）= 2019 版、bit10（`0x0400`）= RSA；头长（不含 CS/定界）2013 不分包 12 / 2013 分包 16 / 2019 不分包 17 / 2019 分包 21；`jt808_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 8192 / `max_buffer_bytes` 65536）；`jt808_reassembly` 按 `{手机号,消息ID,流水号}` 有界重组分包、集齐后清分包位并拼接消息体；destination = `jt808/<phone-hex>/<msg-id-hex>`（手机号原始字节大写十六进制 + 4 位消息 ID 十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 原始消息体（不含帧头/属性/手机号/流水号/分包项/校验/定界）、`proto_meta` 含 `phone/phone_hex/msg_id/msg_id_name/version2019/seq/has_pkg/pkg_total/pkg_seq/pkg_pieces/body_attr/body_len/checksum/reassembled`；凭据 6/10 字节 BCD 手机号不是身份，`require_auth` 命名 `jt808` 时拒绝启动 | **仅上行**（下行业务命令未做）；**不做平台应答**（`0x8001`/`0x8100`/`0x9105` 等应答需平台侧另实现，与 SL651/HJ 212 的链路/命令应答不同）；**不做主动安全业务**（区域/苏标/粤标报警判定、驾驶行为分析留平台）；**不做消息体业务解析**（`payload` 是原始字节）；明文 TCP、无 ACL 身份；TCP 坏帧丢弃后从下一 `7E` 重扫，无法区分「坏帧」与「噪声里的伪 `7E`」；分包键 `{手机号,消息ID,流水号}` 在终端复用时理论上有串键风险；见 ADR-043 与 §4.31 | `apps/broker_proto_jt808/test/`（CT 6 套件，共 39 例：app/codec/frame/reassembly/publish/listener） |
 | JT/T 1078（音视频，S13 P5，**只收流落地**） | **已支持（只收上行媒体流；TCP `30 31 63 64` 魔法字定界；按 `{sim,channel,pt}` 帧聚合为不透明 blob；逐帧独立发布；不转码/不重封装/不分发；不回任何字节；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt1078_codec` 解码 `30 31 63 64` + V/P/X/CC（`0x81`）+ M/PT + 包序号 2（BE）+ SIM（BCD[`sim_bytes`]，2016 为 6、粤标为 10）+ 逻辑通道 1 + 数据类型/分包标记 1（DataType 0=I/1=P/2=B/3=音频/4=透传；Subpackage 0=原子/1=首/2=中/3=末）+ `[时间戳 8]`（透传无）+ `[LastI 2 + LastF 2]`（仅视频）+ 数据体长度 2（BE）+ 数据体；头长（`sim_bytes=6`，含魔法）视频 30 / 音频 26 / 透传 18，长度字偏移视频 28 / 音频 24 / 透传 16；无转义、无校验、无填充，靠魔法字与长度字分帧；`jt1078_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_packet_bytes` 2048 / `max_buffer_bytes` 65536）；`jt1078_aggregate` 按 `{sim,channel,pt}` 把媒体体按到达顺序聚合、在帧边界（`M=1` 或原子/末包）emit 一个 blob、超 `max_stream_bytes` 截断并标 `truncated`、关闭/空闲时 flush 半帧、`max_streams` 限并发累加器；destination = `jt1078/<sim-hex>/<channel-hex>`（SIM 原始字节大写十六进制 + 2 位通道十六进制），走与 `coap_resource` **同一** publish 缝隙，`payload` = 该帧原始媒体体（不含魔法/固定头/长度字）、`proto_meta` 含 `sim/sim_hex/channel/payload_type/payload_type_name/data_type/data_type_name/stream_type/sn_first/sn_last/packet_count/bytes/truncated/frame_boundary/timestamp/last_iframe_interval/last_frame_interval`；凭据 6/10 字节 BCD SIM 不是身份，`require_auth` 命名 `jt1078` 时拒绝启动 | **只收流落地**（不转码、不重封装 FLV/HLS/PS、不做 RTP/WS 分发、不解析媒体负载语义）；**不回任何字节**（媒体连接无应答；控制信令 `0x9101`/`0x9102`/`0x9105` 由 P4 的 JT/T 808 通道负责）；明文 TCP、无 ACL 身份；坏包头丢弃一字节后重扫，无法区分「坏帧」与「噪声里的伪 `30 31 63 64`」；同通道同 PT 交错发多帧而未置位边界标志时理论上有跨帧拼接；仅支持 `sim_bytes=6`（2016）与 `10`（粤标）；见 ADR-044 与 §4.32 | `apps/broker_proto_jt1078/test/`（CT 6 套件，共 39 例：app/codec/frame/aggregate/publish/listener） |
+| JT/T 809（平台间数据交换，S13 追加） | **已支持（只收上行；TCP `5B`/`5D` 定界 + 转义 + CRC-16/CCITT-FALSE；2011/2019 二态；逐帧独立发布；不回任何字节；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt809_codec` 解码 `5B` + MsgLength 4（BE）+ MsgSN 4（BE）+ BusinessType 2（BE）+ MsgGNSSCENTERID 4（BE）+ Version 3 + EncryptFlag 1 + EncryptKey 4（BE）+ `[Time 8，仅 2019]` + 报文体 + CRC16 2（BE）+ `5D`；两定界符之间 `5B→5A01`/`5A→5A02`/`5D→5E01`/`5E→5E02` 转义；MsgLength = 未转义整帧长（含定界符与 CRC），固定长 2011 26 / 2019 34；CRC-16/CCITT-FALSE（poly `0x1021` init `0xFFFF` 无反射无终值异或）覆盖 head+body；`jt809_frame` 处理粘包/拆包/噪声重同步与缓冲上限；destination = `jt809/<gnss-center-id-hex>/<business-type-hex>`，走与 `coap_resource` **同一** publish 缝隙，`payload` = 报文体原始字节，`proto_meta` 含 `msg_sn/business_type/business_type_name/gnss_center_id/version/encrypt_flag/encrypt_key/version2019/time/body_len/checksum`，交换类业务另加 `vehicle_no/vehicle_color/sub_business_type`；4 字节 GNSS 中心号不是身份，`require_auth` 命名 `jt809` 时拒绝启动 | **只收上行**、**不回任何字节**（登录/注销/链路检测应答等平台业务未做）；**2019 版靠配置 `version2019` 选择**（线格式不自我标识）；加密体只透传 `encrypt_flag/encrypt_key` 不解密；子业务体不建模；见 ADR-045 与 §4.33 | `apps/broker_proto_jt809/test/`（CT 4 套件，共 25 例：app/codec/frame/listener） |
+| JT/T 905（出租汽车，S13 追加） | **已支持（只收上行；TCP `7E` 定界 + 转义 + XOR；6 字节 BCD ISU；无 2019 头/无分包；逐帧独立发布；不回任何字节；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt905_codec` 解码 `7E` + MsgID 2（BE）+ DataLength 2（BE）+ ISU 6（BCD）+ MsgNum 2（BE）+ 消息体 + XOR 校验 1 + `7E`；正文字节 `7D 01`→`7D`、`7D 02`→`7E` 转义还原；`jt905_frame` 处理粘包/拆包/噪声重同步与缓冲上限；destination = `jt905/<isu-hex>/<msg-id-hex>`，走同一 publish 缝隙，`payload` = 消息体原始字节，`proto_meta` 含 `isu/isu_hex/msg_id/msg_id_name/msg_num/body_len/checksum`；6 字节 BCD ISU 不是身份，`require_auth` 命名 `jt905` 时拒绝启动 | **只收上行**、**不回任何字节**（通用/注册/控制等平台侧消息未做）；**仅 6 字节 BCD ISU**；不做消息体业务解析；见 ADR-046 与 §4.34 | `apps/broker_proto_jt905/test/`（CT 4 套件，共 24 例：app/codec/frame/listener） |
+| GB/T 32960（新能源汽车，S13 追加） | **已支持（只收上行；TCP `##` 起头 + 数据单元长度自定界 + BCC 异或；明文体落地、加密体拒绝；逐帧独立发布；不回任何字节；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jt32960_codec` 解码 `23 23` + MsgID 1 + AskID 1 + VIN 17（ASCII，NUL 填充）+ EncryptMethod 1 + DataUnitLength 2（BE）+ DataUnit + BCC 1；BCC = MsgID 到数据单元末（`[2..len-2]`）逐字节异或；无转义，靠长度自定界（体里的 `##` 不是帧起点）；`jt32960_frame` 处理粘包/拆包/噪声重同步与缓冲上限，伪魔法字/不可信长度丢一字节重扫；destination = `jt32960/<vin>/<msg-id-hex>`，走同一 publish 缝隙，`payload` = 数据单元原始字节，`proto_meta` 含 `vin/msg_id/msg_id_name/ask_id/encrypt_method/data_unit_length/checksum`；17 字节 VIN 不是身份，`require_auth` 命名 `jt32960` 时拒绝启动 | **只收上行**、**不回任何字节**（平台应答/时间同步/查询/设置/控制未做）；**仅 `EncryptMethod=0x01` 明文**，RSA/AES 体拒绝落地；数据单元业务明细不解析；见 ADR-047 与 §4.35 | `apps/broker_proto_jt32960/test/`（CT 4 套件，共 30 例：app/codec/frame/listener） |
+| JT/T 主动安全附件（S13 追加） | **已支持（只收块；TCP `30 31 63 64` 魔法字 + 文件名/偏移/长度；按块独立发布；不重组文件；不回任何字节；出厂 `enabled => false` 零 socket）** | TCP listener（默认不监听，CT 用 `port => 0`）：自写 `jtactive_codec` 解码 `30 31 63 64` + FileName 50（UTF-8，NUL 填充）+ Offset 4（BE）+ Length 4（BE）+ Body(Length)；头长 62，整帧 = 62+Length；无转义/无校验，靠长度自定界；`jtactive_frame` 处理粘包/拆包/噪声重同步与缓冲上限（`max_frame_bytes` 131072 / `max_buffer_bytes` 262144）；destination = `jtactive/<file-name>`，同一文件不同块落同一 destination，走同一 publish 缝隙，`payload` = 块原始字节，`proto_meta` 含 `file_name/file_name_raw/offset/length`；文件名与偏移不是身份，`require_auth` 命名 `jtactive` 时拒绝启动 | **只收块**、**不回任何字节**（上传/查询应答未做）；**不重组文件**（按 `offset` 拼接归消费侧）；文件名含 `/` 会进 destination；魔法字与 JT/T 1078 相同，必须分端口；不做附件内容解析；见 ADR-048 与 §4.36 | `apps/broker_proto_jtactive/test/`（CT 4 套件，共 25 例：app/codec/frame/listener） |
 
 **S9-F（2026-11-12）真实第三方客户端验证**：三个 agent 协议各用**上游官方 SDK** 跑过端到端证据——
 MCP `mcp 2.3.0`（§4.17.9）、ACP `agent-client-protocol 1.0.0`（§4.18.8）、A2A `a2a-sdk 1.3.0`
@@ -2662,6 +2666,167 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 | `jt1078_aggregate_SUITE` | 7 | 原子帧即发、分片末包重组、sim-hex 大小写、独立键不混、上限截断重置、flush 半帧、超并发流 |
 | `jt1078_publish_SUITE` | 4 | destination 映射、真实 WAL 追加 + 实时订阅投递、proto_meta 字段、分片 blob meta 标记 |
 | `jt1078_listener_SUITE` | 5 | 真实 TCP：单帧发布、一次发送两帧都发布、三片分帧重组为一 blob、半帧关闭 flush、空闲超时关连接 |
+
+---
+
+## 4.33 S13 追加（2026-12-07）：JT/T 809 平台间数据交换前端（ADR-045）
+
+> 本节记录**第七个行业遥测协议前端**的边界与实现口径，沿用 §4.27 模板骨架。它是**平台 ↔ 平台**协议（上级/下级平台），不是终端协议；只收上行，不回任何字节。
+
+### 4.33.1 线格式与编码
+
+- **帧**：`5B | MsgLength(4 BE) | MsgSN(4 BE) | BusinessType(2 BE) | MsgGNSSCENTERID(4 BE) | Version(3) | EncryptFlag(1) | EncryptKey(4 BE) | [Time(8) 仅 2019] | Body | CRC16(2 BE) | 5D`。
+- **转义**（定界符之间）：`5B→5A01`、`5A→5A02`、`5D→5E01`、`5E→5E02`；裸 `5B`/`5D` 只在帧边界。
+- **MsgLength** = 未转义整帧长（含两定界符与 CRC）；固定长 2011 26 / 2019 34，`BodyLen = MsgLength - 固定长`。
+- **CRC** = CRC-16/CCITT-FALSE（poly `0x1021` init `0xFFFF`，无反射/无终值异或），覆盖 header+body。
+- **2019 版**在 EncryptKey 后多 8 字节 UTC 时间；线格式不自我标识，靠配置 `version2019` 选择。
+- **真实向量**（C# `JT809` 登录报文，72 字节）逐字节吻合：`5B000000480000008510010133EFB8010000000000270F0133EFB832303138303932303132372E302E302E31000000000000000000000000000000000000000000000003296A915D` → `business_type=0x1001 / msg_sn=0x85 / gin=0x0133EFB8 / version=<<1,0,0>> / encrypt_key=0x270F / body_len=46 / crc=0x6A91`，重编码一致。
+
+### 4.33.2 连接与分帧
+
+- `jt809_listener`（ranch_protocol）+ `jt809_conn`：每连接一进程，`{active, once}` 循环，超 `idle_timeout_ms` 主动关连接。
+- `jt809_frame:push/4,5`：找 `5B`、取到下一个裸 `5D` 作候选，`unescape + 长度 + CRC` 通过才接受；坏候选丢一字节重扫；`5B` 超 `max_frame_bytes` 无配对即丢弃；缓冲超 `max_buffer_bytes` 报错；末尾 `5B` 保留。
+
+### 4.33.3 发布与应答
+
+- destination = `jt809/<gnss-center-id-hex>/<business-type-hex>`；`payload` = 报文体原始字节，走与 `coap_resource` **同一** publish 缝隙。
+- `proto_meta` 含 `msg_sn/business_type/business_type_name/gnss_center_id/version/encrypt_flag/encrypt_key/version2019/time/body_len/checksum`；交换类业务（`0x1200/0x1300/0x1400/0x1500/0x1600/0x9200/0x9300/0x9400/0x9500/0x9600`）另加 `vehicle_no/vehicle_color/sub_business_type`。
+- **不回任何字节**：登录/注销/链路检测应答与所有下行请求由平台侧另实现。
+
+### 4.33.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`：supervisor **零子进程、零 socket**；`enabled => true` 时每 listener 一个 ranch child。
+- 4 字节 GNSS 中心号不是可证明的秘密；`require_auth` 命名 `jt809` 时本 app 拒绝启动（`{error, {require_auth_unsupported, jt809}}`）。
+
+### 4.33.5 已知限制（与 ADR-045 对齐）
+
+- **只收上行**、**不回任何字节**；平台握手与应答未做。
+- **版本二态**：2019 的 8 字节时间靠配置选择，两种版本混跑需按对端分别配置。
+- 加密体只透传 `encrypt_flag/encrypt_key`，不解密；子业务体不建模。
+- 明文 TCP、无 ACL 身份；伪定界符只能靠 CRC 筛除。
+
+### 4.33.6 证据路径
+
+`apps/broker_proto_jt809/test/` 四套件（共 25 例）：`jt809_app_SUITE` 4 / `jt809_codec_SUITE` 9 / `jt809_frame_SUITE` 6 / `jt809_listener_SUITE` 6。
+
+---
+
+## 4.34 S13 追加（2026-12-07）：JT/T 905 出租汽车前端（ADR-046）
+
+> 本节记录**第八个行业遥测协议前端**。帧形态接近 JT/T 808（`7E`/`7D`/XOR），但 ISU 为 6 字节 BCD、无 2019 头、无分包项，故独立成 app。
+
+### 4.34.1 线格式与编码
+
+- **帧**：`7E | MsgID(2 BE) | DataLength(2 BE) | ISU(6 BCD) | MsgNum(2 BE) | Body(DataLength) | CheckCode(1 XOR) | 7E`。
+- **转义**：`7D 01→7D`、`7D 02→7E`；裸 `7E` 只在边界。
+- **CheckCode** = MsgID 到 body 末的逐字节异或（不含定界符与校验字节）。
+- **无 2019 头、无分包项**。
+- **真实向量**（C# `0x0200` 位置汇报，43 字节）：`7E020000271122334455660001000000010000000200BA7F0E07E4F11C003C002110152110100104000004B00202006F0302006F1C7E` → `msg_id=0x0200 / isu=112233445566 / msg_num=1 / body_len=39 / checksum=0x1C`，重编码一致。
+
+### 4.34.2 连接与分帧
+
+- `jt905_listener` + `jt905_conn`：每连接一进程，`{active, once}` 循环，超时关连接。
+- `jt905_frame:push/3,4`：找 `7E`、取到下一个裸 `7E` 作候选，`unescape + XOR` 通过才接受；坏候选丢一字节重扫；超 `max_frame_bytes` 无配对即丢弃；缓冲超 `max_buffer_bytes` 报错。
+
+### 4.34.3 发布与应答
+
+- destination = `jt905/<isu-hex>/<msg-id-hex>`；`payload` = 消息体原始字节，走同一 publish 缝隙。
+- `proto_meta` 含 `isu/isu_hex/msg_id/msg_id_name/msg_num/body_len/checksum`。
+- **不回任何字节**：通用/注册/参数/控制等平台侧消息未做。
+
+### 4.34.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`，零子进程零 socket。
+- 6 字节 BCD ISU 不是秘密；`require_auth` 命名 `jt905` 时拒绝启动（`{error, {require_auth_unsupported, jt905}}`）。
+
+### 4.34.5 已知限制（与 ADR-046 对齐）
+
+- **只收上行**、**不回任何字节**；平台应答与下发未做。
+- **仅 6 字节 BCD ISU**；其它变体需实际抓包复核。
+- 不做消息体业务解析；明文 TCP、无 ACL 身份。
+
+### 4.34.6 证据路径
+
+`apps/broker_proto_jt905/test/` 四套件（共 24 例）：`jt905_app_SUITE` 4 / `jt905_codec_SUITE` 9 / `jt905_frame_SUITE` 6 / `jt905_listener_SUITE` 5。
+
+---
+
+## 4.35 S13 追加（2026-12-07）：GB/T 32960 新能源汽车前端（ADR-047）
+
+> 本节记录**第九个行业遥测协议前端**（`SmallChi/JTNewEnergy` 对应的 GB/T 32960）。`##` 起头、数据单元长度自定界、尾部一字节 BCC，与既有前端都不同。
+
+### 4.35.1 线格式与编码
+
+- **帧**：`23 23 | MsgID(1) | AskID(1) | VIN(17 ASCII) | EncryptMethod(1) | DataUnitLength(2 BE) | DataUnit | BCC(1)`。
+- **BCC** = 从 MsgID 到数据单元末（`[2..len-2]`）逐字节异或。
+- **无转义**：靠 `DataUnitLength` 自定界，数据单元内的 `##` 不是帧起点。
+- **EncryptMethod**：`0x01` 明文、`0x02` RSA、`0x03` AES128；本前端只落地 `0x01`，其它**拒绝落地**（`{error, {unsupported_encryption, M}}`）。
+- **真实向量**（C# 设备端）：心跳 `232307FE3132333435363738390000000000000000010000C9` → `msg_id=0x07 / ask_id=0xFE / VIN="123456789" / enc=1 / len=0 / BCC=0xC9`；登入 `232301FE313233343536373839000000000000000001002A130116173738000131323334353637383939383736353433323130300304313233343435363739383730FD` → `msg_id=0x01 / len=42 / BCC=0xFD`。两向量重编码一致。
+
+### 4.35.2 连接与分帧
+
+- `jt32960_listener` + `jt32960_conn`：每连接一进程，`{active, once}` 循环，超时关连接。
+- `jt32960_frame:push/3,4`：找 `##`、凑齐 24 字节头读 `DataUnitLength`、按 `24+Len+1` 等齐；长度 > 65531 或整帧超 `max_frame_bytes` 视为伪魔法字丢一字节重扫；缓冲超 `max_buffer_bytes` 报错；末尾 1 字节 `#` 保留。
+
+### 4.35.3 发布与应答
+
+- destination = `jt32960/<vin>/<msg-id-hex>`（VIN 去尾 NUL，空则 `unknown`）；`payload` = 数据单元原始字节，走同一 publish 缝隙。
+- `proto_meta` 含 `vin/msg_id/msg_id_name/ask_id/encrypt_method/data_unit_length/checksum`。
+- **不回任何字节**：平台应答、时间同步、查询/设置/控制未做。
+
+### 4.35.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`，零子进程零 socket。
+- 17 字节 VIN 不是秘密；`require_auth` 命名 `jt32960` 时拒绝启动（`{error, {require_auth_unsupported, jt32960}}`）。
+
+### 4.35.5 已知限制（与 ADR-047 对齐）
+
+- **只收上行**、**不回任何字节**。
+- **仅明文数据单元**：RSA/AES 体不支持解密，落地前即拒绝。
+- 数据单元业务明细不解析；明文 TCP、无 ACL 身份。
+
+### 4.35.6 证据路径
+
+`apps/broker_proto_jt32960/test/` 四套件（共 30 例）：`jt32960_app_SUITE` 4 / `jt32960_codec_SUITE` 12 / `jt32960_frame_SUITE` 8 / `jt32960_listener_SUITE` 6。
+
+---
+
+## 4.36 S13 追加（2026-12-07）：JT/T 主动安全附件前端（ADR-048）
+
+> 本节记录**第十个行业遥测协议前端**（`SmallChi/JTActiveSafety` 对应的主动安全附件服务端）。魔法字 `30 31 63 64` 与 JT/T 1078 相同，但布局完全不同，必须分端口、分 codec。
+
+### 4.36.1 线格式与编码
+
+- **帧**：`30 31 63 64 | FileName(50 UTF-8, NUL 填充) | Offset(4 BE) | Length(4 BE) | Body(Length)`。
+- **头长 62**，整帧 = `62 + Length`；`Offset` 是该块在整文件中的字节偏移。
+- **无转义/无校验**：靠 `Length` 自定界。
+- **真实向量**（C# 测试，67 字节）：`30 31 63 64` + `"alarm.xlsx"` + 40×NUL + `00 00 00 01` + `00 00 00 05` + `01 02 03 04 05` → `file_name="alarm.xlsx" / offset=1 / length=5 / body=<<1,2,3,4,5>>`，重编码一致。
+
+### 4.36.2 连接与分帧
+
+- `jtactive_listener` + `jtactive_conn`：每连接一进程，`{active, once}` 循环，超时关连接。
+- `jtactive_frame:push/3,4`：找 `30 31 63 64`、凑齐 62 字节头读 `Length`、按 `62+Length` 等齐；整帧超 `max_frame_bytes`（默认 131072）或长度不可信即丢一字节重扫；缓冲超 `max_buffer_bytes`（默认 262144）报错；末尾 3 字节保留。
+
+### 4.36.3 发布与应答
+
+- destination = `jtactive/<file-name>`（去尾 NUL，空则 `unknown`）；同一文件不同块落同一 destination。
+- `payload` = 块原始字节；`proto_meta` 含 `file_name/file_name_raw/offset/length`，消费侧按 `offset` 顺序拼接。
+- **不回任何字节**：上传/查询应答未做；**不重组文件**。
+
+### 4.36.4 凭据与出厂姿态
+
+- 出厂 `enabled => false`、`listeners => []`，零子进程零 socket。
+- 文件名与偏移不是秘密；`require_auth` 命名 `jtactive` 时拒绝启动（`{error, {require_auth_unsupported, jtactive}}`）。
+
+### 4.36.5 已知限制（与 ADR-048 对齐）
+
+- **只收块**、**不回任何字节**；乱序/丢块/重复块由消费侧处理。
+- 文件名含 `/` 会进 destination；魔法字与 JT/T 1078 相同，必须分端口。
+- 不做附件内容解析；明文 TCP、无 ACL 身份。
+
+### 4.36.6 证据路径
+
+`apps/broker_proto_jtactive/test/` 四套件（共 25 例）：`jtactive_app_SUITE` 4 / `jtactive_codec_SUITE` 8 / `jtactive_frame_SUITE` 7 / `jtactive_listener_SUITE` 6。
 
 ---
 
