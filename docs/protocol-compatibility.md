@@ -2588,7 +2588,7 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 - **不做消息体业务解析**：定位/报警/多媒体等字段含义留业务层，`payload` 是原始字节。
 - **坏帧与伪 `7E` 不可区分**：坏帧丢弃后从下一 `7E` 重扫。
 - **分包键串键风险**：以 `{phone,msg_id,seq}` 为键，不同终端复用同一流水号但消息不同时理论上有串键风险。
-- **第三方实现证据（2026-12-07，部分收窄）**：`test/protocol-compatibility/s13/thirdparty/jt808-go/` 引入真实公开 Go 库 `github.com/flash520/jtt808` v0.0.1，用其终端侧编码器产出真实 `0x0200` 位置汇报帧，被 `jt808_codec` + 真实监听器逐字节接受、发布到 `jt808/013912345678/0200`（`s13_e2e_conformance_SUITE:jt808_thirdparty_go` 进回归门禁）。仍是编码器而非完整终端 SDK 会话，只覆盖 0x0200 上行一条链路；不替换仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。
+- **第三方实现证据（2026-12-07，部分收窄）**：`test/protocol-compatibility/s13/thirdparty/jt808-go/` 引入真实公开 Go 库 `github.com/flash520/jtt808` v0.0.1，用其终端侧编码器产出真实 `0x0200` 位置汇报帧，被 `jt808_codec` + 真实监听器逐字节接受、发布到 `jt808/013912345678/0200`（`s13_e2e_conformance_SUITE:jt808_thirdparty_go` 进回归门禁）。仍是编码器而非完整终端 SDK 会话，只覆盖 0x0200 上行一条链路；不替换仓内 CT（真实 TCP socket、真实 WAL、真实订阅投递）。**2026-12-07 追加（解码侧交叉校验）**：`test/protocol-compatibility/s13/thirdparty/jt808-cld/` 再用**另一份独立公开实现** `github.com/cuteLittleDevil/go-jt808/protocol` v1.18.2（与 flash520 不同作者）对**上面那条被接受的 28 字节帧**逐字段解码（lat/lon/alt/speed/dir/time 与 flash520 编码值一致）并解两条 golden 帧的头（`JT2013` / `JT2019`），`run.sh` 复现 `decoded.json`——这是解码侧第三方 ↔ 第三方交叉校验，证明线格式非某一家库的私有约定；它**不新增 server 级 case**、不改变上述边界（前端仍把 `0x0200` 体当不透明字节发布，字段级解码是第三方库对线格式的理解，非我们在解析位置体）。
 
 ### 4.31.6 证据路径
 

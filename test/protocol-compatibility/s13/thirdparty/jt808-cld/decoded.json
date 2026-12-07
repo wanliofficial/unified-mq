@@ -1,0 +1,58 @@
+{
+  "library": "github.com/cuteLittleDevil/go-jt808/protocol",
+  "version": "v1.18.2",
+  "frames": [
+    {
+      "name": "golden_loc_2013",
+      "inbound_hex": "7E0200000E013912345678000100000000000000000000000000003D7E",
+      "decode_error": null,
+      "header": {
+        "msg_id": 512,
+        "phone": "13912345678",
+        "serial": 1,
+        "version": "JT2013",
+        "body_len_bytes": 14,
+        "body_hex": "0000000000000000000000000000",
+        "verify_code_hex": "3d"
+      }
+    },
+    {
+      "name": "golden_loc_2019",
+      "inbound_hex": "7E0200400E010860123456789012345600010000000000000000000000000000CC7E",
+      "decode_error": null,
+      "header": {
+        "msg_id": 512,
+        "phone": "8601234567890123456",
+        "serial": 1,
+        "version": "JT2019",
+        "body_len_bytes": 14,
+        "body_hex": "0000000000000000000000000000",
+        "verify_code_hex": "cc"
+      }
+    },
+    {
+      "name": "flash520_loc_28B",
+      "inbound_hex": "7e0200001c013912345678000100000000000000000254fa0006ebe74000640258005a261207163000b87e",
+      "decode_error": null,
+      "header": {
+        "msg_id": 512,
+        "phone": "13912345678",
+        "serial": 1,
+        "version": "JT2013",
+        "body_len_bytes": 28,
+        "body_hex": "00000000000000000254fa0006ebe74000640258005a261207163000",
+        "verify_code_hex": "b8"
+      },
+      "location": {
+        "alarm": 0,
+        "status": 0,
+        "latitude": 39123456,
+        "longitude": 116123456,
+        "altitude": 100,
+        "speed": 600,
+        "direction": 90,
+        "date_time": "2026-12-07 16:30:00"
+      }
+    }
+  ]
+}

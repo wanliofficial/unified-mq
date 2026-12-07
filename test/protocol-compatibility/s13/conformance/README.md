@@ -149,9 +149,10 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 
 ## 第三方实现参与（JT/T 808 上行 + HJ 212 双向 + JT/T 1078 上行 + DL/T 645 电表响应上行 + SL651 双向 + DL/T 376.1 双向）
 
-`../thirdparty/` 是**真实第三方实现**参与处，共六份：
+`../thirdparty/` 是**真实第三方实现**参与处，覆盖六族；另有 `jt808-cld/` 作 JT/T 808 的**解码侧交叉校验**（不新增 server 级 case，见下）：
 
 - `jt808-go/`：公开 Go 库 `github.com/flash520/jtt808` v0.0.1 用其终端侧编码器产出真实 `0x0200` 位置汇报帧（`main.go`），`run.sh` 重新生成并与提交的 `frame.json` 逐字节 diff。该帧被 `s13_e2e_conformance_SUITE:jt808_thirdparty_go` 原样回放进真实监听器、断言 body 逐字节命中。**只上行、编码器**。
+- `jt808-cld/`：公开 Go 库 `github.com/cuteLittleDevil/go-jt808/protocol` v1.18.2（**与上面 `jt808-go` 的 flash520 不同作者、独立**；与 `jt1078-go/` 同作者但不同协议子包）对**我们 server 已接受的同一批字节**做**解码**——解 `../jt808-go/frame.json` 那条 28 字节 `0x0200` 帧的头 + 全位置字段（lat/lon/alt/speed/dir/time），并解两条 golden 帧的头（`JT2013` / `JT2019`），`run.sh` 重新 `go run` 并 diff `decoded.json`。**这是解码侧、第三方 ↔ 第三方的交叉校验，不新增 server 级 CT case**：它证明我们前端处理的线格式不是某一家库的私有约定（两份独立公开实现对同一帧字段一致），但字段级解码是第三方库对线格式的理解、**不是**我们在解析位置体（前端仍把 `0x0200` 体当不透明字节发布）。
 - `hj212-go/`：公开 Go 库 `github.com/flash520/hj212` v0.0.6，**双向**——编码真实 `CN=2011/ST=32/Flag=5` 上行帧（被我们 codec+监听器逐字节接受、发布 body 命中），又用**它自己的 `Header.Decode` + `CRCCheckout`** 解码并校验我们回的 `CN=9014` 应答（`crc_ok=true`，其 CRC 实现独立于我们）。`run.sh` 同时验「重生成 `frame.json` 一致」+「第三方解码我们的应答 CRC 通过」。
 - `jt1078-go/`：公开 Go 库 `github.com/cuteLittleDevil/go-jt808/protocol/jt1078` v1.18.2（**作者与上面 808 那份不同，独立**）编码一条真实 JT/T 1078-2016 G.711A 实时音频帧（`main.go`）。该 34 字节包被 `jt1078_codec` + 真实监听器逐字节接受，发布 8 字节媒体体到 `jt1078/013912345678/01`（`s13_e2e_conformance_SUITE:jt1078_thirdparty_go`，ingest-only，send 后关连接冲刷）。**只上行、编码器**。
 - `dlt645-py/`：公开 Python 库 `dlt645` v3.2.0（Apache-2.0，PyPI + gitee）站在**电表（从站）侧**产出真实 `0x91`「读数据」响应帧（`main.py`）——正是本前端**收数侧**收到的方向。该库 (a) 逐字节复现我们已提交的 golden `read_response`、(b) 产出一条真实表响应 `68060504030201689104674533338c16`（表 `010203040506` → 数据 `34120000`）被 `dlt645_codec` + 真实监听器逐字节接受、发布到 `dlt645/010203040506`（`s13_e2e_conformance_SUITE:dlt645_thirdparty_py`），且 (c) 用它自己的 `DLT645Protocol.deserialize` 独立解我们的 golden 帧（control/addr/data 与我们一致）。**主从族里方向正确**：从站侧编码，不是主站侧发请求；编码 + 解码双向互认。
