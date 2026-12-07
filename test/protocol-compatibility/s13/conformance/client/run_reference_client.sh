@@ -19,15 +19,31 @@
 #   bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh \
 #        55555 sl651 timing_etx
 #
+# Persistent-connection session mode (one socket, several frames, reply after each
+# -- the realistic terminal pattern) and concurrent mode also pass through:
+#   bash .../run_reference_client.sh 55555 --session sl651:timing_etx,ascii_etx
+#   bash .../run_reference_client.sh 55555 --concurrent-specs /path/specs.txt
+#
 # It is a FIRST-PARTY witness (our Python, our vectors), not a third-party client;
 # see conformance/README.md for what still remains open.
 set -euo pipefail
 
-PORT="${1:?usage: run_reference_client.sh <port> <proto> <variant>}"
-PROTO="${2:?proto required: sl651|hj212|dlt376|dlt645|jt808|jt1078}"
-VARIANT="${3:?variant required}"
+PORT="${1:?usage: run_reference_client.sh <port> [<proto> <variant> | --session PROTO:V1,V2,... | --concurrent-specs FILE]}"
+shift
 
 # This script lives inside the client/ dir alongside the Python it drives.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Pass-through modes: the remaining args are the client's own flags (--session /
+# --concurrent-specs / --proto/--variant), so the port is the only positional one.
+case "${1:-}" in
+  --session|--concurrent-specs)
+    exec python3 "$HERE/s13_reference_client.py" --port "$PORT" "$@" ;;
+esac
+
+# Positional shorthand: <port> <proto> <variant>.
+PROTO="${1:?proto required: sl651|hj212|dlt376|dlt645|jt808|jt1078}"
+VARIANT="${2:?variant required}"
+shift 2
 exec python3 "$HERE/s13_reference_client.py" \
-     --port "$PORT" --proto "$PROTO" --variant "$VARIANT" "${@:4}"
+     --port "$PORT" --proto "$PROTO" --variant "$VARIANT" "$@"

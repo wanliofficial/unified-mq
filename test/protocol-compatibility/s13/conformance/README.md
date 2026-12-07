@@ -82,6 +82,10 @@ rebar3 ct
 bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh \
      55555 sl651 timing_etx
 #   -> [client] PASS: reply matches outbound_reply_hex (17 bytes) byte-for-byte
+# 持久连接多帧（真实终端形态：一条连接连续上送、每帧各得回包）：
+bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh \
+     55555 --session sl651:timing_etx,ascii_etx
+#   -> [client] PASS session: 2 frames over ONE persistent connection, each answered correctly in order
 ```
 
 > 这条独立路径已端到端真跑验证（SL651 / HJ 212 两应答族都对**非 CT 起、脚本另起 CWD** 的监听器拿到逐字节命中的回包）。验证过程中它抓出并修掉了一个真实缺陷：脚本原本把自己所在目录又拼了一层 `client/`，导致找不到 Python。CT 套件因为直接调 `.py` 不走这个壳，此前没暴露它。
@@ -105,11 +109,13 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
   - 对只入族：**服务器在此 socket 上不回任何包**（客户端唯一能诚实观测的负向事实）；
   - 读回包时**不允许单次 `recv` 就下结论**：TCP 不保证一条回包一次到达（跨段分片），单次 `recv` 可能只读到前缀、误报 mismatch。应答路径用 `recv_exact(sock, len(expected))` 累积到预期长度（或对端关闭/静默）为止；并发路径回包长度未知，用 `recv_until_quiet` 读到 socket 静默（gap）为止再比对标识。该重装逻辑另有一个**强制分片自测**（假服务器把回包拆两段、中间留 gap 发出）证明：`recv_exact`/`recv_until_quiet` 都能拼回全量，且**负向对照**显示旧的单次 `recv` 只会读到前 100/256 字节——即这处真实缺陷；
   - **`--concurrent-specs FILE`**：并发模式——读一份每行 `frame_hex[,expect]` 的清单，每行各开一条连接**并发**发出，断言**每条连接收到的回包都回显它自己的 `expect` 标识**。帧字节由调用方（CT 套件）用出厂 codec 生成以保证 CRC 有效，客户端本身**不碰 codec**、只当并发见证者。
-- **`s13_reference_client_SUITE`**（CT 套件）：用与 e2e 套件相同的 boot 配方起真实内核 + 前端，再 `os:cmd` 拉起这个 Python 客户端跑**十个场景、覆盖全部六个族**，断言输出里有 `PASS`、无 `FAIL`/`Traceback`：
+  - **`--session PROTO:V1,V2,...`**：**持久连接多帧**模式——在**同一条** TCP 连接上按序发多帧、每帧发完先读回包再发下一帧，断言每帧的回包都逐字节命中。这是**真实终端**的形态（水情站等长连接连续上送，而不是每帧开新连接）；单帧模式每次新开连接，可能掩盖「连接复用才暴露」的状态 bug。两帧回包长度不同（如 SL651 timing 17B / ascii 31B），一旦回包串位/取到旧包就字节不符，而非仅「有回包」。仅应答族（回包非空）能进 session；只入族会被客户端显式拒绝。
+- **`s13_reference_client_SUITE`**（CT 套件）：用与 e2e 套件相同的 boot 配方起真实内核 + 前端，再 `os:cmd` 拉起这个 Python 客户端跑**十二个场景、覆盖全部六个族**，断言输出里有 `PASS`、无 `FAIL`/`Traceback`：
   - **应答族逐向量复验**：HJ 212 `upload_cn2011_flag5`（CN=9014 回包逐字节命中）+ HJ 212 `noack_cn2011_flag4`（应答族但 A-bit 清零、此帧**不回包**，客户端须观测到 socket 静默）+ SL651 `timing_etx` 与 `ascii_etx`（两帧都回 EOT confirm，逐字节命中）；
   - **每族一条只入向量**：DL/T 376、DL/T 645、JT/T 808、JT/T 1078 各一条 golden 帧，断言服务器在此 socket 上**不回任何包**——把客户端的「静默」负向分支在四个族上都跑一遍；
   - **并发回复隔离**（跨运行时版）：SL651 开**三个并发客户端**、各带**不同站号**（用出厂 codec 重编码保持 CRC 有效），断言**每个客户端收到的回包都回显自己的站号**；HJ 212 开三个并发客户端发**同一** golden 上传帧，断言**每个连接都恰好收到一条回包**（回复隔离是「按连接」而非「按内容」）。这是 `s13_multi_front_end_SUITE` 的并发回复隔离结论，换成**非 Erlang 进程**再验一遍——单连接测试抓不到的「回复串到别的 socket」类 bug，从外部运行时也设了护栏。
-- **`client/run_reference_client.sh`**：CT 之外的独立跑法——先自己起一个监听器（`listeners` 环境在唯一一次 start 前设好，别 stop/restart），再用本脚本指向它。已端到端真跑验证两应答族（见上「怎么跑」）。
+  - **持久连接多帧**（真实终端形态，跨运行时版）：SL651 在**一条**连接上发 `timing_etx`→`ascii_etx`（先读 17B 回包再发下一帧、再读 31B），两帧回包长度不同、按序逐字节命中；HJ 212 在**一条**连接上连发两次 `upload_cn2011_flag5`，断言**两帧各得一条 CN=9014 回包**（服务端既不首帧后关连接、也不让连接状态串到第二帧）。这补的是单帧模式「每向量新开连接」测不到的**连接复用**路径。
+- **`client/run_reference_client.sh`**：CT 之外的独立跑法——先自己起一个监听器（`listeners` 环境在唯一一次 start 前设好，别 stop/restart），再用本脚本指向它。位置参数形式 `<port> <proto> <variant>` 之外，`--session`/`--concurrent-specs` 也透传。已端到端真跑验证两应答族的单帧 + 持久连接多帧（见上「怎么跑」）。
 
 > 边界（务必看清）：这是**第一方**证据——「我们的 Python、我们的契约、跨运行时验服务器确实照做」。它**不是**第三方客户端证据：不是厂家 SDK、不是真实终端、没有跨厂商互操作。它把「无客户端证据」从「完全缺」收窄到「缺真正的外部客户端」，但**不关闭**下面的清单。客户端**故意不解码协议**（解码是 codec 侧的活、由 freshness 套件守），只当个薄见证者。
 

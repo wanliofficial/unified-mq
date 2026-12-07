@@ -49,7 +49,9 @@ all() ->
       hj212_upload_reply,
       dlt376_silent, dlt645_silent, jt808_silent, jt1078_silent,
       sl651_reply_isolation_concurrent,
-      hj212_reply_isolation_concurrent ].
+      hj212_reply_isolation_concurrent,
+      sl651_session_one_connection,
+      hj212_session_one_connection ].
 
 %% HJ 212 noack (A-bit clear): a replying family, but this frame draws NO reply.
 %% The client must observe silence on its own socket -- the cross-runtime version
@@ -99,6 +101,24 @@ hj212_reply_isolation_concurrent(Config) ->
     Specs = [concurrent_spec(Frame, MN) || _ <- lists:seq(1, 3)],
     run_concurrent(hj212, Specs, Config).
 
+%% Persistent-connection multi-frame -- the realistic terminal pattern. A real
+%% station keeps ONE TCP connection and uploads frame after frame; it does NOT
+%% open a fresh socket per upload. The single-variant cases above all connect
+%% fresh each time, which can hide a connection-state bug that only appears on
+%% reuse. Here both SL651 replying frames go down ONE socket in order, and their
+%% reply lengths DIFFER (timing 17B, ascii 31B) -- so a swapped or stale reply
+%% shows up as a byte mismatch, not just "some reply came back".
+sl651_session_one_connection(Config) ->
+    run_session(sl651, "timing_etx,ascii_etx", Config).
+
+%% Same persistent-connection check for HJ 212: the upload frame sent TWICE on
+%% ONE connection must draw two CN=9014 replies, one per frame -- proving the
+%% server neither closes after the first nor lets connection state leak into the
+%% second. (The only HJ 212 vectors that reply are the upload; noack replies to
+%% nothing, so it cannot be part of an all-replying session.)
+hj212_session_one_connection(Config) ->
+    run_session(hj212, "upload_cn2011_flag5,upload_cn2011_flag5", Config).
+
 %% One SL651 spec line: a timing frame re-encoded with a distinct station (CRC
 %% stays valid because encode rebuilds from the frame map) + that station, which
 %% the reply echoes and the client checks as its per-connection discriminator.
@@ -123,6 +143,18 @@ run_concurrent(Proto, Specs, Config) ->
     Out = os:cmd(Cmd),
     ct:pal("~s concurrent (~p conns)~n~s", [Proto, length(Specs), Out]),
     assert_client_passed({Proto, concurrent}, Out).
+
+%% Boot the front end, then drive the Python client in session mode: a
+%% comma-separated list of replying vectors, all sent down ONE persistent
+%% connection, each answered before the next. Asserts the client printed PASS.
+run_session(Proto, VariantsCsv, Config) ->
+    Port = boot(Proto, Config),
+    Script = client_script(),
+    Cmd = "python3 " ++ Script ++ " --port " ++ integer_to_list(Port) ++
+          " --session " ++ atom_to_list(Proto) ++ ":" ++ VariantsCsv ++ " 2>&1",
+    Out = os:cmd(Cmd),
+    ct:pal("~s session (~s)~n~s", [Proto, VariantsCsv, Out]),
+    assert_client_passed({Proto, session}, Out).
 
 write_specs(Specs, Config) ->
     Dir = filename:join([?config(priv_dir, Config), "refclient-concurrent"]),

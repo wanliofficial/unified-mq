@@ -283,6 +283,61 @@ def run_concurrent(port, spec_file, host="127.0.0.1"):
     return 0
 
 
+def run_session(port, proto, variants_csv, host="127.0.0.1"):
+    """Replay several frames over ONE persistent connection, asserting the reply
+    to each before sending the next.
+
+    This is the realistic terminal pattern: a station keeps a long-lived TCP
+    connection and uploads frame after frame -- it does NOT open a fresh socket
+    per upload. The single-variant path (run_variant) opens a new connection each
+    time, which can mask a connection-state bug that only shows up on reuse. Here
+    every frame goes down the SAME socket, in order, and each must be answered
+    correctly before the next is sent.
+
+    Only replying vectors (outbound_reply_hex present) make sense here: a
+    publish-only frame has nothing to read back, so its ordering can't be asserted
+    from the socket. The frames' reply lengths differ (e.g. SL651 timing vs ASCII),
+    so a swapped/stale reply would show up as a byte mismatch.
+    """
+    vectors = load_vectors()
+    if proto not in vectors:
+        sys.exit(f"[client] no vectors for proto {proto!r}")
+    vnames = [v for v in variants_csv.split(",") if v != ""]
+    if not vnames:
+        sys.exit("[client] session mode needs at least one variant")
+    for vn in vnames:
+        if vn not in vectors[proto]:
+            sys.exit(f"[client] no variant {vn!r} under {proto!r}")
+        reply = vectors[proto][vn].get("outbound_reply_hex")
+        if reply in (None, "null"):
+            sys.exit(f"[client] session variant {vn!r} is publish-only (no reply) "
+                     f"-- session mode needs replying vectors")
+
+    print(f"[client] session {proto} -> {host}:{port}  frames={vnames} (ONE connection)")
+    s = socket.create_connection((host, port), timeout=REPLY_TIMEOUT_S)
+    try:
+        for vn in vnames:
+            v = vectors[proto][vn]
+            inbound = hexstr(v["inbound_hex"])
+            expected = hexstr(v["outbound_reply_hex"])
+            print(f"[client]   frame {vn}: sending {len(inbound)} bytes")
+            s.sendall(inbound)
+            got = recv_exact(s, len(expected), REPLY_TIMEOUT_S)
+            if got is None:
+                sys.exit(f"[client] FAIL: no reply to frame {vn!r} on the reused "
+                         f"connection (expected {expected.hex()})")
+            if got != expected:
+                sys.exit(f"[client] FAIL: frame {vn!r} reply mismatch on the reused "
+                         f"connection\n  expected: {expected.hex()}\n"
+                         f"  received: {got.hex()}")
+            print(f"[client]   frame {vn}: PASS reply {len(got)} bytes byte-for-byte")
+        print(f"[client] PASS session: {len(vnames)} frames over ONE persistent "
+              f"connection, each answered correctly in order")
+        return 0
+    finally:
+        s.close()
+
+
 def _one_client(host, port, idx, frame, expect, results):
     """One connection: send `frame`, read the reply, check its discriminator."""
     try:
@@ -319,10 +374,19 @@ def main():
                     help="drive N concurrent connections from FILE (one 'frame_hex[,expect]' "
                          "per line), each on its own socket, asserting each reply echoes "
                          "its own discriminator; used for reply-isolation under load")
+    ap.add_argument("--session", metavar="PROTO:V1,V2,...",
+                    help="replay several frames over ONE persistent connection "
+                         "(realistic terminal pattern), asserting the reply to each "
+                         "before sending the next; replying vectors only")
     args = ap.parse_args()
 
     if args.concurrent_specs:
         sys.exit(run_concurrent(args.port, args.concurrent_specs, host=args.host))
+    if args.session:
+        proto, _, csv = args.session.partition(":")
+        if not proto or not csv:
+            ap.error("--session must be PROTO:V1,V2,...")
+        sys.exit(run_session(args.port, proto, csv, host=args.host))
     if not args.proto or not args.variant:
         ap.error("single mode requires --proto and --variant")
     sys.exit(run_variant(args.port, args.proto, args.variant, host=args.host))
