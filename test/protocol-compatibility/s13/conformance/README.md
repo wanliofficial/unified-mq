@@ -151,8 +151,8 @@ bash test/protocol-compatibility/s13/conformance/client/run_reference_client.sh 
 ## 与既有证据的关系
 
 - 前端**容量**（两族 socket 实测）：`docs/benchmarks/2026-12-07-s13-hj212-capacity.md`、`docs/benchmarks/2026-12-07-s13-sl651-capacity.md`。
-- 六族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`。
-- 各 app 的 `*_listener_SUITE`：六族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
+- 十族 **codec 逐帧成本**：`docs/benchmarks/2026-12-07-s13-codec-cost.md`（六族读数在 §1–§7，P6–P9 四族并入后的十族读数在该文 §8）。
+- 各 app 的 `*_listener_SUITE`：十族各自的真实监听器 socket 级 e2e，但用各自**硬编码**的样例帧。
 - 本目录补的是**互操作契约**（不是容量、不是 codec 成本）。四套 CT 套件让这份契约自我守：`s13_conformance_golden_SUITE`（codec 级 diff 已提交契约，防漂移）+ `s13_e2e_conformance_SUITE`（把契约字节在**真实监听器**上回放，断言发布**落地到精确 topic + body 逐字节**、应答字节；并含**十条**第三方实现 case（原六族六条 + P6–P9 四族四条 C# 交叉核对）：真实 Go 库 `flash520/jtt808` 编码的 `0x0200` 帧被逐字节接受（`../thirdparty/jt808-go/`）、真实 Go 库 `flash520/hj212` 编码的 `CN=2011` 帧被逐字节接受且其 `CN=9014` 应答能被该库解码/校验 CRC（`../thirdparty/hj212-go/`，双向）、真实 Go 库 `cuteLittleDevil/go-jt808` 编码的 `JT/T 1078` 音频帧被逐字节接受（`../thirdparty/jt1078-go/`，不同作者，独立）、真实 Python 库 `dlt645` v3.2.0 编码的 `0x91` 电表响应帧被逐字节接受（`../thirdparty/dlt645-py/`，主从族里方向正确的从站侧编码 + 独立解码）、真实 Go 库 `comger/sl651` 编码的 `0x31` 定时报帧被逐字节接受且其 `Parse` 解我们的 golden 帧一致（`../thirdparty/sl651-go/`，双向）、真实 Java 库 `turtlerrrrr/protocol376.1` 编码的终端→主站 Confirm 帧被逐字节接受、发布 body 命中且前端不回包（`../thirdparty/dlt376-java/`，双向）、真实 C# 库 `SmallChi/JT809` 编码的 `0x1200/0x1201` 帧（含四种转义对）被逐字节接受（`../thirdparty/jt809-csharp/`）、`SmallChi/JT905` 编码的 `0x0200` 帧（流水号 126 触发 `7D/7E` 转义）被逐字节接受（`../thirdparty/jt905-csharp/`）、`SmallChi/JTNewEnergy` 编码的 GB/T 32960 `0x04` 登出帧被逐字节接受（`../thirdparty/jt32960-csharp/`）、`SmallChi/JTActiveSafety` 编码的附件第二块（`offset=5`）被逐字节接受（`../thirdparty/jtactive-csharp/`）——后四条是对我们建模参考实现的交叉核对，非独立实现）+ `s13_multi_front_end_SUITE`（十前端同框、并发回复隔离）+ `s13_reference_client_SUITE`（拉起**非 Erlang** 的 Python 参考客户端对真实监听器验应答，跨运行时——含单帧 / 并发 / 持久连接多帧 / 坏校验帧四条路径）。
 
 ## 第三方实现参与（JT/T 808 上行 + HJ 212 双向 + JT/T 1078 上行 + DL/T 645 电表响应上行 + SL651 双向 + DL/T 376.1 双向 + P6–P9 四族 C# 交叉核对）

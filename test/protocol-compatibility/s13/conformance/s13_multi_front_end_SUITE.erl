@@ -131,7 +131,7 @@ reply_isolation_under_concurrency(Config) ->
                         fun() -> St end)
                  || St <- [<<"01235">>, <<"01236">>, <<"01237">>]],
         Clients = HJ212 ++ SL651,
-        %% Send on all six sockets first -> fully overlapping in-flight replies.
+        %% Send on all ten sockets first -> fully overlapping in-flight replies.
         lists:foreach(fun(C) -> ok = gen_tcp:send(sock(C), frame(C)) end, Clients),
         %% Each client must receive the reply echoing ITS OWN identifier.
         lists:foreach(

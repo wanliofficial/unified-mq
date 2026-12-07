@@ -1,16 +1,18 @@
 %% @doc S13 third-party conformance scaffold: pin the SERVER-side wire contract
 %% for the industry-protocol front-ends as golden vectors.
 %%
-%% Why this exists. S13 ships six front-ends (SL651, HJ 212, DL/T 376, DL/T 645,
-%% JT/T 808, JT/T 1078) but has NO third-party client evidence -- no real
-%% Java/Go reference terminal or SDK has been run against them. That gap is
+%% Why this exists. S13 ships ten front-ends (SL651, HJ 212, DL/T 376, DL/T 645,
+%% JT/T 808, JT/T 1078, and the P6-P9 additions JT/T 809, JT/T 905, GB/T 32960 /
+%% JTNewEnergy, and the JTActiveSafety attachment layout). None of them has
+%% independent third-party client evidence -- no real external Java/Go/C#
+%% reference terminal or SDK session has been run against them. That gap is
 %% declared honestly in the ADRs and reports; it is not closed here, because
 %% closing it requires an external client this environment does not have.
 %%
-%% The P6-P9 additions (JT/T 809, JT/T 905, GB/T 32960 / JTNewEnergy, and the
-%% JTActiveSafety attachment layout) are pinned the same way. They, too, are
-%% ingest-only (no platform reply) and have NO third-party client evidence --
-%% only their own codec_SUITE vectors cross-checked against the C# reference.
+%% The P6-P9 four were pinned the same way and are ingest-only (no platform
+%% reply). Their only third-party cross-check is against the same C# libraries
+%% (SmallChi) our codecs were modelled on, so it is NOT independent-implementation
+%% evidence either.
 %%
 %% What this harness does instead: it captures the contract a conformant client
 %% MUST interoperate with, produced entirely from the shipped codecs -- the same

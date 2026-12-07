@@ -26,7 +26,7 @@
 %% a client, this fails -- not the codec unit tests.
 %%
 %% NOT a full third-party client session. This is primarily server-side evidence:
-%% the server honours the contract it publishes. Six cases bring real public
+%% the server honours the contract it publishes. Ten cases bring real public
 %% third-party implementations in:
 %%   * jt808_thirdparty_go -- github.com/flash520/jtt808 (Go) encodes a genuine
 %%     0x0200 location report; we replay its byte-exact output (UPLINK only).
@@ -51,9 +51,22 @@
 %%     login/logout/terminalTime) our codec+listener accept, AND decodes the
 %%     simple ones back agreeing on the wire bytes (BIDIRECTIONAL). See
 %%     ../thirdparty/dlt376-java/.
-%% All six are codecs, not a full terminal SDK session, and each covers only
-%% its one protocol. Together they cover all six non-serial families with
-%% real third-party implementation evidence (see conformance/README.md).
+%%   * jt809_thirdparty_csharp -- SmallChi/JT809 (C#) encodes 0x1200 carrying
+%%     0x1201 with all four escape pairs on the wire; replayed UPLINK only.
+%%   * jt905_thirdparty_csharp -- SmallChi/JT905 (C#) encodes 0x0200 with serial
+%%     126 forcing 7D/7E escaping; replayed UPLINK only.
+%%   * jt32960_thirdparty_csharp -- SmallChi/JTNewEnergy (C#) encodes a 0x04
+%%     logout frame (a message the golden set does not otherwise cover);
+%%     replayed UPLINK only.
+%%   * jtactive_thirdparty_csharp -- SmallChi/JTActiveSafety (C#) encodes the
+%%     SECOND chunk (offset=5) of alarm.xlsx, where the golden set only covers
+%%     offset=0; replayed UPLINK only.
+%% All ten are codecs, not a full terminal SDK session, and each covers only
+%% its one protocol. Together they cover all ten non-serial families with
+%% third-party implementation evidence -- the first six from third-party
+%% libraries independent of our codecs, the four P6-P9 ones only as a
+%% byte-for-byte cross-check against our modelling reference (the SmallChi C#
+%% libraries), which is NOT independent-implementation evidence.
 %% It also does NOT re-prove codec decode/round-trip -- that is the freshness
 %% guard's job.
 -module(s13_e2e_conformance_SUITE).
