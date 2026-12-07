@@ -32,7 +32,7 @@
 
 ## 2. 应用划分
 
-### 2.1 35 个应用
+### 2.1 39 个应用
 
 ```
 apps/
@@ -70,7 +70,11 @@ apps/
 ├── broker_proto_dlt376/  S13 P2：DL/T 376.1 用电信息采集前端（自写 dlt376_codec/dlt376_frame、TCP listener、只发布上行、不做 AFN 业务与协议确认），默认 `enabled => false` 零 socket
 ├── broker_proto_dlt645/  S13 P3：DL/T 645-2007 电能表前端（仅 TCP，自写 dlt645_codec/dlt645_frame、只发布上行、不做任何应答），默认 `enabled => false` 零 socket
 ├── broker_proto_jt808/   S13 P4：JT/T 808 车联网前端（自写 0x7E 转义帧 codec + XOR + jt808_reassembly 分包重组、TCP listener、只发布上行、不回应答不做主动安全业务），默认 `enabled => false` 零 socket
-└── broker_proto_jt1078/  S13 P5：JT/T 1078 音视频流前端（`30 31 63 64` 魔法字定界 + 媒体包头编解码 + 按 {sim,channel,pt} 帧聚合、TCP listener、只收流落地、不转码/不重封装/不分发、不回任何字节），默认 `enabled => false` 零 socket
+├── broker_proto_jt1078/  S13 P5：JT/T 1078 音视频流前端（`30 31 63 64` 魔法字定界 + 媒体包头编解码 + 按 {sim,channel,pt} 帧聚合、TCP listener、只收流落地、不转码/不重封装/不分发、不回任何字节），默认 `enabled => false` 零 socket
+├── broker_proto_jt809/   S13 追加：JT/T 809（2011/2019）平台间数据交换前端（自写 `5B`/`5D` 定界 + `5A`/`5E` 转义 + CRC-16/CCITT-FALSE，2019 的 8 字节时间靠 `version2019` 显式选择、TCP listener、只收上行、不回任何字节），默认 `enabled => false` 零 socket
+├── broker_proto_jt905/   S13 追加：JT/T 905 出租汽车前端（自写 `7E` 定界 + `7D` 转义 + XOR、6 字节 BCD ISU、无 2019 头与分包项、TCP listener、只收上行、不回任何字节），默认 `enabled => false` 零 socket
+├── broker_proto_jt32960/ S13 追加：GB/T 32960 新能源汽车前端（自写 `##` + 长度 + BCC 帧编解码、VIN 17 字节、只落明文（加密体拒绝）、TCP listener、只收上行、不回任何字节），默认 `enabled => false` 零 socket
+└── broker_proto_jtactive/ S13 追加：JT/T 主动安全附件前端（自写 `30 31 63 64` + 50 字节文件名 + offset/length 分块编解码、按块落地不重组文件、TCP listener、不回任何字节），默认 `enabled => false` 零 socket
 ```
 
 | 应用 | 依赖（`.app.src`） | 自己的进程 | 对外入口 | 拥有什么状态 |
@@ -110,6 +114,10 @@ apps/
 | `broker_proto_dlt645` | 同上（13 个依赖） | `broker_proto_dlt645_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `dlt645_listener`（默认零条，**仅 TCP**）+ 每连接一个 `dlt645_conn` 循环进程 | `dlt645_codec`（DL/T 645-2007 二进制帧编解码，自写）、`dlt645_frame`（粘包/拆包 + 重同步）、`dlt645_publish`（同一条 publish 缝隙）、`dlt645_listener`（ranch_protocol）、`dlt645_conn` | 每连接进程内：分帧缓冲；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
 | `broker_proto_jt808` | 同上（13 个依赖） | `broker_proto_jt808_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `jt808_listener`（默认零条）+ 每连接一个 `jt808_conn` 循环进程 | `jt808_codec`（`0x7E` 定界 + `7D 01`/`7D 02` 转义 + XOR，自写）、`jt808_frame`（粘包/拆包 + 噪声重同步 + 缓冲上限）、`jt808_reassembly`（按 `{手机号,消息ID,流水号}` 有界分包重组，纯函数）、`jt808_publish`（同一条 publish 缝隙）、`jt808_listener`（ranch_protocol）、`jt808_conn` | 每连接进程内：分帧缓冲 + `jt808_reassembly` 分包状态；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
 | `broker_proto_jt1078` | 同上（13 个依赖） | `broker_proto_jt1078_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `jt1078_listener`（默认零条）+ 每连接一个 `jt1078_conn` 循环进程 | `jt1078_codec`（`30 31 63 64` 媒体包头编解码，视频/音频/透传，SIM 长度可配，自写）、`jt1078_frame`（魔法字定界 + 重同步 + 缓冲上限）、`jt1078_aggregate`（按 `{sim,channel,pt}` 帧聚合为不透明 blob，有界纯函数）、`jt1078_publish`（同一条 publish 缝隙，`payload` = 原始媒体体）、`jt1078_listener`（ranch_protocol）、`jt1078_conn` | 每连接进程内：分帧缓冲 + `jt1078_aggregate` 流状态（`max_stream_bytes`/`max_streams` 上限）；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
+| `broker_proto_jt809` | 同上（13 个依赖） | `broker_proto_jt809_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `jt809_listener`（默认零条）+ 每连接一个 `jt809_conn` 循环进程 | `jt809_codec`（`5B`/`5D` 定界 + `5A`/`5E` 转义 + CRC-16/CCITT-FALSE，2011 26 / 2019 34 字节定长头，自写）、`jt809_frame`（粘包/拆包 + 噪声重同步 + 缓冲上限）、`jt809_publish`（同一条 publish 缝隙）、`jt809_listener`（ranch_protocol）、`jt809_conn` | 每连接进程内：分帧缓冲；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
+| `broker_proto_jt905` | 同上（13 个依赖） | `broker_proto_jt905_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `jt905_listener`（默认零条）+ 每连接一个 `jt905_conn` 循环进程 | `jt905_codec`（`7E` 定界 + `7D 01`/`7D 02` 转义 + XOR，6 字节 BCD ISU，自写）、`jt905_frame`（粘包/拆包 + 噪声重同步 + 缓冲上限）、`jt905_publish`（同一条 publish 缝隙）、`jt905_listener`（ranch_protocol）、`jt905_conn` | 每连接进程内：分帧缓冲；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
+| `broker_proto_jt32960` | 同上（13 个依赖） | `broker_proto_jt32960_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `jt32960_listener`（默认零条）+ 每连接一个 `jt32960_conn` 循环进程 | `jt32960_codec`（`##` + 长度 + BCC 异或，VIN 17 字节，只落 `EncryptMethod=0x01` 明文，自写）、`jt32960_frame`（长度字定界 + 重同步 + 缓冲上限）、`jt32960_publish`（同一条 publish 缝隙）、`jt32960_listener`（ranch_protocol）、`jt32960_conn` | 每连接进程内：分帧缓冲；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
+| `broker_proto_jtactive` | 同上（13 个依赖） | `broker_proto_jtactive_sup`（`one_for_all`；`enabled => false` 时 child 列表为空）+ 每条配置的 `jtactive_listener`（默认零条）+ 每连接一个 `jtactive_conn` 循环进程 | `jtactive_codec`（`30 31 63 64` + 50 字节文件名 + offset/length 分块头，62 字节头，自写）、`jtactive_frame`（魔法字定界 + 重同步 + 缓冲上限，头 62 + 体至 64 KiB）、`jtactive_publish`（同一条 publish 缝隙）、`jtactive_listener`（ranch_protocol）、`jtactive_conn` | 每连接进程内：分帧缓冲；**不重组文件**（按块落地，拼接归消费侧）；订阅/游标/retained 全在下层 app；**无 Mnesia、无 ETS** |
 
 ### 2.2 `broker_event` 的真实状态（S3 已实现）
 
