@@ -35,6 +35,9 @@ HJ 212-2017 上行帧喂给我们的 server，又能**解码我们的应答**并
 - 默认模式：编码上行，输出 `frame.json`（`inbound_hex` 152 字节线上帧、`segment_hex` 140 字节
   数据段=我们会发布到 `hj212/010000A8900016F000169DC0/2011` 的 body）。
 - `--decode HEX` 模式：解析一条应答帧，打印 `cn/st/mn/pw/flag/qn/crc_field/crc_computed/crc_ok`。
+- `--session HOST:PORT [N]` 模式：在**一条** TCP 连接上按序发 N 条上行（QN 逐条递增），逐条读回
+  `CN=9014` 应答、用库自己的 `Header.Decode` + `CRCCheckout` 解码，并断言应答回显了该请求的
+  QN/ST/MN；输出会话转录（`session.json`）。由 `run_session.sh` 驱动。
 
 ## 双向实测（`./run.sh` 全绿）
 
@@ -59,10 +62,42 @@ CT 回归门禁：`s13_e2e_conformance_SUITE:hj212_thirdparty_go` 把这条第�
 `--decode` 读回的 `flag` 是该库把 `Flag=4` 当 ASCII 字符读成 `52`（`'4'`）的解码瑕疵；不影响
 `cn/mn/qn/st` 与 `crc_ok`，故如实标注、不改第三方代码。
 
+## 持久连接多帧会话（`./run_session.sh`）
+
+单帧 `run.sh` 证明「一帧上行 → 一条应答」；真实终端是在**一条长连接**上连续上送、逐帧收应答。
+`run_session.sh` 把这条会话轴也补上，且协议编解码仍由第三方库独立完成：
+
+```
+$ ./run_session.sh 3
+[session] S13-HJ212-READY port=...
+OK: 3 uploads on one connection, each CN=9014 ack decoded and QN-correlated by flash520/hj212
+PASS: flash520/hj212 drove a 3-frame session and reproduced session.json byte-for-byte
+```
+
+它做三件事：
+
+1. 用 `hj212_session_node.erl` 起一个**只开 HJ212 前端**的真实节点（临时端口；启动配方与
+   `s13_e2e_conformance_SUITE` 相同），打印 `S13-HJ212-READY port=<n>`；
+2. `main.go --session` 在**同一条** TCP 连接上发 3 条 `CN=2011/Flag=5` 上行（QN
+   `20240101123045/46/47`），每发一条就读回一条 `CN=9014`，用库自己的 `Header.Decode` +
+   `CRCCheckout` 解码，断言 `cn=9014`、`qn/st/mn` 回显该请求、`crc_ok=true`；
+3. 把转录逐字节 diff 已提交的 `session.json`——任一侧漂移即红。
+
+这补的是单帧证据测不到的**连接复用 + 逐帧应答关联**（3 条 QN 不同、若应答串位/取到旧包即 QN
+不符）。**边界**：socket 循环是一层薄驱动，协议编解码是第三方库；它把「HJ 212 只有单帧」收窄为
+「持久连接多帧、逐帧 ack 关联，且由独立第三方库解码确认」，但仍**不是**打包的终端 SDK。
+
+**在运行会话时又发现该库一个真实缺陷（如实记录）**：`CRCCheckout` 的 `[]byte` 分支写成
+`for bb := range msg.([]byte)`——`range` 得到的是**下标**而非字节值，故传 `[]byte` 算出的 CRC 是错的；
+传 `string` 的分支才正确。本 harness 统一传 `string`（`--decode` 与 `--session` 一致），不改第三方代码，
+只把这个坑记下来：**第三方库也要交叉验证，不能盲信**。
+
 ## 边界（如实）
 
-- 这是**第三方库编码器 + 头部/CRC 解码器**参与的证据，**不是**一台完整第三方终端 SDK 跑的
-  「登录→实时数据→断线重连」全流程会话。该库是服务端框架，这里用它编解码。
+- 这是**第三方库编码器 + 头部/CRC 解码器**参与的证据（含一条**持久连接多帧**会话），**不是**一台
+  完整第三方终端 SDK 跑的「上电→登录→实时数据→断线重连」全流程会话：会话循环是一层薄驱动，
+  **没有**做断线重连、也没有终端 SDK 的登录/鉴权状态机。该库本身是服务端框架，这里用它编解码。
 - 覆盖 **HJ 212 上行（CN=2011）触发、我们回 CN=9014** 这一条双向链路；其它 CN 不在本 harness 范围内。本 harness 只证 HJ 212 一族——其余五族的第三方证据见各自目录（`../jt808-go/` / `../jt1078-go/` / `../dlt645-py/` / `../sl651-go/` / `../dlt376-java/`），六个非串口族现已全部有真实第三方实现参与。
 - 它**不关闭**「需要一台真正外部终端 SDK 做完整会话」这一项，但把「HJ 212 无第三方实现参与」
-  收窄为「HJ 212 上行+应答双向已有第三方库逐字节参与、且其 CRC 与标准一致、并进了回归门禁」。
+  收窄为「HJ 212 上行+应答双向已有第三方库逐字节参与、且其 CRC 与标准一致、并进了回归门禁；
+  另有一条**持久连接多帧、逐帧 ack 关联**的会话证据」。

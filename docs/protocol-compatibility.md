@@ -2427,7 +2427,7 @@ ADR-034 的跨节点投递是**节点间的路由选择**，不是新的协议�
 - **不做字节级重组**：`PNUM/PNO` 仅进 meta，broker 内不重排，排序在平台侧。
 - **坏帧与伪 `##` 不可区分**：坏帧丢弃后从下一 `##` 重扫。
 - **规范示例 CRC 有勘误**：以算法自洽向量为准。
-- **第三方实现证据（2026-12-07）**：真实公开 Go 库 `github.com/flash520/hj212` v0.0.6 参与取证（`test/protocol-compatibility/s13/thirdparty/hj212-go/`）——它编码的真实 `CN=2011` 上行帧被我方 codec + 真实监听器逐字节接受，且它自己的解码器/`CRCCheckout` 校验我方 `CN=9014` 应答 `crc_ok=true`（**双向**）；正是这条证据暴露并促成了 `hj212_codec:crc16/1` 的 CRC 修正（见 §4.28.1）。它仍是**编解码器**而非完整第三方终端 SDK 会话（不覆盖完整「上电→登录→上报→确认→重连」流程）。
+- **第三方实现证据（2026-12-07）**：真实公开 Go 库 `github.com/flash520/hj212` v0.0.6 参与取证（`test/protocol-compatibility/s13/thirdparty/hj212-go/`）——它编码的真实 `CN=2011` 上行帧被我方 codec + 真实监听器逐字节接受，且它自己的解码器/`CRCCheckout` 校验我方 `CN=9014` 应答 `crc_ok=true`（**双向**）；正是这条证据暴露并促成了 `hj212_codec:crc16/1` 的 CRC 修正（见 §4.28.1）。**2026-12-07 追加（持久连接多帧会话）**：同目录 `run_session.sh` 起一个只开 HJ212 前端的临时真实节点，让该库在**同一条** TCP 连接上发 3 条上行（QN 递增），逐条用其自己的 `Header.Decode` + `CRCCheckout` 解我方 `CN=9014`、断言 `qn/st/mn` 回显该请求且 `crc_ok=true`，转录 diff 已提交的 `session.json`——补的是单帧测不到的**连接复用 + 逐帧 ack 关联**。**边界**：socket 循环是一层薄驱动、协议编解码归第三方库，**不是**打包终端 SDK，不覆盖断线重连/登录状态机，故整体仍**不关闭**「完整第三方终端会话」项；运行中还发现该库 `CRCCheckout` 的 `[]byte` 分支写成 `for bb := range msg.([]byte)`（range 得到下标而非字节值）导致该分支算错 CRC，本 harness 统一传 `string` 并如实记录（第三方库亦需交叉验证）。
 
 ### 4.28.6 证据路径
 
