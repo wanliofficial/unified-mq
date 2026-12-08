@@ -98,7 +98,7 @@
   - 多模式存储后端（RocksDB / File / S3 冷分层）：现仅内存 + WAL。
   - ~~Prometheus / Grafana / OTel 导出：`broker_metrics` 有指标，无导出层。~~ **Prometheus 导出已交付（2026-11-24 核实）**：`GET /metrics` 返回 `200 text/plain; version=0.0.4`（`broker_admin_http.erl:68-69` 路由、`:305-325` 渲染，测试 `broker_admin_SUITE:metrics_endpoint_lists_the_closed_key_set`）。**仅剩** Grafana dashboard 与 OTel 导出未做。
   - [x] 畸形包三类断言（静默关闭/拒绝/接受，借鉴 fss `wire.rs`）—— **✅ MQTT 已交付（2026-11-25）**：既有单元/活连接覆盖（`mqtt_conn_SUITE:1844` 非法 filter 断连无 SUBACK、`:1956` reserved QoS 位断连、`:2344` 超限 PUBLISH 断连；`mqtt_frame_SUITE:427` 截断包永不 OK、`:447` 固定头 flag 拒绝）之上，新增 `test/conformance/mqtt/wire/mqtt_wire_conformance_SUITE.erl` 表驱动「三类逐条对账」独立套件（7 行，注入活连接），源码级三向变异验证非退化。其余五协议（NATS/AMQP/Kafka/Pulsar/MQTT-SN）已各自自带 live 畸形包类别断言，无同类缺口。
-  - 外部 conformance 接入：L3 外部套件未建，当前只有设计稿 `docs/protocol-conformance-validation.md`（`test/conformance/` 已建、现有 MQTT 自研对账套件，但**尚未接第三方驱动**如 Paho）——这是**真缺口**，属产品决策，与上面的畸形包自研对账分开看。
+  - 外部 conformance 接入（L3）：**MQTT 已部分落地（2026-12-08）**——`test/conformance/mqtt/external/` 用公开 `paho-mqtt` 客户端库驱动真实 listener 跑 13 个契约 case（连接 3.1.1/5.0、QoS0/1/2、retain、持久会话追赶、通配、Will、64 KiB、v5 UserProperty、`$share`），随 `rebar3 ct` 自动发现；**不是** Eclipse 官方 `paho.mqtt.testing` 脚本（离线不可达），**不替代**仓内 `wire/` 畸形包套件与 L2 证据。**仍待做**：官方 Paho 互操作脚本（需网络）、Kafka `kafkatest`（§3 的 P0）、AMQP 客户端交叉（§5）——属产品决策，与上面的畸形包自研对账分开看。
 - [ ] **P2 级（增强）**
   - 规则引擎（filter / reshape / re-route + sinks）、Web 管理控制台、SBOM/SLSA/VEX 可复现构建、K8s operator/Helm、FIPS 变体、Edge-to-cloud 离线缓冲。
 - [x] **P0 吊销实时驱逐活动会话** —— 2026-11-22 已完成（`broker_revocation` + admin `/api/v1/revoke`）。**范围**：驱逐只作用在 MQTT 连接路径。**2026-11-26 扩展：吊销在连接准入点强制生效，覆盖全部协议**——`broker_security:authenticate_conn/1`（NATS/AMQP/Kafka/WS/Pulsar/WebRTC 六个协议共用的认证入口）在凭据匹配后查 `broker_revocation:revoked/1`，吊销中返回与错误密码**同一个** `bad_username_or_password`（不向客户端泄露吊销态），审计记为 `auth.failure` + `reason=revoked`；`turn_auth:authorize/2`（TURN）在派生键后、授权前同样拒绝（403）。证据：`broker_security_identity_SUITE:a_revoked_principal_is_refused_with_the_same_error` + `turn_auth_SUITE:a_revoked_principal_is_a_403`，经源码级双向变异验证非退化（去掉两处吊销检查 → 对应例红）。**剩余边界**：驱逐（kill 已建立的会话）仍只在 MQTT 连接 FSM 有索引与派发；其余协议的连接若在吊销前已建立、吊销后不主动断开（只在其后续授权/刷新时拒绝），属「吊销后不新增、存量待其下次操作收敛」的口径。状态节点本地、粒度仅 principal。
@@ -156,6 +156,8 @@
 > **2026-11-25 六更新**：**防篡改安全事件审计已交付（S13，`broker_audit`）**——安全事件走哈希链 + Ed25519 签名（`emit/1` 旁路化只写有界 ETS 环形缓冲、永不阻塞/失败、满则丢弃计数），首版 5 类事件，公钥经 `/api/v1/audit/pubkey` 暴露、`/api/v1/audit/verify` 完好 200/篡改 409，`broker_audit_SUITE` 11 例 + 源码级四向变异验证非退化（详见 P0 级清单）。**P2 真产品定位决策项剩 3 项**（OIDC/JWKS、多存储后端、外部 conformance）。
 
 > **2026-11-25 四更新**：P2 的三个**纯证据缺口**（能力已在、只缺专项证明，不需产品定位）已全部交付——P2-P0 SIGKILL harness（表中行）、**P2-P1 TLS1.3/mTLS 专项**（`mqtt_tls_SUITE` 新增三条真握手证据）、**P2-P1 畸形包三类 conformance 对账**（`test/conformance/mqtt/wire/mqtt_wire_conformance_SUITE.erl` 表驱动 7 行，源码级三向变异验证）；三者均经源码级变异验证非退化。
+
+> **2026-12-08 七更新**：**MQTT 外部 conformance 已部分落地**——`test/conformance/mqtt/external/`（`mqtt_paho_conformance_SUITE.erl` + `paho_conformance.py`）用公开 `paho-mqtt` 客户端库驱动真实 ranch listener，13 个 case 覆盖 3.1.1/5.0 连接、QoS0/1/2、retain、持久会话追赶、通配、Will、64 KiB、v5 UserProperty 与 `$share`；随 `rebar3 ct` 自动发现，`python3`/`paho-mqtt` 缺失时 `{skip,_}`。**边界**：这不是 Eclipse 官方 `paho.mqtt.testing` 脚本（离线不可达），不是标准认证，也不替代仓内 `wire/` 套件与 L2 证据。**因此「外部 conformance」从「完全未建」收窄为「MQTT 客户端驱动已建，Kafka/AMQP 官方套件仍未建」**——下表对应行写于 2026-11-25，保留其当时判定。
 
 | 项 | 判定 | 证据（file:line / 产物） |
 |---|---|---|

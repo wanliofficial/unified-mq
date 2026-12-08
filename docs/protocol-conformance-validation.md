@@ -1,7 +1,7 @@
 # 协议服务端符合性测试验证方案
 
-- **文档版本**：v1.0（2026-11-10 起草，待代码落地）
-- **状态**：**设计 / 落地规划**——本文件描述「如何借助第三方测试资源验证自研 Broker 六个协议的服务端实现」，本身不是已完成的测试套件，后续由 `test/conformance/` 下的代码实现（S8 的三个新协议不在本文范围，见 §0 补注）
+- **文档版本**：v1.0（2026-11-10 起草；**2026-12-08 状态更新**：MQTT 外部 conformance 已部分落地——用公开 Paho 客户端库驱动的 L3 套件，见 §4.3.4；Kafka / AMQP 等其余协议仍为规划）
+- **状态**：**设计 / 落地规划**（MQTT 的第三方客户端驱动部分已于 2026-12-08 落地，其余仍待实现）——本文件描述「如何借助第三方测试资源验证自研 Broker 六个协议的服务端实现」，本身不是已完成的测试套件，后续由 `test/conformance/` 下的代码实现（S8 的三个新协议不在本文范围，见 §0 补注）
 - **读者**：负责协议层、CI 与质量保障的工程师；需要判断「某个协议该用什么外部资源做符合性验证」的评审人
 - **对应**：`docs/protocol-compatibility.md`（六协议能力矩阵与已实现证据）、`docs/architecture.md` §1、`docs/roadmap.md` §9、`docs/security.md` §2.1/§5.1
 - **证据口径**：本文中的「已实测能力」引用自 `docs/protocol-compatibility.md` 的基线（起草时为 **673/673、43 套件**；**当前为 823/823、52 套件**，S8-D 收尾，2026-11-11）；「外部资源」为本文开头汇总的公开仓库，未经本仓库本地验证，**不可直接当作官方标准认证**
@@ -210,13 +210,33 @@ func (h *UnifiedMQHarness) LatestOffset(ctx context.Context, topic string, parti
 
 > **落地进度（2026-11-25 补注）**
 > - **纯 Erlang CT 侧已落地**（不引入任何外部 Python/Rust 依赖）：`test/conformance/mqtt/wire/mqtt_wire_conformance_SUITE.erl`，表驱动 7 行对账——错误 protocol NAME→拒绝（CONNACK rc=1/v5 0x84）、overlong varint / 截断 / 保留帧型 / QoS3 / filter 内嵌 NUL→静默关闭、非最小 varint→接受（PINGRESP）。每条把「异常 → 类别 → MQTT 条款 → §4 限制」打印进 CT 日志作可追溯证据。源码级三向变异验证非退化：`mqtt_conn_fsm:decode_error({unsupported_protocol,...})` 的 `refuse(1)`→静默关令 refuse 行红；post-CONNECT 关连接分支 `{stop,normal,D}`→`{keep_state,D}` 令 close 行红；`mqtt_frame:rl_decode` 过度严格拒绝非最小 varint 令 accept 行红。全量 ct 1951/1951（含本套件）。
-> - **仍待做（产品决策项）**：用 Python 在 `test/conformance/mqtt/wire/*.py` 拼字节的**外部驱动**，以及同目录的 Paho `client_test*.py` 互操作接入（§4.3.1）。本套件是该要求在仓库内 CT 侧的等价证据，与外部驱动互不替代——前者纳入 CI 默认门禁、无第三方依赖；后者提供「厂商中立客户端能否驱动本 Broker」的互操作视角。
+> - **仍待做（产品决策项）**：用 Python 在 `test/conformance/mqtt/wire/*.py` 拼字节的**外部驱动**，以及同目录的 Paho `client_test*.py` 互操作接入（§4.3.1）。本套件是该要求在仓库内 CT 侧的等价证据，与外部驱动互不替代——前者纳入 CI 默认门禁、无第三方依赖；后者提供「厂商中立客户端能否驱动本 Broker」的互操作视角。**（2026-12-08 进展见 §4.3.4：公开 Paho 客户端库驱动的 13 case 外部套件已落地；官方 `client_test*.py` 脚本仍需网络可达，仍未做。）**
 
 #### 4.3.3 验收口径
 
 - Paho `client_test.py` + `client_test5.py` 全绿（除文档声明的 SKIP）。
 - `wire/` 畸形包用例全绿，且与 §4.2 限制清单一一对应。
 - 与 `test/protocol-compatibility/mqtt/`（L2 T15）交叉核对。
+
+#### 4.3.4 落地进度（2026-12-08 补注）：Paho 客户端库驱动的外部套件
+
+**已落地**：`test/conformance/mqtt/external/` —— `mqtt_paho_conformance_SUITE.erl`
+（CT 侧，每个 case 启一次真实内核 + 真实 ranch listener，再跑一个 `python3`
+进程）与 `paho_conformance.py`（驱动，用公开的 `paho-mqtt` 客户端库，实测
+2.1.0、兼容 1.x 回调 API）。13 个 case：`connect_v311` / `connect_v5`、
+`pubsub_qos0/1/2`、`retain_roundtrip`、`persistent_session_catch_up`（3.1.1）、
+`v5_persistent_session`、`wildcards`、`will_on_ungraceful_disconnect`、
+`large_payload`（64 KiB）、`v5_user_properties`、`shared_subscription`
+（`$share`）。套件已随 `rebar3 ct` 自动发现；`python3` 或 `paho-mqtt` 缺失时
+`init_per_suite/1` 返回 `{skip, _}`，不把门禁弄红。
+
+**边界（如实）**：这**不是** Eclipse 官方的 `paho.mqtt.testing` 互操作脚本
+——该仓库在本离线环境不可达，所以本套件用**公开的 Paho 客户端库**驱动，而不
+是那套官方 case 集。因此它提供的是「真实第三方客户端能否驱动本 Broker」的
+外部视角，**不是**标准符合性认证，也**不替代** §4.3.2 的仓内畸形包套件与
+`test/protocol-compatibility/mqtt/` 的 L2 证据。官方脚本一旦可达，应作为并列
+证据补入，而不是把本套件改称官方套件。Kafka `kafkatest` 与 AMQP 客户端交叉
+仍按 §3 / §5 属未落地规划。
 
 ---
 

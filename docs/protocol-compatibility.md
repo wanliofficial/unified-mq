@@ -14,7 +14,7 @@
 
 | 协议 | S5 顺序 | 推荐客户端 | 语言 | 基线版本 | 验证 | 备注 |
 |---|---|---|---|---|---|---|
-| MQTT | 1 | Eclipse Paho / mosquitto_pub-sub | Python / CLI | paho-mqtt 2.x / mosquitto 2.1.2 | ✅（**T15 + S2-C**：10/10 用例） | QoS0/1/2、Retain、Will 已实现并实测；MQTT 5.0 语义在 S2.5 补；逐条限制见本文 §4 |
+| MQTT | 1 | Eclipse Paho / mosquitto_pub-sub | Python / CLI | paho-mqtt 2.x / mosquitto 2.1.2 | ✅（**T15 + S2-C**：10/10 用例；**2026-12-08 外部 conformance**：`test/conformance/mqtt/external/` 用 paho-mqtt 2.1.0 驱动 13 个契约 case，随 `rebar3 ct` 跑） | QoS0/1/2、Retain、Will 已实现并实测；MQTT 5.0 语义在 S2.5 补；逐条限制见本文 §4。外部套件用的是 Paho **客户端库**，不是官方 `paho.mqtt.testing` 脚本（离线不可达），不构成标准认证 |
 | WebSocket | 2 | Python `websocket-client`（应用层帧为 Broker 自有 JSON/二进制） | Python | websocket-client 1.7.0 | ✅（**S5-WS：10/10 用例**） | 传输层用 `websocket-client`，应用层帧由 S5 设计，见 §4.5 |
 | NATS | 3 | `nats.go` / `nats.js` | Go / JS | nats.go v1.48.0 | ✅（**S5-NATS：11/11 用例**） | core NATS：Pub/Sub、Queue Group、Request/Reply、wildcard、auth、HPUB/HMSG headers；JetStream MVP（Stream/托管发布/Pull Consumer/ACK），见 §4.6 |
 | AMQP | 4 | Qpid Proton / amqp091 | Python / Java / Go | amqp091-go v1.10.0 | ✅（**S5-AMQP 基线 13/13；当前 23 用例**） | AMQP 0-9-1 子集：direct/fanout/topic/headers exchange、queue 生命周期、publish/consume/ack/nack、publisher confirm、事务 publish/ack 缓冲、mandatory→basic.return、属性往返、vhost 隔离；见 §4.7 |
