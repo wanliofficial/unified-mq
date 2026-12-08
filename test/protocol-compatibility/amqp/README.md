@@ -16,6 +16,10 @@ and `Qos`.
 |---|---|---|
 | amqp091-go (Go) | v1.10.0 | host, Go 1.26.10 |
 
+A **second, independent client family** (RabbitMQ's own Java client) drives the
+same contracts from `test/conformance/amqp/external/` under `rebar3 ct`; see
+that directory's README. Neither suite is an official AMQP conformance suite.
+
 The boot path (`amqp_broker_boot.erl`) mirrors `amqp_conn_SUITE
 init_per_testcase` exactly: same env, same ephemeral binding, same
 `ranch:get_port` readback.

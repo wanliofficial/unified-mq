@@ -707,7 +707,15 @@ normalize_type(<<"headers">>) -> headers;
 normalize_type(_) -> direct.
 
 generated_name() ->
-    <<"amq.gen-", (base64:encode(crypto:strong_rand_bytes(9)))/binary>>.
+    %% RabbitMQ clients (including the official Java client) ask the broker to
+    %% pick a name by sending an empty `queue.declare'. The router stores the
+    %% queue under the subject `amqp/<name>' and its filter grammar rejects
+    %% `+' or `#' inside a level, so plain `base64:encode/1' is unusable here:
+    %% it can emit `+' or `/', which made the broker reject its own generated
+    %% name with `{invalid_filter, ...}' and close the channel with 406. Use
+    %% the shared URL-safe alphabet (also what the vhost storage namespace
+    %% uses) so every generated name is registrable.
+    <<"amq.gen-", (broker_core_encoding:base64url(crypto:strong_rand_bytes(9)))/binary>>.
 
 validate_binding_args(headers, Args) when is_map(Args) ->
     case maps:get(<<"x-match">>, Args, <<"all">>) of

@@ -108,13 +108,20 @@ declare_exchange_type_mismatch_fails(_Config) ->
     ?assertMatch({error, {type_mismatch, topic, direct}},
                  amqp_topo:declare_exchange(<<"myex">>, <<"direct">>, true)).
 
-%% Auto-generated queue names
+%% Auto-generated queue names. The name must be usable as a router subject
+%% level: plain base64 can emit `+' or `#', which the router rejects at
+%% register time (this is what broke the official Java client's
+%% `queueDeclare()').
 declare_queue_auto_generates_name(_Config) ->
     {ok, Name1} = amqp_topo:declare_queue(<<>>, true, false),
     {ok, Name2} = amqp_topo:declare_queue(<<>>, true, false),
     ?assertMatch({0, 8}, binary:match(Name1, <<"amq.gen-">>)),
     ?assertMatch({0, 8}, binary:match(Name2, <<"amq.gen-">>)),
-    ?assertNotEqual(Name1, Name2).
+    ?assertNotEqual(Name1, Name2),
+    ?assertEqual(match, re:run(Name1, "^amq\\.gen-[A-Za-z0-9_-]+$",
+                               [{capture, none}])),
+    ?assertEqual(match, re:run(Name2, "^amq\\.gen-[A-Za-z0-9_-]+$",
+                               [{capture, none}])).
 
 %% Declaring with a different durable flag fails
 declare_queue_durable_mismatch_fails(_Config) ->

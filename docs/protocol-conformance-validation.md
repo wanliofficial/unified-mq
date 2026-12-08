@@ -269,6 +269,18 @@ S5 的 `amqp091-go v1.10.0` 套件覆盖 23 个用例，已实现 AMQP 0-9-1 子
 - 不支持的场景（跨队列原子事务、AMQP 1.0）显式 SKIP 并标注；confirm 与单队列事务路径纳入核心场景。
 - 三种客户端结果必须一致，否则即缺陷。
 
+#### 5.3.1 已落地（2026-12-08）：RabbitMQ 官方 Java 客户端交叉 10 例
+
+`test/conformance/amqp/external/` 用 **`com.rabbitmq:amqp-client` 5.38.0**（RabbitMQ 项目自己维护的参考 AMQP 0-9-1 客户端）+ `org.slf4j:slf4j-api` 2.0.17，以 JDK 单文件源码模式驱动真实 ranch AMQP listener。它是 §5.3「多种官方客户端交叉」在本离线环境的第二个客户端家族：Go `amqp091-go`（§5.2，23 例）之外，同一份契约再由 Java 客户端独立举证。Pika（Python）/ Bunny（Ruby）在本机不可用（无 `pika`/`proton`/Ruby 客户端），故未纳入。
+
+执行模型与 MQTT 外部套件一致：`amqp_java_conformance_SUITE.erl` 每个 case 启动一次真实内核 + 真实 listener（`port => 0`，端口从 `ranch:get_port/1` 读回），再起一个 `java` 子进程跑 `AmqpJavaConformance.java` 的对应 case（90 s 预算，stdout/stderr 全部进 CT 日志）；`java` 或任一 jar 缺失时整包 `{skip, _}`。jar 默认从 `~/.m2` 取最新版本，可用 `AMQP_JAVA_CLIENT_JAR` / `SLF4J_API_JAR` 覆盖。
+
+10 个 case（逐条对账 §4.7）：`connect_and_channel`（Connection.Start 的 `product`/`version`/`platform`、多 channel 编号与隔离）、`direct_pubsub`（direct 命中/不命中、发布顺序、envelope）、`fanout_to_three_queues`、`topic_routing`（`*` 与 `#`）、`queue_lifecycle`（declare/passive/purge 计数/delete、删除后 passive 以 404 关 channel 而非连接）、`consume_ack_no_redelivery`（`multiple=true` ack 后第二个消费者收不到、delivery tag 递增）、`nack_requeue_redelivers`（`redelivered=true`）、`publisher_confirm`（`waitForConfirmsOrDie`、序号 1→4）、`bad_credentials_refused`（403 `ACCESS_REFUSED` 后正确凭据仍可用）、`properties_roundtrip`（13 个 basic properties 字段 + 3 项 headers 表全量往返）。
+
+**这套件发现并已修复一个真实缺陷**：服务端生成队列名（客户端发空名 `queue.declare`）旧实现用 `base64:encode/1`，标准 Base64 会输出 `+` 与 `/`；router 的 filter 语法拒绝层级内的 `+`/`#`，于是 broker 拒绝自己刚生成的队列名并以 `406 {router_register, {invalid_filter, ...}}` 关 channel，约 31% 的生成名会命中。修复为共享的 `broker_core_encoding:base64url/1`（`+`→`-`、`/`→`_`、去 `=`），并由 `amqp_topo_SUITE:declare_queue_auto_generates_name` 的字符集断言钉住。仓内 CT 一直使用显式队列名，从未覆盖空名声明路径——这是「真实第三方客户端」相对自研用例的增量价值。
+
+**边界如实**：这**不是** OASIS AMQP 官方 conformance suite，**不是**标准符合性认证，也**不替代** Go `amqp091-go` 的 23 例与 `apps/broker_proto_amqp/test/` 的帧级/负向语义；它只补「第二个独立客户端能否驱动本 Broker」这一层。AMQP 1.0、跨队列原子事务、崩溃可恢复事务日志不在双方套件范围内（§5.2 已声明）。
+
 ---
 
 ## 6. Pulsar 验证方案（P3 — 仅参考，扩展官方客户端）
