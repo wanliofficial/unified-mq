@@ -1,9 +1,9 @@
 # 安全与治理（S6）
 
-- **状态**：S6 交付事实文档 v1.0（2026-11-09）；S7 追加 §2.1（六协议统一身份表）；S9-F 追加 §12.1（三协议 18 条未实现项）；S10-A 追加 §2.1（WebRTC 信令共用同一张 `users` 表）、§9 的 TLS 调用者清单与 §12.2（信令面未实现项）；S10-B 更新 §12.2（房间/`to` 转发/ACL/分片重组四条已实现）；**S10-C 追加 §2.1（TURN 长期凭据同表派生）、§12.2 第 12 条结案与新的 §12.3（ICE 面 8 条未实现项）**
+- **状态**：S6 交付事实文档 v1.0（2026-11-09）；S7 追加 §2.1（六协议统一身份表）；S9-F 追加 §12.1（三协议 18 条未实现项）；S10-A 追加 §2.1（WebRTC 信令共用同一张 `users` 表）、§9 的 TLS 调用者清单与 §12.2（信令面未实现项）；S10-B 更新 §12.2（房间/`to` 转发/ACL/分片重组四条已实现）；**S10-C 追加 §2.1（TURN 长期凭据同表派生）、§12.2 第 12 条结案与新的 §12.3（ICE 面 8 条未实现项）；ADR-049（2026-12-09）§2 追加消息协议 bearer 的 JWT/JWKS 验签、§12.1 第 14 条改写为「HTTP 面仍不验、消息面已支持」的范围划分**
 - **对应**：README §10.1 / §10.2；`docs/roadmap.md` §8.1；Gate S6 第 1 项
-- **实现**：`apps/broker_security/`（`broker_security`、`broker_limits`、`broker_security_tls`）
-- **测试**：`broker_security_SUITE`、`broker_security_acl_SUITE`、`broker_limits_SUITE`、`broker_security_tls_SUITE`、`broker_security_audit_SUITE`
+- **实现**：`apps/broker_security/`（`broker_security`、`broker_security_jwt`、`broker_security_jwks`、`broker_limits`、`broker_security_tls`、`broker_audit`、`broker_revocation`、`broker_admission`）
+- **测试**：`broker_security_SUITE`、`broker_security_identity_SUITE`、`broker_security_jwt_SUITE`、`broker_security_jwks_SUITE`、`broker_security_acl_SUITE`、`broker_limits_SUITE`、`broker_security_tls_SUITE`、`broker_security_audit_SUITE`
 
 本文只写已经实现的机制与已经测过的边界。没有落地的能力单列在 §8，不冒充已支持。
 
@@ -53,6 +53,8 @@
 **租户来自记录，不来自客户端。** 这是本次修复的核心：修复前 WS/NATS/AMQP/Kafka/Pulsar 的租户来自协议字段或硬编码的 `t0`，客户端可以自称任何租户；修复后租户一律由匹配到的用户记录给出，协议帧里的 `tenant` 字段被忽略。
 
 `authenticate_conn/1` 的失败形态同样统一：未知用户、错误密码、未知 token、错误 token、以及两种形态之间的差异，对外都是同一个 `bad_username_or_password`，探测方无法据此枚举。
+
+**ADR-049 给 `{token, Secret}` 加 JWT 验签（2026-12-09）**：`{user_pass, ...}` 不动；`{token, Secret}` 分支先按静态表精确匹配（既有部署逐字不变），未命中且值形态像 JWT（两段 `.`、三段非空 base64url、header 含 `alg`）才交给验签。**静态优先**意味着一个 JWT 形状的静态 token 永远按静态记录解析（`broker_security_identity_SUITE` 钉住）。验签是纯函数 `broker_security_jwt`（RFC 7515 A.2/A.3、RFC 8037 A.4 官方向量），JWKS 拉取/缓存/轮换在 `broker_security_jwks`（一个 gen_server，`jwt.enabled=false` 时**不启动**、零网络）。算法 allowlist `RS256`/`ES256`/`EdDSA`，忽略 `jku`/`jwk`/`x5u`/`x5c`，拒 `none`/`HS*`/`b64=false`/`crit` 非空；`iss`/`aud` 必填、`sub` 为 principal、**tenant 必须来自可配 claim**（缺失/空/非字符串拒，不回退 `default_tenant`）；失败对客户端仍是同一个 `bad_username_or_password`。**默认 `enabled=false`**：未启用时 JWT 一律拒且不触网。验签通过仍走 `admit/2`，故吊销对 JWT 主体开箱生效。边界：Broker 是**依赖方**（不签发、不托管 JWKS、不 introspection），A2A/MCP/ACP 的 HTTP 入站仍只收不透明 token（见 §12.1 第 14 条），非官方互通性/合规证明。
 
 **S10-A 再加一个调用者（2026-11-13）**：WebRTC 信令前端 `webrtc_conn` 在认证窗口内收到 `{"event":"authenticate","data":{"username":…,"password":…}}` 后调用同一个 `authenticate_conn({user_pass, U, P})`，因此信令面也与上述协议**共用同一张 `users` 表**，租户同样只来自用户记录。它不引入新的凭据形态、不读 `broker_security.require_auth`（那是「必须认证的协议名列表」），而是用自己的 `broker_proto_webrtc.require_auth` 开关，见 `docs/architecture.md` §3.16 与本文件 §12.2。S9 的 A2A / MCP 经由 `agent_rpc_auth` 也在同一张表上取身份（不重复计入这里的「六协议」口径）。
 
@@ -328,7 +330,7 @@ S9 三协议（A2A / MCP / ACP）接入前端后，以下项**仍未实现**，�
 **A2A（`broker_proto_a2a`）**
 
 13. 无跨节点：Task 投影在本地 shard 的 ETS，非 owner 节点访问同一 Task 没有重定向/代理（§4.15.7/§4.16.7）。
-14. 无 JWT / JWKS / OAuth Authorization Server：`securitySchemes` 只**声明**外部 scheme，card 不做 JWS/PKI，push 密钥在 env 而非 KMS（收敛报告 §13 非目标，§4.15.7）。
+14. **A2A / MCP / ACP 的 HTTP 入站仍不验 JWT**：`securitySchemes` 只**声明**外部 scheme，card 不做 JWS/PKI，push 密钥在 env 而非 KMS（收敛报告 §13 非目标，§4.15.7）。**这是有意的范围划分（ADR-049）**：消息协议（Pulsar `token` / NATS `auth_token` / WS token）的 bearer 凭据已由 ADR-049 支持 JWT/JWKS 验签，但仅限统一 token 入口 `authenticate_conn({token,...})`；本项约束的是 A2A/MCP/ACP 的 HTTP `Authorization: Bearer <opaque token>` 面，二者不重叠，继续有效。
 15. push 密钥来源是进程环境变量（`push_secret_env`），无 KMS/HSM 集成、无密钥轮换钩子（§4.16.3）。
 
 **三者共同**

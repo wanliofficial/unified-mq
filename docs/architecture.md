@@ -956,7 +956,7 @@ broker_subscription_worker ──┘                              ├→ broker_
 | TURN relay 的上层流控 / 拥塞控制 | **明确不做（S10-D 定稿）** | 保持 `ChannelData` 收即转发；不引入窗口、ACK、重传 | relay 是 RFC 5766 §14 应用数据中继，丢包交给上层（DTLS/SCTP/RTP 自己处理）。D.6 实测无节流突发下送达率 0.77，如实记录在容量报告 §2/§5；要零丢包需应用侧流控，不属于 broker 职责 |
 | SFU/MCU、转码、录制、DataChannel Broker 内终结 | 非目标（设计 §1.3） | — | 媒体面不做，只做信令面与 ICE 面 |
 | A2A gRPC / REST 绑定、HTTP/2 | 非目标（ADR-026 §D8） | — | 只 HTTP/1.1 + JSON-RPC binding |
-| JWT / OIDC / JWKS 验签、OAuth AS | 非目标（ADR-026 §D8） | — | 只接受 `broker_user` 里的不透明 bearer token |
+| JWT / OIDC / JWKS 验签、OAuth AS | **消息协议 bearer 已支持（ADR-049）；HTTP 面 + OAuth AS 仍非目标** | `broker_security_jwt`（纯函数验签）+ `broker_security_jwks`（拉取/缓存/轮换，默认 `enabled=false` 不启动）；`authenticate_conn({token,...})` 静态优先 + JWT 验签 | 只接受 `broker_user` 里的不透明 bearer token，外加消息协议 bearer 的 JWT（`RS256`/`ES256`/`EdDSA`，默认关闭）。**本行「非目标」仅指 A2A/MCP/ACP 的 HTTP `Authorization` 面与 OAuth AS**：Broker 是依赖方，不签发、不托管 JWKS、不 introspection；HTTP 面仍只收不透明 token。设计见 `docs/adr/049`、spec `2026-12-09-oidc-jwks-design.md` |
 | ACP 远程传输、Agent Card JWS/PKI | 非目标 | — | 见收敛报告 §13 |
 | Part 内嵌 UI（`data` 里的渲染提示） | 非目标 | — | `Part` 只做内容传输，不解释 `data` 语义 |
 

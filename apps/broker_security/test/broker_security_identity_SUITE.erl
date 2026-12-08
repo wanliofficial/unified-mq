@@ -22,6 +22,7 @@
 all() ->
     [user_pass_resolves_to_the_record_tenant,
      token_resolves_to_the_record_tenant,
+     a_jwt_shaped_static_token_still_wins_over_the_jwt_path,
      an_unknown_user_is_indistinguishable_from_a_wrong_secret,
      a_token_miss_is_indistinguishable_from_a_wrong_token,
      the_two_credential_shapes_are_indistinguishable,
@@ -36,17 +37,24 @@ init_per_suite(Config) ->
     SavedUsers = application:get_env(broker_security, users, undefined),
     SavedRequire = application:get_env(broker_security, require_auth, undefined),
     SavedTenant = application:get_env(broker_security, default_tenant, undefined),
+    SavedJwt = application:get_env(broker_security, jwt, undefined),
+    SavedJwks = application:get_env(broker_security, jwks, undefined),
     application:set_env(broker_security, users,
                         [{<<"alice">>, #{password => <<"pw">>, tenant_id => <<"t1">>}},
                          {<<"bob">>, #{password => <<"pw">>, tenant_id => <<"t2">>}},
-                         {<<"svc">>, #{token => <<"tok">>, tenant_id => <<"t3">>}}]),
+                         {<<"svc">>, #{token => <<"tok">>, tenant_id => <<"t3">>}},
+                         {<<"jwtuser">>,
+                          #{token => jwt_shaped_token(), tenant_id => <<"t4">>}}]),
     [{saved_users, SavedUsers}, {saved_require, SavedRequire},
-     {saved_tenant, SavedTenant} | Config].
+     {saved_tenant, SavedTenant}, {saved_jwt, SavedJwt},
+     {saved_jwks, SavedJwks} | Config].
 
 end_per_suite(Config) ->
     restore(broker_security, users, proplists:get_value(saved_users, Config)),
     restore(broker_security, require_auth, proplists:get_value(saved_require, Config)),
     restore(broker_security, default_tenant, proplists:get_value(saved_tenant, Config)),
+    restore(broker_security, jwt, proplists:get_value(saved_jwt, Config)),
+    restore(broker_security, jwks, proplists:get_value(saved_jwks, Config)),
     ok.
 
 init_per_testcase(_Case, Config) ->
@@ -69,6 +77,23 @@ token_resolves_to_the_record_tenant(_Config) ->
     {ok, #{principal := <<"svc">>, tenant_id := <<"t3">>}} =
         broker_security:authenticate_conn({token, <<"tok">>}),
     ok.
+
+a_jwt_shaped_static_token_still_wins_over_the_jwt_path(_Config) ->
+    %% ADR-049 D2: a static token is matched before a JWT is ever considered.
+    %% The value below is a syntactically valid compact JWS, and JWT
+    %% verification is *enabled* with no issuer/JWKS reachable -- so if the
+    %% ordering were reversed (JWT consulted first) this would fail closed
+    %% with `jwks_unavailable'. Because the static lookup wins, it resolves to
+    %% the record's principal and tenant. A deployment is therefore
+    %% byte-for-byte unchanged, and a JWT-shaped opaque token cannot be made to
+    %% bypass an existing token.
+    application:set_env(broker_security, jwt,
+                        #{enabled => true,
+                          issuers => [#{issuer => <<"https://idp.example">>,
+                                        jwks_uri => <<"https://127.0.0.1:9/jwks">>,
+                                        audience => <<"unifiedmq">>}]}),
+    {ok, #{principal := <<"jwtuser">>, tenant_id := <<"t4">>}} =
+        broker_security:authenticate_conn({token, jwt_shaped_token()}).
 
 %%%_* 2. No enumeration ---------------------------------------------------
 
@@ -171,6 +196,23 @@ a_revoked_principal_is_refused_with_the_same_error(_Config) ->
     ok.
 
 %%%_* Helpers --------------------------------------------------------------
+
+%% A syntactically valid compact JWS (header.payload.signature), base64url
+%% segments, alg RS256. It never needs to verify: the point is that a value
+%% of this shape is treated as an ordinary static token because the static
+%% lookup runs first.
+jwt_shaped_token() ->
+    H = b64u(iolist_to_binary(json:encode(#{<<"alg">> => <<"RS256">>,
+                                            <<"kid">> => <<"k1">>}))),
+    P = b64u(iolist_to_binary(json:encode(#{<<"sub">> => <<"jwtuser">>}))),
+    Sig = b64u(<<0, 1, 2, 3>>),
+    <<H/binary, $., P/binary, $., Sig/binary>>.
+
+b64u(Bin) ->
+    Enc = base64:encode(Bin),
+    NoPad = binary:replace(Enc, <<"=">>, <<>>, [global]),
+    binary:replace(binary:replace(NoPad, <<"+">>, <<"-">>, [global]),
+                   <<"/">>, <<"_">>, [global]).
 
 restore(App, Key, undefined) ->
     application:unset_env(App, Key);

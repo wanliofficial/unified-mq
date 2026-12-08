@@ -368,6 +368,22 @@ S10-C 是独立 app `apps/broker_ice/`（7 个 src + 4 个测试套件），**�
 
 ---
 
+## ADR-049 交付偏差：OIDC / JWKS 客户端认证（2026-12-09）
+
+关闭 [`docs/todo.md`](docs/todo.md)「当前真缺口」#1（P0）。设计见 [`docs/superpowers/specs/2026-12-09-oidc-jwks-design.md`](docs/superpowers/specs/2026-12-09-oidc-jwks-design.md)，决策见 [`docs/adr/049-oidc-jwks-client-authentication.md`](docs/adr/049-oidc-jwks-client-authentication.md)。落点全部在 `apps/broker_security/`，**不新增 app、不新增端口、不碰消息内核**。
+
+1. **接入点只有 bearer 分支，静态 token 优先**：`authenticate_conn({token, Secret})` 先 `user_by_token/1` 静态精确匹配（既有部署逐字不变），miss 且 `broker_security_jwt:looks_like_jwt/1` 形态成立才验签；其余与 `{user_pass,...}` 一字未动。**验签失败不回退静态表**（避免把「签名无效」误当「同名字符串」）。`{user_pass, ...}`、ACL、租户、吊销语义不变；失败对客户端仍是同一个 `bad_username_or_password`。
+2. **`broker_security_jwt` 是纯函数**：形态判定、三段 base64url 解析、header 校验（`alg` allowlist、忽略 `jku`/`jwk`/`x5u`/`x5c`、拒 `crit` 非空 / `b64=false`）、`iss` 选 issuer、签名验证。算法 allowlist 只有 `RS256`/`ES256`/`EdDSA`，`none`/`HS*` 不可表示；ES256 的 JWS raw `R‖S`（各 32 字节）经 `public_key:der_encode('ECDSA-Sig-Value',...)` 转 DER 再验，Ed25519 走 `crypto:verify(eddsa,...,[Pub,ed25519])`——三者的官方向量调用形态都在这台 OTP 29.1.2 上实测过。
+3. **`broker_security_jwks` 是单个 gen_server**：按 issuer 缓存已过滤 key + 拉取时间；`ttl_s` 到期下次使用触发刷新；未知 `kid` 按需刷新且两次间隔 ≥ `refresh_min_interval_s`（防打爆 IdP）；`handle_call` 串行化天然单飞；刷新**成功**才替换 key 集合，旧 key 在 `ttl_s + stale_grace_s` 内仍可用，超 grace 失败即 fail closed。`httpc` 拉取（`autoredirect=false` + `verify_peer` + 主机名校验 + `max_bytes`），新增依赖**仅 OTP `inets`**，无第三方包。`jwt.enabled=false`（默认）时 **supervisor 根本不启动该进程**，零网络、零进程。
+4. **tenant 必须来自 claim**：`sub` 为 principal，`iss`/`aud` 必填，`exp`/`nbf` 校验（默认 60 s skew，只放宽边界不过缺字段），tenant 来自**可配 claim**（默认 `tenant_id`），缺失/空/非字符串**一律拒、绝不回退 `default_tenant`**。
+5. **吊销/租户/ACL 复用既有路径**：验签通过仍走 `admit/2`，故 `broker_revocation` 对 JWT 主体开箱生效（吊销 `sub` 即拒）；`redacted_config/0` 不新增敏感字段；不新增 `broker_metrics` 键（ADR-016 冻结键集）。
+
+**证据**：**57 例**（`broker_security_jwt_SUITE` 39：RFC 7515 A.2/A.3、RFC 8037 A.4 官方向量 + header/claims/key-selection 规则 + 三算法端到端；`broker_security_jwks_SUITE` 18：进程内 HTTP/1.1 stub 覆盖拉取/缓存命中/`ttl_s=0` 每调用刷新/未知 `kid` 按需刷新/最小间隔/`allow_http` 拒绝明文/非 200/坏 JSON/坏 content-type/超大响应/grace 内用旧 key/超 grace fail closed + 端到端 accept/revoke/disabled/missing-tenant；`broker_security_identity_SUITE` 12，含「JWT 形态静态值仍走静态表」顺序用例）。**三处源码级变异验证非退化**：allowlist 去 `ES256` → ES256 端到端例红；tenant 缺失回退默认租户 → `tenant_missing_*` 红；跳过 `aud` → `aud_mismatch_*` 红（均已实测确认后还原）。
+
+**边界照实说**：JWKS 传输面是**进程内 HTTP/1.1 stub**，不是对某个真实 IdP 的端到端验证；官方 OIDC 一致性/互通性套件未在此跑。Broker 是**依赖方**（不签发、不托管 JWKS、不 introspection、不做客户端注册）；只验**签名与声明**，不做 `scope`→ACL、不做 group/role claim；A2A/MCP/ACP 的 HTTP 入站仍只收不透明 token。正确性与边界声明限于本仓测试与 RFC 向量，**不构成 OAuth/OIDC 合规或官方互通性证明**。
+
+---
+
 ## 下一步
 
 **S10 已收口（2026-11-14）；当前入口是 S11（协议候选池筛选，立项规划）。** S9-A~S9-F 全部已交付、S9 已收口；**S10-0、S10-A、S10-B 与 S10-C 已于 2026-11-13/14 交付，S10-D 于 2026-11-14 全部交付**（当前全量 `rebar3 ct` **1251/1251、79 套件**，`dialyzer` 0 warning、`xref` 只剩 unused-export、`rebar3 release` 装配成功）。S10-A 做连接底座、S10-B 做房间与信令内核（房间注册表、五类事件、`to` 进程直投、房间隔离与 ACL、服务端 API、分片重组与 close 回显），**仍不产生 `#broker_message{}`、不调 `broker_queue`/`broker_router`、无 cursor/retention**。S10-C 做与信令互不依赖的 ICE 辅助服务（STUN Binding + TURN over UDP，手写编解码、长期凭据接同一张 `users` 表、出厂 `enabled => false` 零 socket）。已交付内容的落地事实与偏差（S10-A 13 条、S10-B 12 条、S10-C 13 条）见 [`docs/design/s10-execution-plan.md`](docs/design/s10-execution-plan.md) §1 / §2 / §7 / §8，未实现项见 [`docs/security.md`](docs/security.md) §12.2（信令面）与 §12.3（ICE 面）。

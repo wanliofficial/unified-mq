@@ -88,9 +88,9 @@
 
 来源 `docs/mqtt-feature-comparison.md` §4，任务编号 `#5`–`#28` 与 `#29`–`#43`。**这些不是协议缺陷，是对标生产级 broker 的差距**；是否立项取决于目标定位。
 
-- [~] **P0 级（正确性/合规红线）**（组内 2 项已交付，仅 OIDC/JWKS 待产品决策；详见「当前真缺口」#1）
+- [x] **P0 级（正确性/合规红线）**（组内 3 项已交付；OIDC/JWKS 已交付，详见「当前真缺口」#1）
   - [x] durable session 复制的 **SIGKILL / 网络分区故障注入证明** —— **✅ 已交付（2026-11-25）**：管线已有（Plan 1，默认关闭），缺「节点丢失后 durable 消息与订阅集合不丢」的 harness。新增 `broker_session_replica_SUITE` 两个硬杀用例——`subscription_set_survives_sigkill`（订阅集 + 游标在 owner 被 OS `kill -9` 后由副本恢复、游标不回退）、`inflight_blob_survives_sigkill`（QoS2 in-flight blob 硬杀后原样恢复、无重复行）；均「先轮询副本表证明复制到达、再硬杀」，并经源码级变异（复制改 no-op → 4 例超时变红）验证非退化。网络分区 / 失多数派 / 无双 owner 分裂脑由 `broker_cluster_dist_SUITE:online_join_is_rejected_without_a_majority` + `broker_rebalance_dist_SUITE`（`no_quorum`）+ 本套件 `stale_owner_fenced` 覆盖。**边界**：模块级会话平面身份证明（非 MQTT 线级零重连——后者由 `broker_cluster_conn_fsm_takeover_dist_SUITE` 覆盖）；真网络分区因 Erlang `global` 自愈无法稳定构造，未引入脆弱用例。
-  - **OIDC / JWKS 客户端认证**：现仅 user_pass / token（`broker_security` 统一身份表）。
+  - [x] **OIDC / JWKS 客户端认证（Broker 作为 JWT 依赖方）** —— **✅ 已交付（2026-12-09，ADR-049；设计见 `docs/superpowers/specs/2026-12-09-oidc-jwks-design.md`）**：在统一 token 入口 `broker_security:authenticate_conn({token, Token})` 增加 JWT 验证，**静态 token 优先**（既有部署逐字不变、零行为变化），静态未命中且形态成立才验签。验签为纯函数 `broker_security_jwt`（RFC 7515 A.2/A.3、RFC 8037 A.4 官方向量钉住），JWKS 拉取/缓存/轮换/单飞在 `broker_security_jwks`（一个 gen_server，`jwt.enabled=false` 时**不启动**、零网络）。严格算法 allowlist（`RS256`/`ES256`/`EdDSA`），忽略 `jku`/`jwk`/`x5u`/`x5c`，拒 `none`/`HS*`/`b64=false`/`crit` 非空；`iss`/`aud` 必填、`exp`/`nbf` 校验（默认 60 s skew）、`sub` 为 principal、**tenant 必须来自可配 claim**（缺失/空/非字符串拒，不回退 `default_tenant`）；JWKS 默认仅 `https`、`httpc` 拉取 + 缓存 + 未知 `kid` 按需刷新（最小间隔）+ 刷新失败 grace 后 fail closed；默认 `enabled=false`。**取代** ADR-026 §D7「不做 JWT 验签」**仅限** `{token,...}` 路径，A2A/MCP/ACP 的 HTTP 入站仍只收不透明 token。证据：`broker_security_jwt_SUITE` 39 + `broker_security_jwks_SUITE` 18 + `broker_security_identity_SUITE` 12 全绿，三处源码级变异验证非退化。**边界照实说**：JWKS 传输面是进程内 HTTP/1.1 stub（非真实 IdP 端到端）；只验签与声明、不做 `scope`→ACL、不做 introspection/客户端注册/托管 JWKS；非 OAuth AS、非官方互通性/合规证明。
   - [x] **防篡改安全事件审计（哈希链 + Ed25519 签名）** —— **✅ 已交付（2026-11-25，S13，`broker_audit`）**：`config-audit.log` 每行 SHA-256 **不与上一行链接**（改/删/重排一行无从发现），`broker_audit` 为安全事件补上哈希链 + 签名（`<data_dir>/audit.log`）。`hash = sha256(规范化(除 hash/sig 外所有字段))` 且含 `prev` → 改/删/重排/插入均可被 `verify` 定位到首个异常 `seq`；`sig = Ed25519(节点私钥, hash)`，无私钥者无法重算合法链。`emit/1` 旁路化：只写有界 ETS 环形缓冲（上限 10000），永不阻塞/永不失败，满则丢弃并计数，审计失败不影响启动与业务。首版 5 类事件（`auth.success`/`auth.failure`、`authz.deny` 只记 deny 不记 allow、`revoke.set`/`revoke.clear`、`admin.action`、`config.boot`）。密钥 32B Ed25519 seed 来自 `broker_audit.private_key`/`private_key_file`，未配置则 boot 生成临时密钥 + warning（不跨重启）。公钥经 `GET /api/v1/audit/pubkey` 暴露，`GET /api/v1/audit/verify` 完好 200/篡改 409，legacy 行计入 `legacy` 不判失败。证据：`broker_audit_SUITE` 11 例（链正确/改一字节/删行/重排/伪造内容/坏签名/legacy 容忍/缓冲满丢弃/emit 全函数含删表后/重启续链/admin 两路由），经源码级四向变异验证非退化。**边界照实说**：私钥托管/轮换/HSM（外部 KMS）仍未实现（`docs/security.md` §12.3、§11.2 末）。
 - [~] **P1 级（生产可用性）**（组内 4 项已交付，剩余多存储后端、Grafana/OTel、官方 conformance 套件、审计私钥托管；详见「当前真缺口」#2–#5）
   - [x] deny-by-default ACL 的默认姿态与推荐配置 —— **✅ 已交付（2026-11-25）**：`broker_security.acl` 新增显式 `deny` 姿态（fail-closed，无 allow 规则时**具名主体与匿名主体一律拒绝**），这是 deny-by-default 对未认证报文的唯一收口开关。`allow`（默认）与规则列表**保持零回归**：未认证报文（无主体，如明文 CoAP）不进入 ACL、默认放行（ADR-031 设计，`coap_dtls_SUITE:plain_udp_unaffected` 钉住）。证据：`broker_security_acl_SUITE` 由 10 例扩到 14 例（`deny_posture_refuses_named_principal_without_a_rule`、`deny_posture_refuses_anonymous_without_a_rule`、`deny_posture_is_explicitly_not_the_permissive_default`、`rule_list_selectively_allows_named_and_denies_unmatched`），经源码级双向变异验证非退化（`acl_decision` 的 `deny` 子句退回 `allow` → 具名拒绝例红；`authorize_principal(undefined,...)` 的 `deny` 分支退回 `allow` → 两匿名拒绝例红）。
@@ -136,7 +136,7 @@
 
 | # | 缺口 | 级别 | 状态 / 边界 |
 |---|---|---|---|
-| 1 | **OIDC / JWKS 客户端认证** | P0 | 真缺口。全仓无 `oidc`/`jwks`；现仅 user_pass / token（`broker_security` 统一身份表）。需产品决策是否立项 |
+| 1 | ~~**OIDC / JWKS 客户端认证**~~ | P0 | **✅ 已交付（2026-12-09，ADR-049）**。Broker 作为 JWT 依赖方，在统一 token 入口 `authenticate_conn({token,...})` 增加 JWT 验证（静态 token 优先）；`broker_security_jwt`（纯函数，RFC 7515/8037 向量）+ `broker_security_jwks`（拉取/缓存/轮换/单飞，默认 `enabled=false` 不启动）；取代 ADR-026 §D7「不做 JWT 验签」仅限该路径，A2A/MCP/ACP HTTP 面不变。边界：JWKS 传输面为进程内 HTTP stub、只验签与声明、非官方互通性/合规证明（详见 P0 清单与 `docs/adr/049`） |
 | 2 | **多模式存储后端**（RocksDB / File / S3 冷分层） | P1 | 真缺口。现仅内存 + WAL |
 | 3 | **Grafana dashboard / OTel 导出** | P1 | 真缺口。Prometheus `GET /metrics` 已交付（0.0.4 文本格式）；仅剩呈现与导出层 |
 | 4 | **官方 Paho 互操作脚本 + Kafka `kafkatest`** | P1 | 纯证据、受离线环境阻塞。MQTT（Paho 客户端库 13 例）、AMQP（RabbitMQ 官方 Java 客户端 10 例）、Pulsar（`pulsar-client-go` 12 例，含 seek 回放）、Kafka（`IBM/sarama` v1.50.3 12 例，2026-12-08）外部 conformance 已落地；**官方 `paho.mqtt.testing` 仓库离线不可达**、`kafkatest` 未建。另记：`segmentio/kafka-go v0.4.45` 只按 Metadata v6 / Produce v7 / Fetch v10 / FindCoordinator v0–1 协商，本增量虽已让 `ApiVersions` 广告真实区间并支持 Metadata 7–8 / Produce 7–8 / LeaveGroup 2–3，但该客户端要的 Metadata v6 / Fetch v10 / FindCoordinator v0–1 仍未实现，故未以它做外部套件（未再实测）；Kafka 的第二个客户端家族改用 `IBM/sarama` |
@@ -153,11 +153,11 @@
 
 1. ~~**P0-1 ~ P0-7**（纯文档，消除"已实现却记为缺口"的误报）~~ —— 已完成 2026-11-24
 2. ~~**MQ-11 → MQ-15**~~ —— 均已交付：MQ-11 `b95a32a`（11-24）、MQ-15 `53946f5`（11-25）。P1 活跃功能缺口清空
-3. ~~**P2 的 P0 三项**~~ —— SIGKILL harness（11-25）、防篡改审计（11-25）已交付；仅 OIDC/JWKS 待产品决策（见上表 #1）
+3. ~~**P2 的 P0 三项**~~ —— SIGKILL harness（11-25）、防篡改审计（11-25）、OIDC/JWKS（12-09）已交付；P0 级无剩余产品定位决策（见上表 #1）
 4. ~~**P4** 三档容量专项~~ —— 已交付 2026-11-25，Gate S12 全部勾选项证据齐备
 5. ~~**MQ-09 产品化取舍**（纯文档）~~ —— 已落笔 2026-11-24
 
-> **当前状态（2026-12-08）**：阶段 S0–S13 全部收口；P0/P1/P4 清单清空；全量 `rebar3 ct` 2793/2793（190 套件）。**剩余待办 = 上表 9 项**，其中 5 项为产品定位决策（#1/#2/#3/#5/#8）、2 项为离线环境阻塞的纯证据（#4/#7）、1 项为范围边界（#6）、1 项为观察项（#9）；已记录的客户端语义差异 #10 已于 2026-12-08 结案。
+> **当前状态（2026-12-09）**：阶段 S0–S13 全部收口；P0/P1/P4 清单清空；P0 级真缺口 #1（OIDC/JWKS）已交付。全量 `rebar3 ct` 基线 2796/2796（190 套件），本增量新增 57 例（`broker_security_jwt_SUITE` 39 + `broker_security_jwks_SUITE` 18）经分套件验证全绿（合并跑因 rebar3 `--suite` 单值只跑末个，见提交说明）。**剩余待办 = 上表 8 项**，其中 4 项为产品定位决策（#2/#3/#5/#8）、2 项为离线环境阻塞的纯证据（#4/#7）、1 项为范围边界（#6）、1 项为观察项（#9）；已记录的客户端语义差异 #10 已于 2026-12-08 结案。
 
 ---
 
@@ -185,7 +185,7 @@
 | P1 MQ-15 跨节点 shared | 真缺口 → ✅ 已交付（`53946f5`） | 跨节点 shared 分配已进 ra 串行化（`broker_cluster_meta_machine` 的 `shared_assignments`/`shared_consumers` 两表 + 7 命令）；`cross_node_subscribe_ok/2` 在 `broker_subscription:cluster_shared_rebalance=true` 时放行，ra 组未运行则拒绝 `{shared_rebalance_unavailable, no_meta}`。默认关闭、零回归。 |
 | P1 MQ-09 产品化取舍 | 真缺口（纯文档）→ ✅ 已落笔（2026-11-24，随 P0-1） | `unifiedmq-mqtt-family-gap.md:60,166` + `mqtt-feature-comparison.md:166`（含 exclusive/failover 原地 resend vs shared 重 claim 两种形态对比）；核实稿 `2026-11-24-mq09-publish-retry-timer-reconcile-design.md` |
 | P2-P0 SIGKILL/网络分区 harness | ✅ 已交付（2026-11-25） | `broker_session_replica_SUITE` 新增 `subscription_set_survives_sigkill` + `inflight_blob_survives_sigkill`（OS `kill -9` 后 durable 订阅集/游标/in-flight blob 由副本恢复），源码级变异验证非退化；网络分区/`no_quorum` 由既有 dist 套件覆盖 |
-| P2-P0 OIDC/JWKS | 真缺口 | 全仓无 `oidc`/`jwks` |
+| P2-P0 OIDC/JWKS | ✅ 已交付（2026-12-09，ADR-049） | 统一 token 入口 `authenticate_conn({token,...})` 静态优先 + JWT 验签；`broker_security_jwt`（纯函数）+ `broker_security_jwks`（缓存/轮换/单飞，默认 `enabled=false` 不启动）；`security.md §12.1`、`architecture.md §9`、`mqtt-feature-comparison.md §4.2` 同步。**边界**：JWKS 传输面为进程内 HTTP stub、只验签与声明、非官方互通性/合规证明 |
 | P2-P0 防篡改审计 | ✅ 已交付（2026-11-25，S13） | 新模块 `broker_audit`：安全事件哈希链 + Ed25519 签名（`emit/1` 旁路化写有界 ETS 环形缓冲，永不阻塞/失败，满则丢弃计数），首版 5 类事件，公钥经 `/api/v1/audit/pubkey` 暴露、`/api/v1/audit/verify` 完好 200/篡改 409；`broker_audit_SUITE` 11 例 + 源码级四向变异验证非退化；`security.md §11.2/§12.3`、`architecture.md §9` 同步。**边界**：私钥托管/轮换/HSM（外部 KMS）仍未实现 |
 | P2-P1 deny-by-default ACL | ✅ 已交付（2026-11-25） | `broker_security.acl` 新增 `deny` 姿态（fail-closed，对具名与匿名主体一律拒绝，含未认证报文）；`allow`/规则列表零回归，未认证通道默认放行（ADR-031）。`broker_security_acl_SUITE` 10→14 例（`deny_posture_*`），源码级双向变异验证非退化；`security.md §4` 同步 |
 | P2-P1 TLS1.3/mTLS 专项 | **部分误报** → ✅ 已交付（2026-11-25） | 能力已在 `broker_security_tls.erl:43` + `broker_security_tls_SUITE:88`；`mqtt_tls_SUITE` 新增 `negotiates_tls1_3_by_default` + `mtls_with_client_cert_completes_the_handshake` + `mtls_rejects_client_without_cert` 三条真握手断言，源码级变异验证非退化 |

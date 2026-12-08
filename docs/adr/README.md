@@ -97,6 +97,12 @@
 |---|---|---|
 | [037](037-coap-oscore.md) | CoAP OSCORE（RFC 8613）：**纯模块实现**（CBOR 只编码两个固定形状、不引 COSE 库、wire 知识留在 `coap_codec`）；上下文来自 `users` 的 `oscore` 子 map，`master_secret` **显式**（不从口令派生，§12.3）；响应**复用请求 nonce** ⇒ broker 不持有发送序列号、唯一持久状态是接收重放窗口；每 listener 姿态 `disabled\|optional\|required`（默认 disabled，`required` 拒绝一切明文含 `/.well-known/core`）；单一 `coap_oscore_store` 进程做原子「读并递增」+ 原子 rename 落盘（`durable` 默认、`memory` 显式弱化）；CON 去重**先于**重放；身份/租户/ACL/吊销与 DTLS 同语义；`require_auth` 可在全 `required` 时只列 `coap`；非目标：OSCORE+Observe/Block-wise、组 OSCORE、Echo 恢复、OSCORE over TCP | RFC 8613（§3.2.1/§4.1.1/§4.2/§5.2–5.4/§7.2/§7.4/§8/§12.3/附录 C）、RFC 5869、RFC 7252 §5.4.1/§4.8.2；OTP 29 `crypto_one_time_aead/7` 支持 `aes_128_ccm` 但**无 HKDF**；libcoap v4.3.5 `-DENABLE_OSCORE=ON`；设计 `docs/superpowers/specs/2026-12-01-coap-oscore-design.md`；ADR-001/007/016/031 |
 
+### 认证 / 凭据（已采纳，2026-12-09）
+
+| ADR | 主题 | 关键依据 |
+|---|---|---|
+| [049](049-oidc-jwks-client-authentication.md) | OIDC/JWKS 客户端认证：Broker 作为**依赖方**（不签发、不托管 JWKS、不 introspection、不做客户端注册），在统一 token 入口 `authenticate_conn({token, Token})` 增加 JWT 验证；**静态 token 优先**、未命中才验 JWT，既有部署逐字不变；严格算法 allowlist（`RS256`/`ES256`/`EdDSA`），忽略 `jku`/`jwk`/`x5u`/`x5c`，拒 `none`/`HS*`/`b64=false`/`crit` 非空；`iss`/`aud` 必填、`exp`/`nbf` 校验（默认 60 s skew）、`sub` 为 principal、**tenant 必须来自可配 claim**（缺失/空/非字符串拒，不回退 `default_tenant`）；JWKS 显式配置 URI、`https` 默认、`httpc` 拉取 + 缓存 + `kid` 轮换按需刷新（最小间隔）+ 单飞 + 刷新失败 grace 后 fail closed；默认 `enabled=false` 零网络；只取代 ADR-026 §D7「不做 JWT 验签」**仅限** `{token,...}` 路径，A2A/MCP/ACP HTTP 面仍只收不透明 token | RFC 7515（A.2 RS256 / A.3 ES256）、RFC 8037（A.4 EdDSA）官方向量；RFC 7519 §4/§10（claims）；RFC 7515 §2/§3.1（base64url / crit）；RFC 7517（JWK）；RFC 8725（B1/B3 类加固）；OTP 29 `public_key`/`crypto` 实测（ES256 raw `R‖S`→DER、Ed25519）；`docs/superpowers/specs/2026-12-09-oidc-jwks-design.md`；ADR-026 §D7（部分取代）/001/016/037 |
+
 
 ## Gate S0 验收清单（roadmap §2）
 

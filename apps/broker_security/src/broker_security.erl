@@ -17,8 +17,13 @@
 %%     when a rule would otherwise allow it -- an ACL rule can widen topics,
 %%     never tenants.
 %%
-%% The pure-function shape stays: the config is read per call, no process, no
-%% boot-time validation. A malformed rule is skipped (never crashes the
+%% ADR-049 adds a third credential source to the `{token, ...}' shape: a JWT
+%% whose signature is verified against a configured JWKS (Broker as a relying
+%% party, never an issuer). Static tokens are matched first, so existing
+%% deployments do not change. The pure-function shape is preserved: config is
+%% read per call, no boot-time validation, and the only process is the
+%% opt-in JWKS cache (started only when `jwt.enabled' is true).
+%% A malformed ACL rule is skipped (never crashes the
 %% publisher); an ACL typo therefore fails closed whenever a rule list or the
 %% `deny' posture is configured, which is the safe direction.
 -module(broker_security).
@@ -27,7 +32,8 @@
          authorized/2, acl_rules/0, redacted_config/0, users/0,
          authenticate_conn/1, auth_required/1, default_tenant/0,
          long_term_key/2, psk_for_identity/1,
-         revoke/2, clear_revocation/1, revoked/1]).
+         revoke/2, clear_revocation/1, revoked/1,
+         jwt_enabled/0]).
 
 -export_type([principal/0, request/0, credential/0, conn_identity/0]).
 
@@ -187,10 +193,9 @@ authenticate_conn({token, Secret}) when is_binary(Secret) ->
         {ok, Name} ->
             admit(Name, #{method => token});
         error ->
-            broker_audit:emit(#{type => 'auth.failure', result => error,
-                                reason => bad_username_or_password,
-                                detail => #{method => token}}),
-            {error, bad_username_or_password}
+            %% Static tokens win first (ADR-049 D2): an existing deployment is
+            %% byte-for-byte unchanged. Only a miss may be a JWT.
+            authenticate_jwt(Secret)
     end;
 authenticate_conn(_Other) ->
     broker_audit:emit(#{type => 'auth.failure', result => error,
@@ -213,6 +218,82 @@ admit(Name, Detail) ->
             broker_audit:emit(#{type => 'auth.success', principal => Name,
                                 result => ok, detail => Detail}),
             {ok, identity(Name)}
+    end.
+
+%%%_* Internal: JWT bearer path (ADR-049) ----------------------------------
+
+%% A static token miss is the only place a JWT may be considered. The shape
+%% probe runs before any config or network access, so a protocol that only ever
+%% sent opaque tokens pays nothing and never reaches the JWKS server.
+authenticate_jwt(Secret) ->
+    case broker_security_jwt:looks_like_jwt(Secret) of
+        false ->
+            authenticate_failure(#{method => token});
+        true ->
+            case jwt_config() of
+                #{enabled := true} = Config ->
+                    verify_jwt(Secret, Config);
+                _ ->
+                    %% Disabled: JWT is syntactically plausible but not
+                    %% accepted. No network, no key lookup.
+                    authenticate_failure(#{method => jwt, reason => jwt_invalid})
+            end
+    end.
+
+verify_jwt(Secret, Config) ->
+    Issuers = maps:get(issuers, Config, []),
+    KeyFun = fun(Issuer, Kid, Alg) -> broker_security_jwks:keys(Issuer, Kid, Alg) end,
+    case broker_security_jwt:verify(Secret, Issuers, KeyFun) of
+        {ok, #{principal := Principal, tenant_id := Tenant} = Info} ->
+            admit_jwt(Principal, Tenant, jwt_detail(Info));
+        {error, Reason, Meta} ->
+            authenticate_failure(Meta#{method => jwt, reason => Reason})
+    end.
+
+%% JWT principals need not exist in the static `users' table (that is the point
+%% of an external IdP), so the tenant comes from the verified claim rather than
+%% from `identity/1'. Revocation is still keyed on the principal and still
+%% enforced, and the client-facing error stays generic.
+admit_jwt(Principal, Tenant, Detail) ->
+    case broker_revocation:revoked(Principal) of
+        true ->
+            broker_audit:emit(#{type => 'auth.failure', principal => Principal,
+                                result => error, reason => revoked,
+                                detail => Detail}),
+            {error, bad_username_or_password};
+        false ->
+            broker_audit:emit(#{type => 'auth.success', principal => Principal,
+                                tenant => Tenant, result => ok,
+                                detail => Detail}),
+            {ok, #{principal => Principal, tenant_id => Tenant}}
+    end.
+
+jwt_detail(Info) ->
+    Base = #{method => jwt},
+    Base1 = maybe_put(issuer, maps:get(issuer, Info, undefined), Base),
+    Base2 = maybe_put(kid, maps:get(kid, Info, undefined), Base1),
+    maybe_put(alg, maps:get(alg, Info, undefined), Base2).
+
+maybe_put(_Key, undefined, Map) -> Map;
+maybe_put(Key, Value, Map) -> Map#{Key => Value}.
+
+authenticate_failure(Detail) ->
+    broker_audit:emit(#{type => 'auth.failure', result => error,
+                        reason => bad_username_or_password,
+                        detail => Detail}),
+    {error, bad_username_or_password}.
+
+%% @doc Whether JWT verification is enabled. Read per call (config is the
+%% source of truth) and used by `broker_security_sup' to decide whether the
+%% JWKS child is started at all.
+-spec jwt_enabled() -> boolean().
+jwt_enabled() ->
+    maps:get(enabled, jwt_config(), false) =:= true.
+
+jwt_config() ->
+    case application:get_env(broker_security, jwt, #{}) of
+        Config when is_map(Config) -> Config;
+        _ -> #{}
     end.
 
 %% @doc Long-term credential key for TURN (RFC 8489 §9.2.2, RFC 5766 §4):
