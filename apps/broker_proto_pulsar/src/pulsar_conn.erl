@@ -791,9 +791,33 @@ split_records(Meta, Payload, NumMessages) when is_integer(NumMessages),
         _:_ -> {error, invalid_batch}
     end;
 split_records(Meta, Payload, 1) ->
-    {ok, [{Meta, Payload}]};
+    %% Some clients batch even a single message (pulsar-client-go does that by
+    %% default): they set `num_messages_in_batch' to 1 and still wrap the
+    %% payload in the single-message framing
+    %% `[metadata_size][SingleMessageMetadata][payload]'. Storing that wrapper
+    %% as the message value makes every other client receive the metadata
+    %% bytes as payload. Unwrap only when the framing parses exactly and
+    %% consumes the whole payload -- clients that set the count without using
+    %% the framing keep sending a bare payload, which must stay untouched.
+    case maps:get(num_messages_in_batch, Meta, undefined) of
+        1 ->
+            case parse_single_batch(Meta, Payload) of
+                {ok, [_] = Records} -> {ok, Records};
+                _ -> {ok, [{Meta, Payload}]}
+            end;
+        _ ->
+            {ok, [{Meta, Payload}]}
+    end;
 split_records(_Meta, _Payload, _NumMessages) ->
     {error, invalid_batch}.
+
+parse_single_batch(Meta, Payload) ->
+    try parse_batch(Meta, Payload, 1, []) of
+        {ok, [_] = Records} -> {ok, Records};
+        Other -> Other
+    catch
+        _:_ -> {error, invalid_batch}
+    end.
 
 parse_batch(_Meta, <<>>, 0, Acc) ->
     {ok, lists:reverse(Acc)};

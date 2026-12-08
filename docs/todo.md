@@ -1,9 +1,9 @@
 # UnifiedMQ todo —— 剩余功能缺口清单
 
-> 生成：2026-11-24　|　**最近同步：2026-12-08**（代码同步核对见文末「2026-12-08 九更新」）　|　状态口径：`[ ]` 未开始　`[~]` 进行中　`[x]` 已完成
+> 生成：2026-11-24　|　**最近同步：2026-12-08**（代码同步核对见文末「2026-12-08 九更新」与「十更新」）　|　状态口径：`[ ]` 未开始　`[~]` 进行中　`[x]` 已完成
 > 依据：`docs/compatibility/unifiedmq-mqtt-family-gap.md`、`docs/mqtt-feature-comparison.md`、`docs/roadmap.md`、`docs/security.md`、`progress.md`、各阶段 `docs/superpowers/specs/`
 > 前提：**S0–S13 阶段已全部收口**（`docs/roadmap.md` §14/§15、`progress.md`）。S13 十个行业遥测前端（SL651-2014 / HJ 212-2017 / DL/T 376.1 / DL/T 645-2007 / JT/T 808 / JT/T 1078 / JT/T 809 / JT/T 905 / GB/T 32960 / 主动安全附件）全部交付，共 **39 个应用**（`ls apps | wc -l`）。本文件只列阶段之外的剩余项，不重复已交付的阶段能力。
-> 测试数字一律以当次 `rebar3 ct` 为准；最近可查记录为 **2765/2765 全绿（2026-12-08，188 个 `*_SUITE`，0 failed / 0 skipped；AMQP 外部 Java 套件 10 例合入后实跑，见 `progress.md` 测试基线行）**，此前为 2755/2755（187 套件）、2742/2742、2738/2738（186 套件）、2734/2734、2599/2599（12-06）、1945/1945（11-25）。
+> 测试数字一律以当次 `rebar3 ct` 为准；最近可查记录为 **2777/2777 全绿（2026-12-08，189 个 `*_SUITE`，0 failed / 0 skipped；Pulsar 外部 `pulsar-client-go` 套件 11 例合入后实跑，见 `progress.md` 测试基线行）**，此前为 2765/2765（188 套件，AMQP 外部 Java 套件 10 例）、2755/2755（187 套件）、2742/2742、2738/2738（186 套件）、2734/2734、2599/2599（12-06）、1945/1945（11-25）。
 
 ---
 
@@ -98,7 +98,7 @@
   - 多模式存储后端（RocksDB / File / S3 冷分层）：现仅内存 + WAL。
   - ~~Prometheus / Grafana / OTel 导出：`broker_metrics` 有指标，无导出层。~~ **Prometheus 导出已交付（2026-11-24 核实）**：`GET /metrics` 返回 `200 text/plain; version=0.0.4`（`broker_admin_http.erl:68-69` 路由、`:305-325` 渲染，测试 `broker_admin_SUITE:metrics_endpoint_lists_the_closed_key_set`）。**仅剩** Grafana dashboard 与 OTel 导出未做。
   - [x] 畸形包三类断言（静默关闭/拒绝/接受，借鉴 fss `wire.rs`）—— **✅ MQTT 已交付（2026-11-25）**：既有单元/活连接覆盖（`mqtt_conn_SUITE:1844` 非法 filter 断连无 SUBACK、`:1956` reserved QoS 位断连、`:2344` 超限 PUBLISH 断连；`mqtt_frame_SUITE:427` 截断包永不 OK、`:447` 固定头 flag 拒绝）之上，新增 `test/conformance/mqtt/wire/mqtt_wire_conformance_SUITE.erl` 表驱动「三类逐条对账」独立套件（7 行，注入活连接），源码级三向变异验证非退化。其余五协议（NATS/AMQP/Kafka/Pulsar/MQTT-SN）已各自自带 live 畸形包类别断言，无同类缺口。
-  - 外部 conformance 接入（L3）：**MQTT 与 AMQP 已落地（2026-12-08）**——`test/conformance/mqtt/external/` 用公开 `paho-mqtt` 客户端库驱动真实 listener 跑 13 个契约 case（连接 3.1.1/5.0、QoS0/1/2、retain、持久会话追赶、通配、Will、64 KiB、v5 UserProperty、`$share`）；`test/conformance/amqp/external/` 用 RabbitMQ 官方 Java 客户端 5.38.0 驱动真实 AMQP listener 跑 10 个契约 case（连接/多通道、direct/fanout/topic、queue 生命周期与 404、ack 不重投、`nack(requeue)` 重投、publisher confirm、错误凭据 403、basic properties 全字段）。两者都随 `rebar3 ct` 自动发现，工具链缺失时 `{skip,_}`。**均不是**官方互操作套件（Paho 的 `paho.mqtt.testing` 离线不可达；AMQP 无官方服务端套件），**不替代**仓内 `wire/`、`amqp_conn_SUITE` 与 L2 证据。**仍待做**：官方 Paho 互操作脚本（需网络）、Kafka `kafkatest`（§3 的 P0）——AMQP 客户端交叉（§5）已由 Go + 官方 Java 双客户端收口。
+  - 外部 conformance 接入（L3）：**MQTT、AMQP 与 Pulsar 已落地（2026-12-08）**——`test/conformance/mqtt/external/` 用公开 `paho-mqtt` 客户端库驱动真实 listener 跑 13 个契约 case（连接 3.1.1/5.0、QoS0/1/2、retain、持久会话追赶、通配、Will、64 KiB、v5 UserProperty、`$share`）；`test/conformance/amqp/external/` 用 RabbitMQ 官方 Java 客户端 5.38.0 驱动真实 AMQP listener 跑 10 个契约 case（连接/多通道、direct/fanout/topic、queue 生命周期与 404、ack 不重投、`nack(requeue)` 重投、publisher confirm、错误凭据 403、basic properties 全字段）；`test/conformance/pulsar/external/` 用 Apache 官方 `pulsar-client-go` v0.17.0 驱动真实 Pulsar listener 跑 11 个契约 case（produce/consume、properties、key、10 条 batch、单条批封装解包、顺序、ack 不重投、重投计数、双订阅、producer name、压缩被拒）。三者都随 `rebar3 ct` 自动发现，工具链或离线模块缓存缺失时 `{skip,_}`。**均不是**官方互操作套件（Paho 的 `paho.mqtt.testing` 离线不可达；AMQP/Pulsar 无官方服务端套件），**不替代**仓内 `wire/`、`amqp_conn_SUITE`、`pulsar_conn_SUITE` 与 L2 证据。**仍待做**：官方 Paho 互操作脚本（需网络）、Kafka `kafkatest`（§3 的 P0）——AMQP 客户端交叉（§5）已由 Go + 官方 Java 双客户端收口，Pulsar（§6）已由 Java + Go 双客户端收口。**另记 Kafka 版本协商实测边界**：`segmentio/kafka-go v0.4.45` 固定按 Metadata v6 / Produce v7 / Fetch v10 / FindCoordinator v0–1 协商，而本适配器只实现 v8/v8/v11/v2，且 `ApiVersions` 广告的 min=0（不真实区间）使客户端直接选中它不支持的版本，连接被 `{unsupported_api,10}` 关闭；该客户端因此不可用，未通过「多版本协议支持」强行适配。
 - [~] **P2 级（增强）**（吊销准入点已交付，其余 6 项均为产品定位决策；详见「当前真缺口」#8）
   - 规则引擎（filter / reshape / re-route + sinks）、Web 管理控制台、SBOM/SLSA/VEX 可复现构建、K8s operator/Helm、FIPS 变体、Edge-to-cloud 离线缓冲。
 - [x] **P0 吊销实时驱逐活动会话** —— 2026-11-22 已完成（`broker_revocation` + admin `/api/v1/revoke`）。**范围**：驱逐只作用在 MQTT 连接路径。**2026-11-26 扩展：吊销在连接准入点强制生效，覆盖全部协议**——`broker_security:authenticate_conn/1`（NATS/AMQP/Kafka/WS/Pulsar/WebRTC 六个协议共用的认证入口）在凭据匹配后查 `broker_revocation:revoked/1`，吊销中返回与错误密码**同一个** `bad_username_or_password`（不向客户端泄露吊销态），审计记为 `auth.failure` + `reason=revoked`；`turn_auth:authorize/2`（TURN）在派生键后、授权前同样拒绝（403）。证据：`broker_security_identity_SUITE:a_revoked_principal_is_refused_with_the_same_error` + `turn_auth_SUITE:a_revoked_principal_is_a_403`，经源码级双向变异验证非退化（去掉两处吊销检查 → 对应例红）。**剩余边界**：驱逐（kill 已建立的会话）仍只在 MQTT 连接 FSM 有索引与派发；其余协议的连接若在吊销前已建立、吊销后不主动断开（只在其后续授权/刷新时拒绝），属「吊销后不新增、存量待其下次操作收敛」的口径。状态节点本地、粒度仅 principal。
@@ -139,12 +139,13 @@
 | 1 | **OIDC / JWKS 客户端认证** | P0 | 真缺口。全仓无 `oidc`/`jwks`；现仅 user_pass / token（`broker_security` 统一身份表）。需产品决策是否立项 |
 | 2 | **多模式存储后端**（RocksDB / File / S3 冷分层） | P1 | 真缺口。现仅内存 + WAL |
 | 3 | **Grafana dashboard / OTel 导出** | P1 | 真缺口。Prometheus `GET /metrics` 已交付（0.0.4 文本格式）；仅剩呈现与导出层 |
-| 4 | **官方 Paho 互操作脚本 + Kafka `kafkatest`** | P1 | 纯证据、受离线环境阻塞。MQTT（Paho 客户端库 13 例）与 AMQP（RabbitMQ 官方 Java 客户端 10 例）外部 conformance 已落地；**官方 `paho.mqtt.testing` 仓库离线不可达**、`kafkatest` 未建 |
+| 4 | **官方 Paho 互操作脚本 + Kafka `kafkatest`** | P1 | 纯证据、受离线环境阻塞。MQTT（Paho 客户端库 13 例）、AMQP（RabbitMQ 官方 Java 客户端 10 例）、Pulsar（`pulsar-client-go` 11 例）外部 conformance 已落地；**官方 `paho.mqtt.testing` 仓库离线不可达**、`kafkatest` 未建。另记：`segmentio/kafka-go v0.4.45` 只按 Metadata v6 / Produce v7 / Fetch v10 / FindCoordinator v0–1 协商，适配器只实现精确 v8/v8/v11/v2 且 `ApiVersions` 广告 min=0（区间不真实），连接被 `{unsupported_api,10}` 关闭，故该客户端不可用（未以多版本协议支持强行适配） |
 | 5 | **审计私钥托管 / 轮换 / HSM（外部 KMS）** | P1 | 真缺口。`broker_audit` 哈希链 + Ed25519 已交付，但未配置私钥时 boot 生成临时密钥（不跨重启） |
 | 6 | **吊销对存量会话的驱逐覆盖非 MQTT 协议** | P2 | 边界限制。吊销在准入点已覆盖全部协议（`authenticate_conn/1` + `turn_auth`），但**已建立连接**的驱逐索引只在 `mqtt_conn_fsm`；其余协议存量会话靠下次操作收敛。状态节点本地、粒度仅 principal |
 | 7 | **S13 真正外部终端 / 平台 SDK 完整会话** | P2 | 纯证据。十族 codec 有第三方实现逐字节交叉核对，但 P6–P9 四族的 C# 库正是 codec 建模参考（强度低于独立实现）；尚无完整终端 SDK 会话证据 |
 | 8 | **规则引擎 / Web 控制台 / SBOM·SLSA·VEX / K8s operator·Helm / FIPS / Edge-to-cloud** | P2 | 真缺口。全仓均无（CI 无 sbom/slsa/vex/fips，无 Chart.yaml/k8s，无 offline buffer） |
 | 9 | 负载下的既有 dist / 时序敏感用例抖动 | 观察 | **非产品缺陷**。`progress.md` #5/#6 记录：宿主 load 峰值 78（16 核）、`/home` 98% 时，4 例（`conn_fsm_takeover`、`session_bootstrap`、`coap observe_max_age`、`pulsar stale_seek`）出现间歇失败；隔离复跑全通过、`git stash` 归因实验排除增量引入，load 回落后全量一次全绿（2755/2755）。暂不立项，若 CI 常态复现再查 |
+| 10 | **SEEK 后原地重投与 `pulsar-client-go` 派发器的握手差异** | P2 | 真差异 / 未实现。本适配器 SEEK 成功后在同一条 consumer 上**原地回放**（不关 consumer）；官方 Java 客户端接受，但 `pulsar-client-go` 的派发器在 Seek 后置 `isSeeking`、只在 `reconnectToBroker` 清除，会**持续跳过**回放消息（`Seek` 返回 nil、随后 `Receive` 超时）。要支持 Go 客户端需改为「关闭 consumer → 客户端重连重订阅」语义，属适配器行为变更，未做；外部套件因此不含 seek case（`docs/protocol-compatibility.md` §4.9 已知限制 7） |
 
 **已交付、不要再当缺口**（同步核对确认）：MQ-09/11/15、MQTT 5 子集与 3.1、会话复制 Plan 1–3 边界债、吊销准入点全覆盖、SIGKILL harness、防篡改审计、deny-by-default ACL、TLS 1.3/mTLS 端到端证据、畸形包三类对账、Prometheus 导出、P4 三档容量专项、S11-D/E/F（证书 mTLS / OSCORE / Observe 跨节点恢复）、S13 十前端及其 conformance 扩面与 C# 交叉核对。
 
@@ -156,7 +157,7 @@
 4. ~~**P4** 三档容量专项~~ —— 已交付 2026-11-25，Gate S12 全部勾选项证据齐备
 5. ~~**MQ-09 产品化取舍**（纯文档）~~ —— 已落笔 2026-11-24
 
-> **当前状态（2026-12-08）**：阶段 S0–S13 全部收口；P0/P1/P4 清单清空；全量 `rebar3 ct` 2765/2765（188 套件）。**剩余待办 = 上表 9 项**，其中 5 项为产品定位决策（#1/#2/#3/#5/#8）、2 项为离线环境阻塞的纯证据（#4/#7）、1 项为范围边界（#6）、1 项为观察项（#9）。
+> **当前状态（2026-12-08）**：阶段 S0–S13 全部收口；P0/P1/P4 清单清空；全量 `rebar3 ct` 2777/2777（189 套件）。**剩余待办 = 上表 10 项**，其中 5 项为产品定位决策（#1/#2/#3/#5/#8）、2 项为离线环境阻塞的纯证据（#4/#7）、1 项为范围边界（#6）、1 项为观察项（#9）、1 项为已记录的客户端语义差异（#10）。
 
 ---
 
@@ -191,14 +192,19 @@
 | P2-P1 多模式存储后端 | 真缺口 | 仅 memory + WAL，无 rocksdb/s3/file |
 | P2-P1 Prometheus 导出 | **误报（已交付）** | `broker_admin_http.erl:68-69,305-325` + `broker_admin_SUITE:152`（已就地改） |
 | P2-P1 畸形包三类断言 | **部分误报 → ✅ 已交付（2026-11-25）** | MQTT 已覆盖 `mqtt_conn_SUITE:1844/1956/2344`、`mqtt_frame_SUITE:427/447`；新落地 `test/conformance/mqtt/wire/mqtt_wire_conformance_SUITE.erl` 表驱动 conformance 对账套件（设计稿 `docs/protocol-conformance-validation.md §4.3.2` 落点），把 codec 会拒绝的畸形包**注入活连接**，逐条对账「静默关闭 / 带原因码拒绝 / 接受」三类 → MQTT 条款 → `docs/protocol-compatibility.md §4` 限制（7 行：错误 protocol NAME→refuse、overlong varint/截断/保留帧型/QoS3/NUL filter→close、非最小 varint→accept）；源码级三向变异验证非退化（`refuse(1)`→静默关令 refuse 行红、post-CONNECT 关连接→`keep_state` 令 close 行红、codec 过度严格→accept 行红） |
-| P2-P1 外部 conformance | **部分交付（2026-12-08）** | `test/conformance/mqtt/external/`（Paho 13 例）与 `test/conformance/amqp/external/`（RabbitMQ 官方 Java 客户端 10 例）已驱动真实 listener；两者都不是官方套件/认证，也不替代仓内 `wire/`、`amqp_conn_SUITE` 与 L2 证据。**仍缺** Kafka `kafkatest`（离线不可达） |
+| P2-P1 外部 conformance | **部分交付（2026-12-08）** | `test/conformance/mqtt/external/`（Paho 13 例）、`test/conformance/amqp/external/`（RabbitMQ 官方 Java 客户端 10 例）、`test/conformance/pulsar/external/`（官方 `pulsar-client-go` 11 例）已驱动真实 listener；三者都不是官方套件/认证，也不替代仓内 `wire/`、`amqp_conn_SUITE`、`pulsar_conn_SUITE` 与 L2 证据。**仍缺** Kafka `kafkatest`（离线不可达） |
 | P2-P2 规则引擎/Web/SBOM/SLSA/VEX/K8s/FIPS/Edge | 真缺口 | 全仓均无（CI 无 sbom/slsa/vex/fips，无 Chart.yaml/k8s，无 offline buffer） |
 | P4 ADR-007 三档压测 | ✅ 已交付（2026-11-25） | 丢失边界 `docs/benchmarks/reliability/s2-b-osbuffer-loss.md` + 容量专项 `docs/benchmarks/reliability/s12-adr007-tier-capacity.md`（`tools/bench/s12_adr007_capacity.erl`，真实 3 peer：三档容量天花板 + ra 元数据层绑定 + 失多数派拒绝） |
 
-> **2026-12-08 九更新（代码同步核对）**：本次以工作树与提交历史逐项对账，`main` 领先 `origin/main` 一个提交（即下述 AMQP 外部 conformance 提交），其余已推送。
+> **2026-12-08 九更新（代码同步核对）**：本次以工作树与提交历史逐项对账，`main` 与 `origin/main` 同步（AMQP 外部 conformance 提交已推送）。
 > - **12-07~12-08 提交序列**（18 个提交，均为 S13 / conformance / 文档）：S13 追加四前端（`f8ce986`）→ conformance 扩面到十前端 / golden 18→26 条（`7059c35`）→ P6–P9 四族第三方 C# 逐字节交叉核对（`d2a6729`）→ codec 成本横评六族扩十族（`a2109cf`）→ 文档一致性「六前端」改「十前端」（`8b00204`）、应用清单 35→39 与端口表补四行（`d2b5585`）→ **MQTT 真实 Eclipse Paho 客户端驱动 13 例外部 conformance**（`d23cd61`）→ **AMQP 官方 RabbitMQ Java 客户端驱动 10 例外部 conformance + `amq.gen` 生成名 406 缺陷修复**（提交说明见 `progress.md` #7）。
 > - **本次 AMQP 提交的 11 个文件**：新增 `test/conformance/amqp/external/`（`AmqpJavaConformance.java` / `amqp_java_conformance_SUITE.erl` / `README.md` / `run.sh`）；改 `amqp_topo.erl`（`generated_name/0` 由 `base64:encode/1` 改 `broker_core_encoding:base64url/1`）、`amqp_topo_SUITE.erl`（空名声明字符集断言）、`protocol-conformance-validation.md` §5.3.1、`protocol-compatibility.md`、`test/protocol-compatibility/amqp/README.md`、`progress.md`、`docs/todo.md`。这是**第二个独立客户端家族**（RabbitMQ 官方 Java 客户端 5.38.0，10 例）的交叉证据，并**发现并修复一个真实缺陷**：标准 Base64 的 `+`/`/` 被 router filter 拒绝，约 31% 的服务端生成队列名导致 broker 以 `406` 拒绝自己生成的名字。详见「八更新」。
-> - **状态收敛**：`apps/` 实数 **39 个应用**；测试基线由 1945/1945（11-25）经 2599 → 2734 → 2738 → 2742 → 2755 → **2765/2765（12-08，188 套件）**。P0/P1/P4 全清，P2 的三项纯证据、deny-by-default ACL、防篡改审计、Prometheus 导出均已结案；**真缺口收敛为上文「当前真缺口」9 项**，其中 5 项为产品定位决策、2 项为离线环境阻塞的纯证据、1 项为范围边界、1 项为观察项。
+> - **状态收敛**：`apps/` 实数 **39 个应用**；测试基线由 1945/1945（11-25）经 2599 → 2734 → 2738 → 2742 → 2755 → 2765 → **2777/2777（12-08，189 套件）**。P0/P1/P4 全清，P2 的三项纯证据、deny-by-default ACL、防篡改审计、Prometheus 导出均已结案；**真缺口收敛为上文「当前真缺口」10 项**，其中 5 项为产品定位决策、2 项为离线环境阻塞的纯证据、1 项为范围边界、1 项为观察项、1 项为客户端语义差异。
 > - **本次已重新实跑全量 CT**（AMQP 增量门禁）：`All 2765 tests passed`（188 个 `*_SUITE`，0 failed / 0 skipped，新套件 10/10）；dialyzer 仅既有 `pulsar_conn.erl:238`；xref 504 条全 unused-export（0 undefined / 0 unreachable）；`rebar3 release` 装配成功。文件头部的「生成 2026-11-24」保留为建档日期，最新状态以本条与「当前真缺口」表为准。
 
+> **2026-12-08 十更新（Pulsar 第二个客户端家族）**：`test/conformance/pulsar/external/` 用 **Apache 官方 `pulsar-client-go` v0.17.0**（依赖图钉死于 `go.mod`/`go.sum`，`GOPROXY=off` 离线可构建）驱动真实 Pulsar listener，**11/11 case PASS**，随 `rebar3 ct` 自动发现（`pulsar_go_conformance_SUITE`：每 case 独立内核 + 独立数据目录，工具链/离线模块缓存缺失时整包 skip）。
+> - **发现并修复一个真实缺陷**：Go 客户端默认对单条消息也做批封装（`num_messages_in_batch=1` + `[metadata_size][SingleMessageMetadata][payload]`），旧 `pulsar_conn:split_records/3` 对 `NumMessages=1` 原样存储，封装字节变成消息值。修复为「仅在整段严格解析成功且完整消费时拆包」，裸 payload 分支保持不变；守卫在 `pulsar_conn_SUITE:single_message_batch_payload_is_unwrapped` 与外部套件 `single_message_batch_framing`。
+> - **真实差异留痕**：`pulsar-client-go` 的 seek 要求 broker「关闭 consumer → 客户端重连重订阅」，本适配器原地重投，故 seek 不入外部套件，记入「当前真缺口」#10。
+> - **Kafka 客户端边界**：`segmentio/kafka-go v0.4.45` 只按 Metadata v6 / Produce v7 / Fetch v10 / FindCoordinator v0–1 协商，适配器只实现精确 v8/v8/v11/v2，`ApiVersions` 广告 min=0（不真实区间）导致连接被 `{unsupported_api,10}` 关闭，故未采用。
+> - **本次门禁**：`rebar3 ct` `All 2777 tests passed`（189 个 `*_SUITE`，0 failed / 0 skipped）；dialyzer 仅既有 `pulsar_conn.erl:238`；xref 504 条全 unused-export；`rebar3 release` 装配成功。
 > 注：本报告只核对「是否已在代码/产物里实现」，不改变每条的立项必要性；多数 P2 项仍是「要不要做」的产品决策，而非「做没做」的遗漏。

@@ -136,6 +136,7 @@ all() ->
      base64_partition_key_round_trips,
      flow_permits_are_capped,
      pulsar_metadata_round_trips,
+     single_message_batch_payload_is_unwrapped,
      handshake_timeout_closes_a_silent_connection,
      preconnect_traffic_does_not_extend_the_handshake_deadline,
      idle_timeout_closes_an_unresponsive_connection,
@@ -2133,6 +2134,40 @@ pulsar_metadata_round_trips(Config) ->
     ?assertEqual(<<"ordering-key">>, maps:get(ordering_key, DeliveredMeta)),
     ?assertEqual(true, maps:get(null_value, DeliveredMeta)),
     ?assertEqual(undefined, maps:get(num_messages_in_batch, DeliveredMeta, undefined)),
+    ok.
+
+%% A client that batches even a single message -- pulsar-client-go does that by
+%% default -- sends `num_messages_in_batch = 1' together with the single-message
+%% framing `[size][SingleMessageMetadata][payload]'. The store must unwrap that
+%% framing: otherwise the metadata bytes become the message value for every
+%% consumer. The bare-payload case (`num_messages_in_batch' set without the
+%% framing) is pinned by `pulsar_metadata_round_trips' above and must keep its
+%% payload untouched.
+single_message_batch_payload_is_unwrapped(Config) ->
+    C = connect(Config),
+    connect_ok(C),
+    Topic = <<"single.batch.payload">>,
+    producer(C, Topic, 1, 1, <<"p">>),
+    Outer = #{producer_name => <<"p">>, sequence_id => 0,
+              publish_time => 1234, num_messages_in_batch => 1,
+              uncompressed_size => 5},
+    #{type := send_receipt} =
+        send_with_metadata(C, 1, 0, 1, Outer,
+                           single_ordering(<<"inner">>, 3, <<"inner-order">>)),
+    [Stored] = read_topic(Topic),
+    ?assertEqual(<<"inner">>, Stored#broker_message.payload),
+    Proto = maps:get(<<"pulsar">>, Stored#broker_message.proto_meta),
+    %% The inner single-message metadata wins over the outer one.
+    ?assertEqual(3, maps:get(sequence_id, Proto)),
+    ?assertEqual(<<"inner-order">>, maps:get(ordering_key, Proto)),
+    subscribe(C, Topic, <<"s">>, 10, 1, earliest),
+    flow(C, 10, 1),
+    Frame = recv_raw(C),
+    {ok, #{type := message}, Tail} = pulsar_codec:decode_frame(Frame),
+    {ok, DeliveredMeta, <<"inner">>} = pulsar_codec:decode_payload(Tail),
+    ?assertEqual(undefined,
+                 maps:get(num_messages_in_batch, DeliveredMeta, undefined)),
+    ?assertEqual(<<"inner-order">>, maps:get(ordering_key, DeliveredMeta)),
     ok.
 
 handshake_timeout_closes_a_silent_connection(Config) ->
