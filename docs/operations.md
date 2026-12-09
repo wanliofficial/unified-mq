@@ -638,6 +638,26 @@ Authorization: Bearer <token>
 
 `/readyz` 检查的 app：`broker_storage`、`broker_router`、`broker_queue`、`broker_subscription`、`broker_event`、`broker_security`。`broker_metrics` 与 `broker_admin` 故意不在其中：指标/管理面故障不应把 broker 摘出负载均衡。**判定口径是「已 started」而非「已 loaded」**：一个崩溃但未 unload 的 app 不会被算成就绪（S12-A 修复）。
 
+#### 可选：OTLP/HTTP 指标推送（`broker_metrics.otlp`，ADR-050）
+
+`GET /metrics` 是**拉取**（采集器主动 scrape）；当采集器拨不进 broker（不同网络、NAT、容器后）时不够用。ADR-050 在 `broker_metrics` 冻结快照之上加了一个**可选、默认关闭**的 **OTLP/HTTP 推送**出口（`broker_metrics_otlp`），把同一份 `snapshot/0` 周期性 `POST` 到采集器的 `.../v1/metrics`。默认 `enabled => false` 时**导出器进程不存在**，节点零开销。
+
+```erlang
+{broker_metrics, [
+  ...
+  {otlp, #{enabled      => true,                                   %% 默认 false
+           endpoint     => <<"https://collector.example:4318/v1/metrics">>,
+           interval_ms  => 60000,                                   %% 默认 60 s
+           timeout_ms   => 5000,
+           service_name => <<"unified-mq">>,
+           headers      => #{},                                     %% 如采集器鉴权 token
+           allow_http   => false,                                   %% 明文仅环回或显式开
+           tls_verify   => true}}
+]}.
+```
+
+边界（照实说）：① **无外部依赖**——JSON 编码用 OTP stdlib `json`，传输用 OTP `inets`/`ssl`，不引 protobuf 库；② **不新增 `broker_metrics` 键**，只搬运既有快照，时间性 CUMULATIVE、`startTimeUnixNano` 取**指标纪元**（导出器重启不会被读成速率尖峰）；③ **安全**——`https` 恒允许，明文 `http` **只**允许环回或 `allow_http=true`（远程明文直接启动失败），`https` 默认 `verify_peer`；④ **永不失败节点**——`export/1` 全程 `try`，采集器宕机/证书错误只记 warning，不影响 `broker_metrics` 与其写路径；⑤ **只推 metrics**，不做 trace/log、不做 delta、不做本地缓冲/重试（采集器不可达即丢该帧，可靠缓冲交给采集器侧）。
+
 #### 摘流（drain）
 
 `POST /api/v1/drain` 把节点切到 `draining`：挂起本节点**全部 ranch listener**（停止 accept），在用连接保留到自然结束或宽限期到期。管理 API 自身不是 ranch listener，因此 drain 期间**仍可达**，`undrain` 随时可调。
@@ -709,7 +729,7 @@ curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 ### 3.2 关键指标
 
-`/metrics` 的 key 是封闭集合（ADR-016）。巡检优先级：
+`/metrics` 的 key 是封闭集合（ADR-016）。巡检优先级（**同一份快照**也经 §3.1 的可选 OTLP/HTTP 推送上报到采集器，键集与拉取出口完全一致）：
 
 | 指标 | 含义 | 关注点 |
 |---|---|---|
@@ -1146,6 +1166,8 @@ whereis(ssl_dist_sup).                %% 是个 pid
 ## 8. 告警规则
 
 [`config/alerts.yml`](../config/alerts.yml) 是 Prometheus 规则（告警 + 记录），直接读取 `/metrics`。规则只使用封闭 key 集合里的指标，不含用户可控标签。部署时把它挂到 Prometheus 的 `rule_files`。
+
+若启用了 §3.1 的 OTLP/HTTP 推送（ADR-050），采集器收到的是**同一条封闭键集**的 OTLP 表示（counter→`sum`、gauge→`gauge`、histogram→`histogram`），告警语义不变；`alerts.yml` 仍以 Prometheus 拉取为默认路径，OTLP 推送是采集器拨不进 broker 时的替代传输，不改变指标定义。
 
 规则覆盖：就绪失败、认证/授权失败激增、积压与 cursor 滞后、DLQ 增长、WAL 刷盘延迟、恢复时间、慢消费者钉住回收、背压、失去多数派、磁盘（由 node_exporter 的 `node_filesystem_avail_bytes` 提供，可选）。
 

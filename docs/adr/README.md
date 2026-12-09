@@ -103,6 +103,12 @@
 |---|---|---|
 | [049](049-oidc-jwks-client-authentication.md) | OIDC/JWKS 客户端认证：Broker 作为**依赖方**（不签发、不托管 JWKS、不 introspection、不做客户端注册），在统一 token 入口 `authenticate_conn({token, Token})` 增加 JWT 验证；**静态 token 优先**、未命中才验 JWT，既有部署逐字不变；严格算法 allowlist（`RS256`/`ES256`/`EdDSA`），忽略 `jku`/`jwk`/`x5u`/`x5c`，拒 `none`/`HS*`/`b64=false`/`crit` 非空；`iss`/`aud` 必填、`exp`/`nbf` 校验（默认 60 s skew）、`sub` 为 principal、**tenant 必须来自可配 claim**（缺失/空/非字符串拒，不回退 `default_tenant`）；JWKS 显式配置 URI、`https` 默认、`httpc` 拉取 + 缓存 + `kid` 轮换按需刷新（最小间隔）+ 单飞 + 刷新失败 grace 后 fail closed；默认 `enabled=false` 零网络；只取代 ADR-026 §D7「不做 JWT 验签」**仅限** `{token,...}` 路径，A2A/MCP/ACP HTTP 面仍只收不透明 token | RFC 7515（A.2 RS256 / A.3 ES256）、RFC 8037（A.4 EdDSA）官方向量；RFC 7519 §4/§10（claims）；RFC 7515 §2/§3.1（base64url / crit）；RFC 7517（JWK）；RFC 8725（B1/B3 类加固）；OTP 29 `public_key`/`crypto` 实测（ES256 raw `R‖S`→DER、Ed25519）；`docs/superpowers/specs/2026-12-09-oidc-jwks-design.md`；ADR-026 §D7（部分取代）/001/016/037 |
 
+### 可观测性（已采纳，2026-12-09）
+
+| ADR | 主题 | 关键依据 |
+|---|---|---|
+| [050](050-otlp-metrics-export.md) | OTLP/HTTP 指标推送（`broker_metrics` 之上的导出层）：**push** 出口补齐既有 `GET /metrics` 的 pull；走 OTLP/HTTP **JSON** 编码（`json` 是 OTP stdlib，`inets`/`ssl` 是 OTP app ⇒ 兑现 ADR-016「无外部依赖」）；`resourceMetrics→scopeMetrics→metrics`，counter → `sum`（`aggregationTemporality=2` CUMULATIVE、`isMonotonic=true`）、gauge → `gauge`、histogram → `histogram`（`explicitBounds`+`bucketCounts`），proto3 JSON 的 64 位整数走十进制字符串；`startTimeUnixNano` = **指标纪元**（`broker_metrics:start_time_unix_nano/0`）而非导出器启动时间（避免重启被读成速率尖峰）；**默认关闭**、`enabled=false` 时导出器进程**缺省不存在**；端点 `https` 恒允许、明文 `http` 仅环回或显式 `allow_http`、TLS 默认 `verify_peer`；`export/1` 全程 `try`、**永不失败节点**、只读 `snapshot/0`、**不新增任何 `broker_metrics` 键**；节点本地 / 进程内 / in-memory / CUMULATIVE，**不做 trace/log 导出**（`broker_event_trace` 仍是 W3C 上下文传播） | OTLP `http/json` 与 protobuf 等价接受；OTP 29 `json`（stdlib）、`httpc`/`ssl`；`broker_security_jwks` 的 `httpc`/TLS 约定；ADR-016 §16.1（导出层只读 `snapshot/0`、不改计数点）/§16.4/§16.5；ADR-009（`#broker_message{}` 冻结）；`broker_metrics_otlp_SUITE` 16 例（含真 socket + 采集器 stub + 周期 push + 变异验证） |
+
 
 ## Gate S0 验收清单（roadmap §2）
 

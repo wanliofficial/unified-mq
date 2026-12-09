@@ -1,8 +1,11 @@
 {application, broker_metrics, [
     {description, "In-process metrics: counters, gauges and fixed-bucket histograms with no external dependency"},
     {vsn, "0.1.0"},
-    {registered, [broker_metrics_sup]},
+    {registered, [broker_metrics_sup, broker_metrics_otlp]},
     {mod, {broker_metrics_app, []}},
-    {applications, [kernel, stdlib, sasl]},
+    %% `inets' (`httpc') and `ssl' carry the optional OTLP/HTTP push exporter
+    %% (gap #3). Both are OTP apps, so this stays "no external dependency"; the
+    %% exporter itself is absent unless `otlp.enabled' is set.
+    {applications, [kernel, stdlib, sasl, inets, ssl]},
     {env, []}
 ]}.

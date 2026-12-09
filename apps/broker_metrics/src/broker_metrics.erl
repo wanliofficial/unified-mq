@@ -24,11 +24,17 @@
 
 -export([init/0, inc/1, inc/2, observe/2, gauge/2, gauge_add/2,
          connection_opened/0, connection_closed/1,
-         snapshot/0, reset/0, keys/0, key_types/0, p99/1]).
+         snapshot/0, reset/0, keys/0, key_types/0, p99/1,
+         start_time_unix_nano/0]).
 
 -export_type([key/0, histogram/0]).
 
 -define(PT, {?MODULE, state}).
+%% The epoch these cumulative counters/histograms started accumulating from.
+%% Recorded once in `init/0' and read by the OTLP exporter, which must hand a
+%% collector the metrics-reset epoch (`startTimeUnixNano') rather than its own
+%% start time -- otherwise an exporter restart would look like a rate spike.
+-define(PT_START, {?MODULE, start_time}).
 -define(DEFAULT_BUCKETS, [100, 500, 1000, 5000, 10000, 50000,
                           100000, 500000, 1000000]).
 
@@ -73,6 +79,7 @@ init() ->
                                width => Width,
                                counters => CRef,
                                gauges => GRef}),
+    persistent_term:put(?PT_START, erlang:system_time(nanosecond)),
     ok.
 
 validate_buckets(Buckets) when is_list(Buckets), Buckets =/= [] ->
@@ -291,6 +298,18 @@ keys() ->
 -spec key_types() -> #{key() => counter | gauge | histogram}.
 key_types() ->
     maps:from_list(key_specs()).
+
+%% @doc Nanoseconds since the epoch at which these cumulative series began
+%% accumulating. The OTLP exporter uses it as each data point's
+%% `startTimeUnixNano', so a collector can compute a correct rate even across
+%% exporter restarts (the metrics themselves outlive the exporter). Falls back
+%% to "now" when `init/0' has not run, which keeps the call total.
+-spec start_time_unix_nano() -> integer().
+start_time_unix_nano() ->
+    case persistent_term:get(?PT_START, undefined) of
+        undefined -> erlang:system_time(nanosecond);
+        Start -> Start
+    end.
 
 %%%_* Internals ------------------------------------------------------------
 

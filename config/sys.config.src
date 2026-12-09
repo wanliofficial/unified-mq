@@ -26,7 +26,23 @@
     {enabled, true},
     %% One summary line every 60 s. 0 removes the reporter child entirely;
     %% anything else that is not a positive integer refuses to boot.
-    {report_interval_ms, 60000}
+    {report_interval_ms, 60000},
+    %% Gap #3: optional OTLP/HTTP metrics push to a collector. Off by default --
+    %% when `enabled' is false the exporter process does not start and this node
+    %% pays nothing for it. See `broker_metrics_otlp' for every field.
+    {otlp, #{enabled => false,
+             endpoint => <<"http://127.0.0.1:4318/v1/metrics">>,
+             interval_ms => 60000,
+             timeout_ms => 5000,
+             service_name => <<"unified-mq">>,
+             %% Extra headers (e.g. an auth token) as a binary map.
+             headers => #{},
+             %% Plaintext `http://' is accepted only for a loopback endpoint
+             %% unless this is explicitly true; `https://' is always allowed.
+             allow_http => false,
+             %% `https://' peer verification. Turn off only for a private
+             %% collector with a self-signed cert you control.
+             tls_verify => true}}
   ]},
 
   {broker_storage, [
