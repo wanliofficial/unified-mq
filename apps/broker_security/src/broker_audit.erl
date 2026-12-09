@@ -47,13 +47,17 @@
 %% == Key handling ==
 %%
 %% The auditor key is a 32-byte Ed25519 seed, base64, read from
-%% `broker_audit.private_key' (env) or the file at `broker_audit.private_key_file'.
-%% When neither is set, a fresh key is generated at boot and a warning logged:
-%% the chain and signatures are still internally consistent, but a restart
-%% starts a new chain under a new key (offline verification must then switch
-%% public keys at the boundary). Production deployments should pin the key.
-%% The public half is exposed as `pubkey/0', served by the admin API at
-%% `GET /api/v1/audit/pubkey', so an offline verifier needs only the public key.
+%% `broker_audit.private_key' (env) or the file at `broker_audit.private_key_file'
+%% when either is set. When neither is set the key is **persisted** so the trail
+%% still verifies across restarts: a fresh seed is generated once and written
+%% (base64, mode 0600) to `broker_audit.key_file' under `broker_storage.data_dir'
+%% (default `audit.key'); later boots reload it. Set `broker_audit.persist_key =
+%% false' to keep the old ephemeral behaviour, or pin the key explicitly with
+%% `broker_audit.private_key' (production). If the key file cannot be written the
+%% module falls back to an ephemeral key with a warning -- audit must never stop
+%% the broker from booting. The public half is exposed as `pubkey/0', served by
+%% the admin API at `GET /api/v1/audit/pubkey', so an offline verifier needs only
+%% the public key.
 %%
 %% == Boundary: tail truncation ==
 %%
@@ -411,11 +415,72 @@ load_key() ->
             {Pub, Priv} = crypto:generate_key(eddsa, ed25519, Seed),
             {Priv, Pub, configured};
         undefined ->
-            {Pub, Priv} = crypto:generate_key(eddsa, ed25519),
-            logger:warning("broker_audit: no key configured, generated an "
-                           "ephemeral Ed25519 key; the chain will not verify "
-                           "across restarts. Set broker_audit.private_key."),
+            load_or_create_persisted_key()
+    end.
+
+%% With no explicit key, persist a generated one so a restart reuses it and the
+%% trail still verifies. This closes the old defect where an ephemeral key made
+%% every restarted chain unverifiable. Every failure degrades to an ephemeral key
+%% rather than failing boot (audit must never take the broker down), but
+%% persistence is the default.
+load_or_create_persisted_key() ->
+    case persist_key_enabled() of
+        true ->
+            KeyFile = key_path(),
+            case read_seed_file(KeyFile) of
+                {ok, Seed} ->
+                    {Pub, Priv} = crypto:generate_key(eddsa, ed25519, Seed),
+                    {Priv, Pub, persisted};
+                undefined ->
+                    generate_and_persist_key(KeyFile)
+            end;
+        false ->
+            ephemeral_key("key persistence is disabled")
+    end.
+
+generate_and_persist_key(KeyFile) ->
+    {Pub, Priv} = crypto:generate_key(eddsa, ed25519),
+    case write_seed_file(KeyFile, Priv) of
+        ok ->
+            logger:notice("broker_audit: generated and persisted an Ed25519 key "
+                          "at ~ts; the trail verifies across restarts. Pin "
+                          "broker_audit.private_key to control the key.", [KeyFile]),
+            {Priv, Pub, persisted};
+        {error, Reason} ->
+            logger:warning("broker_audit: could not persist the generated key at "
+                           "~ts (~p); using an ephemeral key, the trail will not "
+                           "verify across restarts.", [KeyFile, Reason]),
             {Priv, Pub, ephemeral}
+    end.
+
+ephemeral_key(Why) ->
+    {Pub, Priv} = crypto:generate_key(eddsa, ed25519),
+    logger:warning("broker_audit: ~ts; generated an ephemeral Ed25519 key, the "
+                   "trail will not verify across restarts.", [Why]),
+    {Priv, Pub, ephemeral}.
+
+persist_key_enabled() ->
+    application:get_env(broker_audit, persist_key, true) =:= true.
+
+key_path() ->
+    DataDir = application:get_env(broker_storage, data_dir, "data"),
+    filename:join(DataDir, application:get_env(broker_audit, key_file, "audit.key")).
+
+%% Persist the seed with owner-only permissions. `file:change_mode/2' is
+%% best-effort; a write failure is returned so the caller can fall back to an
+%% ephemeral key instead of failing boot.
+write_seed_file(File, Seed) ->
+    try
+        _ = filelib:ensure_dir(File),
+        case file:write_file(File, <<(base64:encode(Seed))/binary, $\n>>) of
+            ok ->
+                _ = file:change_mode(File, 8#600),
+                ok;
+            {error, Reason} ->
+                {error, Reason}
+        end
+    catch
+        _:_ -> {error, write_failed}
     end.
 
 configured_seed() ->

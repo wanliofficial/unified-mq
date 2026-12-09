@@ -770,7 +770,9 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
 - `sessions/`：`.subs` / `.cursors` / `.inflight`；
 - `retain/retain.v1`：保留消息快照；
 - `mnesia/`、`ra/`：S4 控制面（Mnesia 表 + Metadata Raft）；
-- `config-audit.log`：脱敏配置审计。
+- `config-audit.log`：脱敏配置审计；
+- `audit.log`：安全事件防篡改审计（哈希链 + Ed25519 签名，见 `docs/security.md` §11.2）；
+- `audit.key`：审计签名私钥（base64 的 32B Ed25519 seed，权限 0600）。**未配置 `broker_audit.private_key`/`private_key_file` 时，首次 boot 自动生成并持久化到此处**（`broker_audit.key_file` 可改路径），重启复用同一把、链跨重启可验。**必须与 `audit.log` 一起备份**——丢失它会让该节点既有链无法再用本机当前公钥验签（只能改用历史公钥或重新固定密钥）；`GET /api/v1/audit/pubkey` 与 `GET /api/v1/audit/verify` 是配套的离线验证入口。
 
 热备份对 WAL 是安全的：正在追加的段按原样复制，恢复时走 `wal_recovery` 的撕裂尾规则；会话与 retain 文件用 temp+rename，读者只会看到完整旧文件或完整新文件。**`mnesia/` 与 `ra/` 是活的控制面状态，没有撕裂尾规则**；要求控制面逐字节一致时，先静止写入或停节点再备份。需要逐字节一致的业务数据同样应先静止写入。
 

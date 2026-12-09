@@ -36,6 +36,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("kernel/include/file.hrl").
 
 all() ->
     [chain_links_and_verifies,
@@ -48,6 +49,8 @@ all() ->
      full_buffer_drops_and_counts,
      emit_is_total_under_every_failure,
      restart_continues_the_chain,
+     persisted_key_survives_restart,
+     persist_key_disabled_stays_ephemeral,
      admin_pubkey_and_verify_routes].
 
 -define(DIR, "audit_suite").
@@ -70,6 +73,8 @@ init_per_testcase(_Case, Config) ->
     SavedDataDir = application:get_env(broker_storage, data_dir, undefined),
     SavedEnabled = application:get_env(broker_audit, enabled, undefined),
     SavedPriv = application:get_env(broker_audit, private_key, undefined),
+    SavedKeyFile = application:get_env(broker_audit, key_file, undefined),
+    SavedPersist = application:get_env(broker_audit, persist_key, undefined),
     %% A unique file per testcase so chains never bleed across cases; point the
     %% module at a clean slate in init, restore in cleanup.
     File = unique_name(),
@@ -85,7 +90,8 @@ init_per_testcase(_Case, Config) ->
     %% appending seq 31+ to a fresh file and tripping `verify'.
     ok = broker_audit:reset(),
     [{file, File}, {saved_data_dir, SavedDataDir},
-     {saved_enabled, SavedEnabled}, {saved_priv, SavedPriv} | Config].
+     {saved_enabled, SavedEnabled}, {saved_priv, SavedPriv},
+     {saved_key_file, SavedKeyFile}, {saved_persist, SavedPersist} | Config].
 
 end_per_testcase(_Case, Config) ->
     stop_writer(),
@@ -93,6 +99,8 @@ end_per_testcase(_Case, Config) ->
     restore_env(broker_storage, data_dir, ?config(saved_data_dir, Config)),
     restore_env(broker_audit, enabled, ?config(saved_enabled, Config)),
     restore_env(broker_audit, private_key, ?config(saved_priv, Config)),
+    restore_env(broker_audit, key_file, ?config(saved_key_file, Config)),
+    restore_env(broker_audit, persist_key, ?config(saved_persist, Config)),
     ok.
 
 restore_env(_App, _Key, undefined) ->
@@ -397,6 +405,69 @@ restart_continues_the_chain(_Config) ->
     %% seq must be monotonic 1..4 with no repeat.
     Seqs = [S || #{<<"seq">> := S} <- [decode_line(L) || L <- read_lines()]],
     ?assertEqual([1, 2, 3, 4], Seqs),
+    ok.
+
+%%%_* 9b. Key persistence ----------------------------------------------------
+
+%% With no configured key the module now persists a freshly generated seed under
+%% data_dir and reloads it on restart, so the trail still verifies under one key
+%% across the restart boundary. (The old ephemeral behaviour left every restarted
+%% chain unverifiable.)
+persisted_key_survives_restart(Config) ->
+    Dir = ?config(dir, Config),
+    KeyFile = filename:join(Dir, "persist_test.key"),
+    _ = file:delete(KeyFile),
+    application:unset_env(broker_audit, private_key),
+    application:set_env(broker_audit, persist_key, true),
+    application:set_env(broker_audit, key_file, "persist_test.key"),
+    stop_writer(),
+    %% First boot: generate once, write it 0600.
+    _P1 = ensure_writer(),
+    Pub1 = broker_audit:pubkey(),
+    ?assert(is_binary(Pub1)),
+    ?assert(filelib:is_regular(KeyFile)),
+    {ok, KB} = file:read_file(KeyFile),
+    %% The persisted material is a base64 32-byte seed.
+    32 = byte_size(base64:decode(string:trim(KB))),
+    {ok, FI} = file:read_file_info(KeyFile),
+    ?assertEqual(8#600, FI#file_info.mode band 8#777),
+    ok = broker_audit:emit(#{type => 'auth.failure', result => error, tag => first}),
+    ok = broker_audit:flush(),
+    %% Second boot with the same file, still no configured key: same key.
+    stop_writer(),
+    _P2 = ensure_writer(),
+    ?assertEqual(Pub1, broker_audit:pubkey()),
+    ok = broker_audit:emit(#{type => 'authz.deny', result => deny, tag => second}),
+    ok = broker_audit:flush(),
+    %% The line written before the restart still verifies under the reloaded key.
+    #{ok := true, entries := 2, legacy := 0} = broker_audit:verify(),
+    ok.
+
+%% Opt-out keeps the old ephemeral behaviour: no key file, a new key per boot, so
+%% a restarted chain no longer verifies. This pins that the switch is honest and
+%% demonstrates the exact boundary the default (persistence) removes.
+persist_key_disabled_stays_ephemeral(Config) ->
+    Dir = ?config(dir, Config),
+    KeyFile = filename:join(Dir, "ephemeral_test.key"),
+    _ = file:delete(KeyFile),
+    application:unset_env(broker_audit, private_key),
+    application:set_env(broker_audit, persist_key, false),
+    application:set_env(broker_audit, key_file, "ephemeral_test.key"),
+    stop_writer(),
+    _P1 = ensure_writer(),
+    Pub1 = broker_audit:pubkey(),
+    ?assertEqual(false, filelib:is_regular(KeyFile)),
+    ok = broker_audit:emit(#{type => 'auth.failure', result => error}),
+    ok = broker_audit:flush(),
+    stop_writer(),
+    _P2 = ensure_writer(),
+    Pub2 = broker_audit:pubkey(),
+    %% A different ephemeral key per boot...
+    ?assertNotEqual(Pub1, Pub2),
+    %% ...so the pre-restart line no longer verifies under the current key.
+    ok = broker_audit:emit(#{type => 'authz.deny', result => deny}),
+    ok = broker_audit:flush(),
+    #{ok := false, tampered_at := 1, reason := bad_signature} = broker_audit:verify(),
     ok.
 
 %%%_* 10. Admin surface -----------------------------------------------------
