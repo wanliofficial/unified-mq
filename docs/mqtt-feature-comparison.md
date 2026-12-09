@@ -148,7 +148,7 @@
 
 ### 4.5 可观测性与运维交付
 
-- [ ] **P1 外部可观测性导出（Prometheus / Grafana / OTel）**：`security.md` §8 / S7 之后已列「OTel 等可观测性导出层未实现」；robustmq 有原生 Prometheus。待办：把 `broker_metrics` 指标导出到 Prometheus/OTel。
+- [~] **P1 外部可观测性导出（Prometheus / Grafana / OTel）**：Prometheus 文本导出（`GET /metrics`）与 OTel **metrics** 的 OTLP/HTTP 推送（`broker_metrics_otlp`，2026-12-09，ADR-050，默认关闭）均已交付；**仅剩** Grafana dashboard（呈现层，未做）与 trace/log 的 OTel 导出（未做）。robustmq 有原生 Prometheus。
 - [ ] **P2 Web 管理控制台**：robustmq 有；本仓库无。
 - [ ] **P2 可复现构建 + SBOM + SLSA/VEX**：fss 有 cosign 签名 + SBOM；本仓库 rebar3 构建，无 SBOM/签名。待办：补 SBOM 生成与签名（与防篡改审计同源）。
 - [ ] **P2 Kubernetes operator / Helm**：fss 有；本仓库无官方 chart/operator。

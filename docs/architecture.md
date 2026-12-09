@@ -922,7 +922,7 @@ broker_subscription_worker ──┘                              ├→ broker_
 
 ## 9. S7 及之后的演进位（未实现）
 
-下列方向**尚未实现**，只作为后续演进的边界说明。`docs/security.md` §12 与 `progress.md` 有同一份清单。**S7 的两项交付已全部结案（2026-11-09 / 2026-11-10）**：六协议统一走 `broker_security` 身份表（`docs/security.md` §2.1）；各协议标准 CloudEvents Binding 的结论是「统一 `ce-*` 头通道是本 Broker 的项目定义，逐字实现不立项」，逐协议差异见 `docs/roadmap.md` §9.1 与 `docs/protocol-compatibility.md` §4.10。README §10.2 的 W3C trace context 传播（`docs/security.md` §5.1）也已实现，表格里的「可观测性导出层」特指 OTel 等外部导出器，不是传播本身；「官方 Binding 逐字实现」这一行是**已给出结论、不改实现**的演进位，不是遗漏的待办。**S8 的三条新传输没有新增未实现的协议面**：MQTT-SN 的 DTLS、QUIC 的 0-RTT 与多流、MQTT-SN 的转发器封装都在表尾单列，各自有 ADR 或设计条款说明为什么不做。
+下列方向**尚未实现**，只作为后续演进的边界说明。`docs/security.md` §12 与 `progress.md` 有同一份清单。**S7 的两项交付已全部结案（2026-11-09 / 2026-11-10）**：六协议统一走 `broker_security` 身份表（`docs/security.md` §2.1）；各协议标准 CloudEvents Binding 的结论是「统一 `ce-*` 头通道是本 Broker 的项目定义，逐字实现不立项」，逐协议差异见 `docs/roadmap.md` §9.1 与 `docs/protocol-compatibility.md` §4.10。README §10.2 的 W3C trace context 传播（`docs/security.md` §5.1）也已实现，表格里的「可观测性导出层」特指 OTel 等外部导出器，不是传播本身（**2026-12-09 更新：metrics 侧的 OTLP/HTTP 推送已由 `broker_metrics_otlp` 交付〔ADR-050，默认关闭〕，下表的该行据此收窄；trace/log 的外部导出仍未做**）；「官方 Binding 逐字实现」这一行是**已给出结论、不改实现**的演进位，不是遗漏的待办。**S8 的三条新传输没有新增未实现的协议面**：MQTT-SN 的 DTLS、QUIC 的 0-RTT 与多流、MQTT-SN 的转发器封装都在表尾单列，各自有 ADR 或设计条款说明为什么不做。
 
 | 方向 | 阶段 | 会动到的结构 | 保持不动的契约 |
 |---|---|---|---|
@@ -932,7 +932,7 @@ broker_subscription_worker ──┘                              ├→ broker_
 | 审计日志外部 KMS 托管与轮换 | S7 之后 | `broker_audit` 的密钥来源 | 哈希链/签名/`verify` 契约与脱敏快照不变；审计的哈希链 + Ed25519 签名已实现（2026-11-25，见 `docs/security.md` §11.2），本条仅剩外部 KMS 托管/轮换 |
 | 每条规则可配置的「未知扩展属性拒绝」 | S7 之后 | `broker_event` 策略链 | 五档策略与冻结的指标键不变 |
 | 去重/隔离钩子推广到其余协议 | S7 之后 | WS/NATS/AMQP/Kafka/Pulsar 发布路径与 `mqtt_sn_conn` 补 `broker_event:duplicate/1` / `quarantine/2` | 五档策略与 MQTT 现有行为不变；见 `docs/cloudevents-mapping.md` |
-| OTel 等可观测性导出层 | S7 之后 | 在 `broker_metrics:snapshot/0` 之上加 OTel 等导出 | 计数点与冻结的键集合不变；`broker_event_trace` 的校验与门控已实现，不因导出层而改动 |
+| OTel 等可观测性导出层（~~metrics~~ **metrics 侧已交付 2026-12-09，ADR-050**；剩 trace/log） | S7 之后 | 在 `broker_metrics:snapshot/0` 之上加导出层 —— metrics 侧已用 `broker_metrics_otlp`（OTLP/HTTP JSON，默认关闭）落地；trace/log 侧待做 | 计数点与冻结的键集合不变；`broker_event_trace` 的校验与门控不变，不因导出层而改动 |
 | `broker_meta` 用户表接进数据面认证 | S7 之后 | `broker_security` 的私有 `users/0` 增加 mnesia 读取源 | `authenticate/2`、`authenticate_conn/1` 的对外形态与错误语义不变；ADR-021 §D7 冻结后补充 |
 | `topic_meta` / `queue_meta` / `binding_meta` 的运行时读取方 | S7 之后 | 路由/队列/Topic-Binding 管理路径 | 三张表已建表、有泛型 CRUD；接入读取方不改变现有路由与队列语义 |
 | MQTT-SN over DTLS | S8 之后 | `broker_proto_mqtt_sn` 的 socket 换成 `ssl` 的 dtls 档 | MQTT-SN 1.2 报文与 topic id 模型不变；1884 是**明文且无 TLS 路径**的端口之一（S11-C 后 CoAP 明文 5683 亦然，但 CoAP 另有 `coaps`；`docs/security.md` §12 第 8 条） |
