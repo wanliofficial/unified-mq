@@ -42,6 +42,8 @@ all() ->
      acl_denies_a_subscribe_outside_the_rule,
      acl_anonymous_is_unaffected_under_a_rule_list,
      require_auth_refuses_an_anonymous_connect,
+     a_revoked_principal_live_nats_session_is_evicted,
+     a_revoked_principal_anonymous_nats_session_survives,
      trace_context_roundtrips_through_hmsg,
      connections_current_tracks_the_connection_lifecycle,
      %% S12-B (ADR-032 D7): the node-level admission gate.
@@ -439,6 +441,28 @@ a_wrong_credential_is_refused(Config) ->
     {Line, _C2} = recv_line(C1),
     <<"-ERR 'Authorization Violation'", _/binary>> = Line,
     ok.
+
+%% MQ-17 #10: a revocation must act on the sessions that are live *now*, not
+%% only refuse the next CONNECT. NATS registers each authenticated session under
+%% its principal and evicts it on revoke -- the same `-ERR` a failed auth gets.
+a_revoked_principal_live_nats_session_is_evicted(Config) ->
+    ok = broker_security:clear_revocation(<<"alice">>),
+    C = open(Config, #{<<"user">> => <<"alice">>, <<"pass">> => <<"pw">>}),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    {Line, _} = recv_line(C),
+    <<"-ERR 'Authorization Violation'", _/binary>> = Line,
+    close(C),
+    ok = broker_security:clear_revocation(<<"alice">>).
+
+%% The negative control: an anonymous session carries no principal, is never
+%% indexed, and therefore must survive a revocation of some other identity.
+a_revoked_principal_anonymous_nats_session_survives(Config) ->
+    ok = broker_security:clear_revocation(<<"alice">>),
+    C = open(Config),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    {<<"PONG">>, C1} = ping(C),
+    close(C1),
+    ok = broker_security:clear_revocation(<<"alice">>).
 
 %% The data layer scopes routing by tenant (docs/security.md §3), so a
 %% subscription must be registered under the connection's tenant.

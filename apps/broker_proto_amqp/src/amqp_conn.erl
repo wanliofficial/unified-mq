@@ -172,6 +172,10 @@ handle_info({amqp_queue_deleted, Channel, Tag, Registration}, St) ->
         error ->
             {noreply, St}
     end;
+handle_info(broker_revocation_evict, St) ->
+    %% MQ-17 #10: the revoked principal names this session. Close it with the
+    %% same auth-failure path a refused login uses.
+    connection_error(403, <<"ACCESS_REFUSED - session revoked.">>, 0, 0, St);
 handle_info(_Other, St) ->
     {noreply, St}.
 
@@ -333,8 +337,19 @@ handle_method(0, 10, 11, Args, #st{phase = start} = St) ->
     {_Locale, _} = amqp_codec:get_shortstr(Rest3),
     case authenticate(Mechanism, Response) of
         {ok, Identity} ->
-            send_tune(St#st{phase = tune, tenant = maps:get(tenant_id, Identity),
-                            principal = maps:get(principal, Identity)});
+            St1 = St#st{phase = tune, tenant = maps:get(tenant_id, Identity),
+                        principal = maps:get(principal, Identity)},
+            %% MQ-17 #10: index this live session so a revocation can evict it,
+            %% then re-check to close the revoke-vs-register race window.
+            ok = broker_revocation:register_session(St1#st.principal, self()),
+            case broker_security:revoked(St1#st.principal) of
+                true ->
+                    connection_error(403,
+                                     <<"ACCESS_REFUSED - session revoked.">>,
+                                     0, 0, St1);
+                false ->
+                    send_tune(St1)
+            end;
         {error, _} ->
             %% authentication_failure_close (RQ-20): the close frame is
             %% reply-code(short) + reply-text(shortstr) + class-id + method-id.
@@ -1967,6 +1982,9 @@ bitval(false) -> 0.
 cleanup(#st{} = St) ->
     cancel_tick(St),
     _ = cancel_hb_timer(St),
+    %% MQ-17 #10: drop this session from the revocation index on every ending.
+    %% Total, so the pre-auth paths (`principal = undefined') are a no-op.
+    _ = broker_revocation:unregister_session(St#st.principal, self()),
     lists:foreach(
       fun({Channel, #ch{} = Ch}) ->
               lists:foreach(

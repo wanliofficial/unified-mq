@@ -174,6 +174,10 @@ handle_info({Error, _S, Reason}, #st{} = St) when Error =:= tcp_error;
                                                  Error =:= ssl_error ->
     {stop, {shutdown, {socket_error, Reason}}, St};
 
+handle_info(broker_revocation_evict, #st{} = St) ->
+    %% MQ-17 #10: a revocation names this session's principal. Close the way a
+    %% server-initiated going-away does, then stop.
+    {stop, normal, close_with(1001, St)};
 handle_info(_Info, St) ->
     {noreply, St}.
 
@@ -195,8 +199,11 @@ terminate(Reason, #st{room = Room, transport = T, socket = S} = St) ->
     log_disconnect(St, terminate_code(Reason)),
     uncount(St).
 
-uncount(#st{counted = Counted} = St) ->
+uncount(#st{counted = Counted, principal = Principal} = St) ->
     ok = broker_metrics:connection_closed(Counted),
+    %% MQ-17 #10: drop this session from the revocation index on every ending.
+    %% Total, so the pre-auth paths (`principal = undefined') are a no-op.
+    _ = broker_revocation:unregister_session(Principal, self()),
     %% S12-B (ADR-032 D7): every terminate clause funnels through here, so the
     %% admission slot is released exactly once per connection whatever path
     %% ended it.
@@ -505,7 +512,31 @@ try_authenticate(Data, #st{} = St) ->
         {U, P} when is_binary(U), is_binary(P) ->
             case broker_security:authenticate_conn({user_pass, U, P}) of
                 {ok, Identity} ->
-                    go_active(Identity, St);
+                    Principal = maps:get(principal, Identity),
+                    case broker_security:revoked(Principal) of
+                        true ->
+                            %% Revoked at admission: refuse exactly as a bad
+                            %% credential would, before any room is joined.
+                            log_auth_failed(St#st{username = Principal}, revoked),
+                            send_event(St, webrtc_signal:unauthorized()),
+                            St;
+                        false ->
+                            %% MQ-17 #10: index this live session so a later
+                            %% revocation can evict it, then re-check to close
+                            %% the revoke-vs-register race window. A revoke that
+                            %% lands after this recheck is caught by the
+                            %% `broker_revocation_evict' handler.
+                            ok = broker_revocation:register_session(Principal, self()),
+                            case broker_security:revoked(Principal) of
+                                true ->
+                                    ok = broker_revocation:unregister_session(Principal, self()),
+                                    log_auth_failed(St#st{username = Principal}, revoked_after_register),
+                                    send_event(St, webrtc_signal:unauthorized()),
+                                    St;
+                                false ->
+                                    go_active(Identity, St)
+                            end
+                    end;
                 {error, _Reason} ->
                     log_auth_failed(St, bad_credentials),
                     send_event(St, webrtc_signal:unauthorized()),

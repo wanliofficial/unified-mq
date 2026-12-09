@@ -10,8 +10,9 @@
 %% 表的**读**（`revoked/1'）与高频**写**（`register_session' /
 %% `unregister_session'）都在调用方进程本地完成。gen_server 只承担两类低频、可
 %% 延迟的活：周期性 TTL 扫描（删到期 principal 行）与死 pid 会话行的回收。驱逐
-%% 派发本身在 `revoke/2' 时同步做一次（每条连接自收 `mqtt_evict' 后按正常
-%% DISCONNECT 语义自清 Will、自停），gen_server 不参与。这与 `broker_admission'
+%% 派发本身在 `revoke/2' 时同步做一次（每条连接自收
+%% `broker_revocation_evict' 后按各协议自己的正常关连接语义自清、自停），gen_server
+%% 不参与。这与 `broker_admission'
 %% 把 O(n) 留给拒绝时刻、把热路径留在调用方是同一思路。
 %%
 %% == 表 ==
@@ -173,14 +174,14 @@ code_change(_OldVsn, St, _Extra) ->
 
 %%%_* 驱逐派发 --------------------------------------------------------------
 
-%% 对该 principal 的所有活动连接发 `mqtt_evict'：每条连接自收消息后按正常
-%% DISCONNECT 语义发帧、清本地 Will、stop。死 pid 跳过（`local_alive/1' 守卫）并
+%% 对该 principal 的所有活动连接发 `broker_revocation_evict'：每条连接自收
+%% 消息后按自己的关连接语义发帧、自停。死 pid 跳过（`local_alive/1' 守卫）并
 %% 顺带回收其行，表不泄漏。
 evict(Principal) ->
     lists:foreach(
       fun({_P, Pid}) ->
               case local_alive(Pid) of
-                  true -> Pid ! mqtt_evict;
+                  true -> Pid ! broker_revocation_evict;
                   false -> _ = delete_session(Principal, Pid)
               end
       end, principal_sessions(Principal)),

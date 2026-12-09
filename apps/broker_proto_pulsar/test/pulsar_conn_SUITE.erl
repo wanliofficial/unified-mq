@@ -47,6 +47,8 @@ all() ->
      sasl_token_with_a_wrong_secret_is_refused,
      sasl_plain_authenticates_against_the_shared_table,
      required_connect_blocks_commands_before_authentication,
+     a_revoked_principal_live_pulsar_session_is_evicted,
+     a_revoked_principal_anonymous_pulsar_session_survives,
      acl_denies_a_send_outside_the_rule,
      acl_allows_a_send_inside_the_rule,
      connections_current_tracks_the_connection_lifecycle,
@@ -593,6 +595,32 @@ authed_connect(Config, User) ->
     send_simple(C, connect_fields(<<"plain">>, <<0, User/binary, 0, "pw">>)),
     #{type := connected} = recv(C),
     C.
+
+%% MQ-17 #10: a revocation must act on the sessions that are live *now*, not
+%% only refuse the next CONNECT. Pulsar registers each authenticated session
+%% under its principal and evicts it on revoke (stop, socket closed).
+a_revoked_principal_live_pulsar_session_is_evicted(Config) ->
+    ok = broker_security:clear_revocation(<<"alice">>),
+    C = authed_connect(Config, <<"alice">>),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    case gen_tcp:recv(C#c.s, 0, 5000) of
+        {error, closed} -> ok;
+        {error, econnreset} -> ok;
+        Other -> ct:fail({expected_close, Other})
+    end,
+    ok = broker_security:clear_revocation(<<"alice">>).
+
+%% The negative control: an anonymous session carries no principal, is never
+%% indexed, and therefore must survive a revocation of some other identity.
+a_revoked_principal_anonymous_pulsar_session_survives(Config) ->
+    ok = broker_security:clear_revocation(<<"alice">>),
+    C = connect(Config),
+    ok = connect_ok(C),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    send_simple(C, command(18, 18, [])),
+    #{type := pong} = recv(C),
+    gen_tcp:close(C#c.s),
+    ok = broker_security:clear_revocation(<<"alice">>).
 
 acl_denies_a_send_outside_the_rule(Config) ->
     ok = application:set_env(broker_security, acl,

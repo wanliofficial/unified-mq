@@ -100,6 +100,9 @@ init({Ref, Transport, _Opts}) ->
 terminate(_Reason, #st{groups = Groups, counted = Counted} = St) ->
     ok = broker_metrics:connection_closed(Counted),
     ok = broker_admission:release(St#st.admission),
+    %% MQ-17 #10: drop this session from the revocation index on every ending.
+    %% Total, so the pre-auth paths (`principal = undefined') are a no-op.
+    _ = broker_revocation:unregister_session(St#st.principal, self()),
     maps:foreach(fun(Group, MemberId) ->
                          _ = try
                              kafka_group:close_member(St#st.tenant, Group, MemberId)
@@ -144,6 +147,11 @@ handle_info({kafka_sync_result, {Tenant, Group}, Generation, MemberId, Assignmen
         error ->
             {noreply, St}
     end;
+handle_info(broker_revocation_evict, St) ->
+    %% MQ-17 #10: the revoked principal names this session. There is no
+    %% close-frame stage in the Kafka protocol here; stop and let ranch close
+    %% the socket (same as a normal end).
+    {stop, normal, St};
 handle_info(_Other, St) ->
     {noreply, St}.
 
@@ -284,13 +292,19 @@ handle_sasl_authenticate(Corr, Body,
             St1 = St#st{tenant = maps:get(tenant_id, Identity),
                         principal = maps:get(principal, Identity),
                         sasl_done = true},
+            %% MQ-17 #10: index this live session so a revocation can evict it,
+            %% then re-check to close the revoke-vs-register race window.
+            ok = broker_revocation:register_session(St1#st.principal, self()),
             %% error_code 0, no error message, empty auth bytes,
             %% session lifetime 0 (the session does not expire).
             Reply = <<(kafka_codec:int16(0))/binary,
                       (kafka_codec:nullable_string(undefined))/binary,
                       (kafka_codec:bytes(<<>>))/binary,
                       (kafka_codec:int64(0))/binary>>,
-            send_response(Corr, Reply, St1);
+            case broker_security:revoked(St1#st.principal) of
+                true -> {stop, normal, St1};
+                false -> send_response(Corr, Reply, St1)
+            end;
         {error, _} ->
             send_response(Corr, sasl_authentication_failed(), St)
     end;

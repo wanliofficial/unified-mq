@@ -115,6 +115,10 @@ handle_info({broker_deliver, ClientId, _MaxQoS, Refs, {P, O, Msg}},
     {noreply, deliver_wake(Refs, P, O, Msg, St)};
 handle_info(shared_tick, St) ->
     {noreply, arm_tick(pull_all_shared(St#st{tick = undefined}))};
+handle_info(broker_revocation_evict, #st{} = St) ->
+    %% MQ-17 #10: a revocation names this session's principal. Close it the same
+    %% way an auth violation does (server-side `-ERR`, then stop normal).
+    err_close(<<"Authorization Violation">>, St);
 handle_info(_Other, St) ->
     {noreply, St}.
 
@@ -216,7 +220,15 @@ do_connect(Json, St) ->
                                                       headers_cap = maps:get(<<"headers">>, Map, false) =:= true,
                                                       tenant = maps:get(tenant_id, Identity),
                                                       principal = maps:get(principal, Identity)}),
-                            maybe_ok(St1);
+                            %% MQ-17 #10: index this live session so a revocation
+                            %% can evict it (not just block the next connect), and
+                            %% re-check immediately to close the revoke-vs-register
+                            %% race window.
+                            ok = broker_revocation:register_session(St1#st.principal, self()),
+                            case broker_security:revoked(St1#st.principal) of
+                                true -> err_close(<<"Authorization Violation">>, St1);
+                                false -> maybe_ok(St1)
+                            end;
                         {error, _} ->
                             err_close(<<"Authorization Violation">>, St)
                     end;
@@ -976,6 +988,9 @@ reason_bin(Reason) -> iolist_to_binary(io_lib:format("~p", [Reason])).
 
 cleanup(#st{} = St) ->
     cancel_tick(St),
+    %% MQ-17 #10: drop this session from the revocation index on every ending.
+    %% Total, so the pre-auth paths (`principal = undefined') are a no-op.
+    _ = broker_revocation:unregister_session(St#st.principal, self()),
     case St#st.client_id of
         undefined -> ok;
         ClientId -> _ = try broker_subscription:detach(ClientId, self()) catch _:_ -> ok end, ok

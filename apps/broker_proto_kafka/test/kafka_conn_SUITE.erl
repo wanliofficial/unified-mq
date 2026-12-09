@@ -60,6 +60,7 @@ all() ->
      repeated_sasl_cross_tenant_preserves_groups_and_pending_sync,
      anonymous_sasl_cannot_replace_identity_with_pending_state,
      required_sasl_blocks_reads_before_authentication,
+     a_revoked_principal_live_kafka_session_is_evicted,
      %% docs/security.md §4: the ACL gate on the produce path.
      acl_denies_a_produce_outside_the_rule,
      acl_allows_a_produce_inside_the_rule,
@@ -883,6 +884,16 @@ required_sasl_blocks_reads_before_authentication(Config) ->
     {ok, [#{name := <<"secret">>, error := 0}]} =
         parse_metadata_response(request(Retry, 3, 8, Body)),
     ok.
+
+%% MQ-17 #10: a revocation must act on the sessions that are live *now*, not
+%% only refuse the next CONNECT. Kafka registers each SASL-authenticated session
+%% under its principal and evicts it on revoke (stop; ranch closes the socket).
+a_revoked_principal_live_kafka_session_is_evicted(Config) ->
+    ok = broker_security:clear_revocation(<<"alice">>),
+    C = authed_connect(Config, <<"alice">>, <<"pw">>),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    {error, closed} = gen_tcp:recv(C#c.s, 0, 5000),
+    ok = broker_security:clear_revocation(<<"alice">>).
 
 %%%_* docs/security.md §4: the ACL gate on the produce path --------------------
 %% Before this, a SASL-authenticated producer could write to any topic: the

@@ -44,6 +44,8 @@ all() ->
      a_valid_credential_is_accepted,
      a_wrong_credential_is_refused,
      require_auth_refuses_an_anonymous_connect,
+     a_revoked_principal_live_amqp_session_is_evicted,
+     a_revoked_principal_anonymous_amqp_session_survives,
      %% S12-B: node view + admission gate.
      connections_current_tracks_the_connection_lifecycle,
      over_capacity_is_refused_with_connection_close,
@@ -681,6 +683,31 @@ require_auth_refuses_an_anonymous_connect(Config) ->
     application:set_env(broker_security, require_auth, [<<"amqp">>]),
     {error, closed} = connect_expecting_refusal(Config, <<>>, <<>>),
     ok.
+
+%% MQ-17 #10: a revocation must act on the sessions that are live *now*, not
+%% only refuse the next CONNECT. AMQP registers each authenticated session under
+%% its principal and evicts it on revoke: connection.close 403, then stop.
+a_revoked_principal_live_amqp_session_is_evicted(Config) ->
+    ok = application:set_env(broker_security, require_auth, []),
+    ok = broker_security:clear_revocation(<<"guest">>),
+    C = connect_as(Config, <<"guest">>, <<"guest">>),
+    ok = broker_security:revoke(<<"guest">>, undefined),
+    {0, 10, 50, CloseArgs, C2} = recv_method(C),
+    <<403:16, _Len:8, _Text:_Len/binary, 0:16, 0:16>> = CloseArgs,
+    close(C2),
+    ok = broker_security:clear_revocation(<<"guest">>).
+
+%% The negative control: an anonymous session carries no principal, is never
+%% indexed, and therefore must survive a revocation of some other identity.
+a_revoked_principal_anonymous_amqp_session_survives(Config) ->
+    ok = application:set_env(broker_security, require_auth, []),
+    ok = broker_security:clear_revocation(<<"guest">>),
+    C = connect_as(Config, <<>>, <<>>),
+    ok = broker_security:revoke(<<"guest">>, undefined),
+    %% Still alive: a channel.open is answered instead of a connection.close.
+    C1 = open_channel(C, 1),
+    close(C1),
+    ok = broker_security:clear_revocation(<<"guest">>).
 
 %%%_* Compatibility remediation cases (RQ items) ------------------------------
 

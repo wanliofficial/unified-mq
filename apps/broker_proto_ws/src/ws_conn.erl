@@ -116,6 +116,11 @@ handle_info({broker_deliver, ClientId, _MaxQoS, Refs, {P, O, Msg}},
 handle_info({ws_takeover, _NewPid}, St) ->
     _ = send_close(1000, <<"session taken over">>, St),
     {stop, normal, St};
+handle_info(broker_revocation_evict, St) ->
+    %% MQ-17 #10: a revocation names this session's principal. Close the way a
+    %% normal closure does, then stop.
+    _ = send_close(1000, <<"session revoked">>, St),
+    {stop, normal, St#st{closing = true}};
 handle_info(_Other, St) ->
     {noreply, St}.
 
@@ -322,13 +327,23 @@ do_connect(Map, St) ->
                     St1 = St#st{client_id = ClientId, tenant = Tenant,
                                 principal = Principal,
                                 clean = Clean, subs = Subs},
-                    %% CONNACK first: catch-up replays offline messages, and a
-                    %% client must know its session was accepted before the
-                    %% first delivery arrives.
-                    St2 = send_json(#{<<"op">> => <<"connack">>,
-                                      <<"session_present">> => Present,
-                                      <<"protocol">> => <<"unifiedmq-ws/1">>}, St1),
-                    {noreply, catch_up(St2)};
+                    %% MQ-17 #10: index this live session so a revocation can
+                    %% evict it, then re-check to close the revoke-vs-register
+                    %% race window.
+                    ok = broker_revocation:register_session(St1#st.principal, self()),
+                    case broker_security:revoked(St1#st.principal) of
+                        true ->
+                            _ = send_close(1000, <<"session revoked">>, St1),
+                            {stop, normal, St1#st{closing = true}};
+                        false ->
+                            %% CONNACK first: catch-up replays offline messages,
+                            %% and a client must know its session was accepted
+                            %% before the first delivery arrives.
+                            St2 = send_json(#{<<"op">> => <<"connack">>,
+                                              <<"session_present">> => Present,
+                                              <<"protocol">> => <<"unifiedmq-ws/1">>}, St1),
+                            {noreply, catch_up(St2)}
+                    end;
                 {error, Reason} ->
                     {noreply, send_error(<<"unauthorized">>, Reason, St)}
             end
@@ -864,9 +879,13 @@ max_frame_bytes() ->
 max_publish_bytes() ->
     application:get_env(broker_proto_ws, max_publish_bytes, 1048576).
 
-cleanup(#st{client_id = undefined}) ->
+cleanup(#st{client_id = undefined, principal = Principal} = _St) ->
+    %% MQ-17 #10: total even before any session/principal was established.
+    _ = broker_revocation:unregister_session(Principal, self()),
     ok;
-cleanup(#st{client_id = ClientId, clean = Clean}) ->
+cleanup(#st{client_id = ClientId, clean = Clean} = St) ->
+    %% MQ-17 #10: drop this session from the revocation index on every ending.
+    _ = broker_revocation:unregister_session(St#st.principal, self()),
     _ = try broker_subscription:detach(ClientId, self()) catch _:_ -> ok end,
     _ = Clean,
     ok.

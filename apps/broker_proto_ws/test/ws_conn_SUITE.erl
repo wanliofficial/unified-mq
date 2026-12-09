@@ -57,7 +57,9 @@ all() ->
      %% principal without gating publish/subscribe on it.
      acl_denies_a_publish_outside_the_rule,
      acl_denies_a_subscribe_outside_the_rule,
-     acl_anonymous_is_not_gated_under_a_rule_list].
+     acl_anonymous_is_not_gated_under_a_rule_list,
+     a_revoked_principal_live_ws_session_is_evicted,
+     a_revoked_principal_anonymous_ws_session_survives].
 
 %% S12-B (ADR-032 D7): before this, only the MQTT front ends wrote
 %% `connections_current', so the gauge did not describe the node. This is the
@@ -707,6 +709,27 @@ acl_anonymous_is_not_gated_under_a_rule_list(Config) ->
     publish(Anon, <<"t0/anything">>, 0, <<"anon-ok">>),
     close(Anon),
     ok.
+
+%% MQ-17 #10: a revocation must act on the sessions that are live *now*, not
+%% only refuse the next CONNECT. WS registers each authenticated session under
+%% its principal and evicts it on revoke -- a 1000 close frame, then stop.
+a_revoked_principal_live_ws_session_is_evicted(Config) ->
+    S = authed_open(Config, <<"evict-ws">>, <<"alice">>),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    %% The server sends a WebSocket close frame before it stops.
+    #{opcode := 8} = recv_frame(S),
+    close(S),
+    ok = broker_security:clear_revocation(<<"alice">>).
+
+%% The negative control: an anonymous session carries no principal, is never
+%% indexed, and therefore must survive a revocation of some other identity.
+a_revoked_principal_anonymous_ws_session_survives(Config) ->
+    S = open(Config),
+    connack(S, <<"anon-evict">>),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    {error, timeout} = gen_tcp:recv(S, 0, 300),
+    close(S),
+    ok = broker_security:clear_revocation(<<"alice">>).
 
 rule(Effect, Principal, Action, Pattern) ->
     #{effect => Effect, principal => Principal,

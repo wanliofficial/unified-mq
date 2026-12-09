@@ -408,7 +408,7 @@ event(#disconnect{}, connected, D) ->
     %% `normal', because a client saying goodbye is not a supervisor event.
     log(info, "client disconnect (client_id=~p)", [D#st.client_id]),
     {stop, normal, D#st{will = undefined}};
-event(mqtt_evict, _StateName, D) ->
+event(broker_revocation_evict, _StateName, D) ->
     %% MQ-17 #10: `broker_revocation:revoke/2' sends this to every live session
     %% of the revoked principal. Deliberately state-independent: evicting a
     %% connection is legal whatever it was doing.

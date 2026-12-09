@@ -34,7 +34,8 @@ all() ->
      connections_current_tracks_the_connection_lifecycle,
      %% S12-B (ADR-032 D7): the node-level admission gate.
      over_capacity_is_refused_before_the_upgrade,
-     a_released_slot_is_usable_again].
+     a_released_slot_is_usable_again,
+     a_revoked_principal_live_webrtc_session_is_evicted].
 
 groups() ->
     [{handshake, [sequence],
@@ -652,6 +653,18 @@ connections_current_tracks_the_connection_lifecycle(Config) ->
     wait_until_current(Base + 1),
     close(S),
     wait_until_current(Base).
+
+%% MQ-17 #10: a revocation must act on the sessions that are live *now*, not
+%% only refuse the next CONNECT. WebRTC signaling registers each authenticated
+%% session under its principal and evicts it on revoke (going-away close 1001).
+a_revoked_principal_live_webrtc_session_is_evicted(Config) ->
+    ok = broker_security:clear_revocation(<<"alice">>),
+    {ok, S} = authed(Config),
+    ok = broker_security:revoke(<<"alice">>, undefined),
+    #{opcode := 8, payload := P} = recv_frame(S),
+    ?assertEqual(1001, close_code(P)),
+    drain_until_closed(S),
+    ok = broker_security:clear_revocation(<<"alice">>).
 
 current() ->
     maps:get(connections_current, broker_metrics:snapshot()).

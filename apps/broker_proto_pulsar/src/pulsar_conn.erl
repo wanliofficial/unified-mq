@@ -79,6 +79,9 @@ terminate(_Reason, #st{consumers = Consumers, counted = Counted,
                        registry_monitor = Registry} = St) ->
     cancel_timer(St#st.deadline_timer),
     demonitor_registry(Registry),
+    %% MQ-17 #10: drop this session from the revocation index on every ending.
+    %% Total, so the pre-auth paths (`principal = undefined') are a no-op.
+    _ = broker_revocation:unregister_session(St#st.principal, self()),
     close_socket(St),
     ok = broker_metrics:connection_closed(Counted),
     ok = broker_admission:release(St#st.admission),
@@ -220,6 +223,10 @@ handle_info({pulsar_deliver, ConsumerId, Topic, Sub, Registration, EntryId, Msg,
             Frame = pulsar_codec:encode_payload_frame(Command, Metadata, Payload),
             send(Frame, St)
     end;
+handle_info(broker_revocation_evict, St) ->
+    %% MQ-17 #10: the revoked principal names this session. No close-frame
+    %% stage here; stop and let ranch close the socket.
+    {stop, normal, St};
 handle_info(_Other, St) ->
     {noreply, St}.
 
@@ -603,7 +610,14 @@ do_connect(Cmd, St) ->
                         client_version = maps:get(client_version, Cmd, <<>>),
                         tenant = maps:get(tenant_id, Identity),
                         principal = maps:get(principal, Identity)},
-            send(pulsar_codec:encode_connected(?SERVER_VERSION, ?PROTOCOL_VERSION), St1);
+            %% MQ-17 #10: index this live session so a revocation can evict it,
+            %% then re-check to close the revoke-vs-register race window.
+            ok = broker_revocation:register_session(St1#st.principal, self()),
+            case broker_security:revoked(St1#st.principal) of
+                true -> {stop, {authentication_failed, unauthenticated}, St1};
+                false ->
+                    send(pulsar_codec:encode_connected(?SERVER_VERSION, ?PROTOCOL_VERSION), St1)
+            end;
         {error, _} ->
             {stop, {authentication_failed, unauthenticated}, St}
     end.

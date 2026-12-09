@@ -19,6 +19,7 @@ all() ->
      revoke_without_ttl_is_permanent,
      unknown_principal_is_not_revoked,
      register_and_unregister_are_total,
+     evict_dispatches_to_registered_sessions,
      security_facade_delegates].
 
 %% `registry_is_live_after_app_start' 断言 registry 随应用一起起来：app master 在
@@ -101,6 +102,22 @@ register_and_unregister_are_total(_Config) ->
     ok = broker_revocation:unregister_session(undefined, self()),
     ok = broker_revocation:register_session(<<"alice">>, not_a_pid),
     ok = broker_revocation:unregister_session(<<"alice">>, not_a_pid).
+
+%% MQ-17 #10：`revoke/2' 主动通知每个已登记的活动连接（连接进程监听的中性原子），
+%% 且已注销的会话不再被通知。原子契约由这里钉死：改名（mqtt_evict ->
+%% broker_revocation_evict）后所有协议共用同一信号，删除或改名会在这里红。
+evict_dispatches_to_registered_sessions(_Config) ->
+    ok = broker_revocation:register_session(<<"alice">>, self()),
+    ok = broker_revocation:revoke(<<"alice">>, undefined),
+    receive broker_revocation_evict -> ok
+    after 1000 -> ct:fail(evict_not_delivered)
+    end,
+    %% 注销后不再被驱逐：表里没有这一行，revoke 的遍历看不到它。
+    ok = broker_revocation:unregister_session(<<"alice">>, self()),
+    ok = broker_revocation:revoke(<<"alice">>, undefined),
+    receive broker_revocation_evict -> ct:fail(evicted_after_unregister)
+    after 200 -> ok
+    end.
 
 %% `broker_security' 的门面转发：安全语汇（认证/授权/吊销）集中在同一模块，
 %% 调用方不必知道 `broker_revocation' 的存在。这里只断言转发后的对外语义与
