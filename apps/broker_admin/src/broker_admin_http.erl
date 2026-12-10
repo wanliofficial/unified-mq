@@ -123,6 +123,17 @@ route(get, <<"/api/v1/sbom">>, _H, _B) ->
     %% CycloneDX 1.5 SBOM of the running release (gap #8). Enumeration only --
     %% no hashes, licenses or transitive C deps (see broker_sbom's module doc).
     json(200, broker_sbom:bom());
+route(get, <<"/api/v1/grafana-dashboard">>, _H, _B) ->
+    %% The shipped Grafana dashboard as raw JSON (gap #3 remainder), so an
+    %% operator can `curl > dashboard.json` and import it. Served byte-for-byte
+    %% from priv; the suite keeps every query aligned with the metric key set.
+    case broker_grafana:json() of
+        {ok, Bin} ->
+            {200, <<"application/json">>, Bin};
+        {error, Reason} ->
+            json(500, #{error => <<"grafana_dashboard_unavailable">>,
+                        reason => to_bin(io_lib:format("~p", [Reason]))})
+    end;
 route(get, <<"/api/v1/backups">>, _H, _B) ->
     json(200, #{backups => broker_backup:list()});
 route(post, <<"/api/v1/backup">>, _H, _B) ->
@@ -174,6 +185,8 @@ route(_Method, <<"/api/v1/cluster/members">>, _H, _B) ->
 route(_Method, <<"/api/v1/revoke">>, _H, _B) ->
     json(405, #{error => method_not_allowed});
 route(_Method, <<"/api/v1/sbom">>, _H, _B) ->
+    json(405, #{error => method_not_allowed});
+route(_Method, <<"/api/v1/grafana-dashboard">>, _H, _B) ->
     json(405, #{error => method_not_allowed});
 route(_Method, <<"/api/v1/audit/pubkey">>, _H, _B) ->
     json(405, #{error => method_not_allowed});

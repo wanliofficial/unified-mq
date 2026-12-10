@@ -631,6 +631,7 @@ Authorization: Bearer <token>
 | GET | `/api/v1/config` | 脱敏配置快照 + SHA-256 |
 | GET | `/api/v1/version` | release/OTP/数据格式/配置版本 |
 | GET | `/api/v1/sbom` | CycloneDX 1.5 SBOM：本节点实际加载的组件名+版本（无 hashes/许可证/传递依赖） |
+| GET | `/api/v1/grafana-dashboard` | Grafana dashboard JSON（可视化全部 72 个闭合指标），可 `curl > dashboard.json` 导入 |
 | GET | `/api/v1/backups` | 备份清单（名称、字节、mtime） |
 | POST | `/api/v1/backup` | 创建一次热备份 |
 | POST | `/api/v1/tls/reload` | 清 `ssl` PEM 缓存，轮换证书 |
@@ -644,6 +645,8 @@ Authorization: Bearer <token>
 `/readyz` 检查的 app：`broker_storage`、`broker_router`、`broker_queue`、`broker_subscription`、`broker_event`、`broker_security`。`broker_metrics` 与 `broker_admin` 故意不在其中：指标/管理面故障不应把 broker 摘出负载均衡。**判定口径是「已 started」而非「已 loaded」**：一个崩溃但未 unload 的 app 不会被算成就绪（S12-A 修复）。
 
 **SBOM**：`curl -s http://127.0.0.1:8090/api/v1/sbom > sbom.cdx.json` 即得本节点的 CycloneDX 1.5 物料清单，可直接喂给依赖扫描器。它只**枚举**实际加载的组件名与版本（`broker_*` + `ranch`/`ra`/`quicer` + OTP），**不**含 hashes、许可证或传递性 C/NIF 依赖；需要这些必须由构建产物流水线另行生成（仍属缺口 #8）。
+
+**Grafana dashboard**：`curl -s http://127.0.0.1:8090/api/v1/grafana-dashboard > dashboard.json`，在 Grafana 里 *Dashboards → New → Import* 上传即可；导入时选择指向本集群 `/metrics` 的 Prometheus 数据源（dashboard 用 `${datasource}` 变量，故可复用到多套环境）。它覆盖**全部 72 个**闭合指标（连接/吞吐/延迟/队列/背压/WAL/保留/鉴权/CloudEvents/集群/会话/共享订阅/retain/死信/路由/MQTT-SN）；**不含** OTP/VM 级指标、跨集群联邦或预置告警规则。
 
 #### 可选：OTLP/HTTP 指标推送（`broker_metrics.otlp`，ADR-050）
 
