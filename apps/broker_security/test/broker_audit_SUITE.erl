@@ -57,7 +57,8 @@ all() ->
      rotation_is_refused_when_not_persisted,
      concurrent_emit_and_drain_lose_no_events,
      admin_pubkey_and_verify_routes,
-     anchored_verify_rejects_a_forged_trail].
+     anchored_verify_rejects_a_forged_trail,
+     write_failure_keeps_the_chain_contiguous].
 
 -define(DIR, "audit_suite").
 %% A fixed 32-byte seed so signatures are reproducible within a testcase; the
@@ -777,6 +778,47 @@ anchored_verify_rejects_a_forged_trail(Config) ->
     end),
     _ = file:delete(audit_path()),
     _ = file:delete(TrustedKey),
+    ok.
+
+%%%_* 12. Write-failure contiguity -------------------------------------------
+
+%% A transient write failure must not advance the `{seq, prev}' cursor. If it did,
+%% the next line written (once the disk recovers) would carry a `prev' pointing at
+%% a hash that never reached disk, and `verify/0' would report `chain_break' for
+%% it and every line after it -- a transient ENOSPC/EACCES masquerading as
+%% tampering and breaking the trail until a restart. Here the audit path is made
+%% a *directory*, so `file:open'/2 answers `{error, eisdir}': the blocked event is
+%% dropped (audit is best-effort under a write failure) but the chain stays
+%% contiguous, and the recovered event links to the last hash actually persisted.
+write_failure_keeps_the_chain_contiguous(Config) ->
+    Dir = ?config(dir, Config),
+    Good = unique_name(),
+    BlockedName = "blocked_" ++ integer_to_list(erlang:unique_integer([positive])),
+    Blocked = filename:join(Dir, BlockedName),
+    stop_writer(),
+    application:set_env(broker_audit, file, Good),
+    ok = broker_audit:reset(),
+    _ = ensure_writer(),
+    %% Two events land on disk with a healthy path: seq 1 and 2.
+    emit_n(2),
+    %% Point the writer at a directory: every append now fails with eisdir.
+    ok = file:make_dir(Blocked),
+    application:set_env(broker_audit, file, BlockedName),
+    emit_to_buffer(#{type => 'auth.failure', result => error, reason => blocked}),
+    ok = broker_audit:flush(),
+    %% Recover: appends succeed again.
+    application:set_env(broker_audit, file, Good),
+    emit_to_buffer(#{type => 'auth.failure', result => error, reason => recovered}),
+    ok = broker_audit:flush(),
+    try
+        %% The two good lines plus the recovered one form a contiguous chain; the
+        %% blocked event was dropped, not turned into a permanent break.
+        #{ok := true, entries := 3, legacy := 0} = broker_audit:verify(),
+        Seqs = [S || #{<<"seq">> := S} <- [decode_line(L) || L <- read_lines()]],
+        [1, 2, 3] = Seqs
+    after
+        _ = file:del_dir(Blocked)
+    end,
     ok.
 
 %% Run `Fun' with the module's in-memory key state cleared, simulating "writer

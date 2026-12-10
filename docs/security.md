@@ -278,6 +278,7 @@ MQTT 连接在 CONNECT 时把 `broker_security:tenant_id(Principal)` 写进连�
 - 审计失败**不影响启动与业务**：writer 挂了/磁盘满，最多丢事件并计数。
 - `flush/0` 提供同步落盘句柄（优雅关闭、运维、测试用）。
 - **drain 不丢并发事件（2026-12-10）**：writer 排空缓冲时**按快照到的 key 逐条删除**，而非 `ets:delete_all_objects/1` 整表清空——否则在 `tab2list` 快照与清表之间由别进程 `emit/1` 插入的事件会被**静默删除且不计入 `dropped/0`**，即一条安全事件凭空消失（`broker_audit_SUITE:concurrent_emit_and_drain_lose_no_events` 钉住：N 个并发 emitter + 独立 flusher 多轮，断言写入条数与去重后条数都等于发出条数、`dropped/0` 为 0）。
+- **写失败保持链连续（2026-12-10）**：`append_line/1` 失败（磁盘满 `ENOSPC`、`EACCES`、路径是目录 `EISDIR` 等）时，writer **不推进 `{seq, prev}` 游标**——游标只跟随**真正落盘**的最后一行。若在失败时仍推进游标，下一次写入（磁盘恢复后）的行会带一个**从未落盘的 `prev`**，`verify` 会为它及其后每一行报 `chain_break`：一次瞬时磁盘错误被伪装成篡改、且只有重启才能清除。修复后失败的这一批事件被**丢弃**（写失败下审计是尽力而为），但下一条事件复用该 `seq` 并接在最后落盘哈希上，链保持连续；写失败在「成功→失败」跃迁时 `warning` 一次、失败持续期间抑制重复告警、恢复后静默清除（`broker_audit_SUITE:write_failure_keeps_the_chain_contiguous` 钉住：把审计路径做成目录使 append 报 `EISDIR`，随后恢复写入，断言三行 `seq` 为 `[1,2,3]` 且 `verify` 返回 `ok => true, entries => 3`——旧代码此例报 `chain_break` 于 `seq 4`）。
 
 **密钥**：32 字节 Ed25519 seed 的 base64，来自 `broker_audit.private_key`（env）或 `broker_audit.private_key_file`。**未配置时默认持久化**：首次 boot 生成 seed 并写入 `broker_audit.key_file`（默认 `<data_dir>/audit.key`，权限 0600），此后重启复用同一把，**链跨重启仍可验**；写文件失败则降级为临时密钥并 `warning`（审计永不阻止启动）。`broker_audit.persist_key = false` 可退回旧的「每 boot 一把」临时行为；生产能力应显式 `broker_audit.private_key` 固定密钥。公钥经 `GET /api/v1/audit/pubkey` 暴露，离线校验方**只需公钥**、无需私钥。
 

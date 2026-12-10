@@ -434,20 +434,48 @@ drain_once(St) ->
                     Sorted = lists:keysort(1, Rows),
                     Seq = maps:get(seq, St),
                     Prev = maps:get(prev, St),
-                    {LastSeq, LastHash} = append_all(Sorted, Seq, Prev),
-                    {ok, St#{seq => LastSeq, prev => LastHash}}
+                    {LastSeq, LastHash, WriteResult} = append_all(Sorted, Seq, Prev),
+                    log_write_error(WriteResult, maps:get(write_error, St, ok)),
+                    {ok, St#{seq => LastSeq, prev => LastHash,
+                             write_error => WriteResult}}
             end
     end.
 
 %% Fold the buffered events into the file, threading {seq, prev} forward and
-%% returning the cursor after the last line written (or the input cursor when
-%% there was nothing to write).
+%% returning the cursor after the last line *actually written*, plus the write
+%% result. An append failure stops the fold and leaves the cursor at the last hash
+%% on disk (see the error clause) -- the un-written events are dropped.
 append_all([], Seq, Prev) ->
-    {Seq, Prev};
+    {Seq, Prev, ok};
 append_all([{_Key, Event} | Rest], Seq, Prev) ->
     Signed = sign_record(Event, Seq, Prev),
-    _ = append_line(Signed),
-    append_all(Rest, Seq + 1, maps:get(hash, Signed)).
+    case append_line(Signed) of
+        ok ->
+            append_all(Rest, Seq + 1, maps:get(hash, Signed));
+        {error, Reason} ->
+            %% A failed append must NOT advance the {seq, prev} cursor. If it did,
+            %% the next line written (once the disk recovers) would carry a `prev'
+            %% pointing at a hash that never reached disk, and `verify' would report
+            %% `chain_break' for it and every line after it -- a transient
+            %% ENOSPC/EACCES would masquerade as tampering and break the trail until
+            %% a restart. Stopping here keeps the chain contiguous: the next event
+            %% reuses this seq and links to the last hash actually persisted. This
+            %% batch's remaining events are dropped (audit is best-effort under a
+            %% write failure); the caller surfaces it once, not per 50ms drain.
+            {Seq, Prev, {error, Reason}}
+    end.
+
+%% Surface a write failure once, on the ok->{error, _} transition, so a full disk
+%% does not log a warning on every drain. A later success clears it silently.
+log_write_error(ok, _Was) ->
+    ok;
+log_write_error({error, _Reason}, {error, _Previous}) ->
+    ok;                                   %% already reported; stay quiet until it recovers
+log_write_error({error, Reason}, _Was) ->
+    logger:warning("broker_audit: append failed (~p); dropping the un-written events "
+                   "but keeping the chain contiguous. Further failures are "
+                   "suppressed until a write succeeds.", [Reason]),
+    ok.
 
 %% Fill in seq/at/defaults, then hash the canonical record and sign the hash.
 sign_record(Event, Seq, Prev) ->
