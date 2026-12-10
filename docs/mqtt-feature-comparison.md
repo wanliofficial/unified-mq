@@ -134,7 +134,7 @@
 - [x] **P0 吊销实时驱逐活动会话**（2026-11-22 已完成；2026-12-09 驱逐扩展到非 MQTT）：按 principal 吊销身份，broker 立即发 DISCONNECT 驱逐该用户全部活动连接（抑制 Will），并在吊销期内拒绝其重连；支持可选 TTL，默认永久直到显式清除。实现见 `broker_revocation` 注册表 + `broker_security:revoke/2` 门面 + admin `POST /api/v1/revoke`、`DELETE /api/v1/revoke/:principal`；设计见 `docs/superpowers/specs/2026-11-22-mqtt-session-revocation-design.md`。**范围（2026-12-09 更新）**：准入检查自 2026-11-26 起下沉到 `authenticate_conn/1`，覆盖 NATS/AMQP/Kafka/WS/Pulsar/WebRTC；存量会话驱逐自 2026-12-09 起也覆盖这六个协议（各协议按自身关连接语义断开），MQTT-SN 的 DTLS principal 除外。状态为节点本地，粒度仅 principal。
 - [ ] **P1 deny-by-default ACL 默认姿态**：本仓库 ACL 默认 `allow`（legacy）；需明确「新部署默认 deny，无匹配即拒」的推荐配置与文档，避免误配放行。
 - [x] **P1 TLS 1.3 / mTLS 专项**（2026-11-25 已交付）：`mqtt_tls_SUITE` 新增三条真握手证据——`negotiates_tls1_3_by_default`（客户端 pin 1.3，握手成功 + `ssl:connection_information/2` 读回 `{protocol,'tlsv1.3'}`，再跑 CONNACK）、`mtls_with_client_cert_completes_the_handshake`（`verify_peer`+`cacertfile`+`fail_if_no_peer_cert` 下 CA 链证书握手成功）、`mtls_rejects_client_without_cert`（无证书客户端无法承载 MQTT，连接被 fatal `certificate_required` 告警拆链）。源码级变异验证非退化（versions→1.2-only / 强制 verify_none / 丢 cacertfile 三处变异分别令对应例红）。**distribution 的 mTLS 已由 ADR-035 交付**，此条仅覆盖客户端 listener。
-- [x] **P0 防篡改安全事件审计（哈希链 + Ed25519 签名）** —— **✅ 已交付（2026-11-25，S13，`broker_audit`）**：安全事件哈希链 + Ed25519 签名，`emit/1` 旁路化，`verify` 定位首个篡改 `seq`；见 `security.md` §11.2。**边界**：外部 KMS 托管/轮换未实现。
+- [x] **P0 防篡改安全事件审计（哈希链 + Ed25519 签名）** —— **✅ 已交付（2026-11-25，S13，`broker_audit`）**：安全事件哈希链 + Ed25519 签名，`emit/1` 旁路化，`verify` 定位首个篡改 `seq`；见 `security.md` §11.2。**边界**：进程内持久化 + 密钥轮换已交付（2026-12-10），**外部 KMS/HSM 托管未实现**。
 - [ ] **P2 FIPS 变体**：fss 有；本仓库无，记录为低优先。
 
 ### 4.3 规则引擎与数据处理
