@@ -55,6 +55,7 @@ all() ->
      rotation_tolerates_missing_trailing_newline,
      rotation_is_refused_for_a_configured_key,
      rotation_is_refused_when_not_persisted,
+     concurrent_emit_and_drain_lose_no_events,
      admin_pubkey_and_verify_routes].
 
 -define(DIR, "audit_suite").
@@ -591,8 +592,78 @@ rotation_is_refused_when_not_persisted(Config) ->
     ?assertEqual(Pub1, broker_audit:pubkey()),
     ok.
 
-%%%_* 10. Admin surface -----------------------------------------------------
+%%%_* 9d. Concurrent emit / drain --------------------------------------------
 
+%% A drain must never lose an event a concurrent `emit/1' lands while the writer
+%% is mid-drain. The old drain snapshotted the buffer with `ets:tab2list/1' and
+%% then wiped it with `ets:delete_all_objects/1', so an event inserted into that
+%% window was deleted without ever being written -- and without bumping
+%% `dropped/0', so it vanished silently, defeating the tamper-evident guarantee.
+%% This hammers N emitters concurrently with a tight flush loop and asserts every
+%% event reached the file exactly once (count *and* uniqueness) with nothing
+%% dropped. With the per-key-deletion fix `written =:= emitted' holds every run;
+%% with the old `delete_all_objects' it lost 1-2 of 8000 in most runs.
+concurrent_emit_and_drain_lose_no_events(_Config) ->
+    _ = file:delete(audit_path()),
+    %% The key source is irrelevant here -- only that the writer is draining.
+    application:set_env(broker_audit, persist_key, false),
+    stop_writer(),
+    _P = ensure_writer(),
+    %% Several rounds of (concurrent emit + drain), flushing between rounds so the
+    %% buffer never nears ?BUF_MAX: many independent opportunities for an emit to
+    %% land in the drain's tab2list/delete_all_objects window, so a regression is
+    %% caught essentially every run, while the fixed code writes every event.
+    Rounds = 5, N = 8, M = 500,
+    Flag = atomics:new(1, []),
+    atomics:put(Flag, 1, 1),
+    %% The flusher is a separate process on a multi-scheduler node, so it
+    %% maximizes drain cycles without starving the emitters (a tight flush loop
+    %% inside this process would spin on instant `flush/0' replies and keep the
+    %% emitters from ever running).
+    Self = self(),
+    Flusher = spawn(fun() -> flush_loop(Flag) end),
+    MRef = erlang:monitor(process, Flusher),
+    [begin
+         [spawn(fun() ->
+                        [broker_audit:emit(#{type => 'auth.failure', result => error,
+                                              tag => tag(Round, P, I)})
+                         || I <- lists:seq(1, M)],
+                        Self ! {done, {Round, P}}
+                end)
+          || P <- lists:seq(1, N)],
+         [receive {done, {Round, P}} -> ok
+          after 30000 -> ct:fail({emitter_timeout, {Round, P}}) end
+          || P <- lists:seq(1, N)],
+         ok = broker_audit:flush()
+     end
+     || Round <- lists:seq(1, Rounds)],
+    atomics:put(Flag, 1, 0),
+    receive {'DOWN', MRef, process, Flusher, _} -> ok
+    after 30000 -> ct:fail(flusher_timeout) end,
+    ok = broker_audit:flush(),
+    ?assertEqual(0, broker_audit:dropped()),
+    Tags = read_tags(audit_path()),
+    ?assertEqual(Rounds * N * M, length(Tags)),                    % nothing lost
+    ?assertEqual(Rounds * N * M, length(lists:usort(Tags))),       % nothing duplicated
+    ok.
+
+tag(Round, P, I) ->
+    <<"evt-", (integer_to_binary(Round))/binary, "-",
+      (integer_to_binary(P))/binary, "-", (integer_to_binary(I))/binary>>.
+
+%% Flush (the concurrent drain) until the test flips the flag.
+flush_loop(Flag) ->
+    case atomics:get(Flag, 1) of
+        0 -> ok;
+        1 -> _ = broker_audit:flush(), flush_loop(Flag)
+    end.
+
+read_tags(Path) ->
+    {ok, Bin} = file:read_file(Path),
+    Lines = [L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>>],
+    [Tag || L <- Lines, #{<<"tag">> := Tag} <- [json:decode(L)]].
+
+%%%_* 10. Admin surface -----------------------------------------------------
 admin_pubkey_and_verify_routes(_Config) ->
     %% Boot the writer first so the routes read the configured key (a writer left
     %% over from another case would otherwise win until the first emit).

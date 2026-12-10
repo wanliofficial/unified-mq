@@ -277,6 +277,7 @@ MQTT 连接在 CONNECT 时把 `broker_security:tenant_id(Principal)` 写进连�
 - 缓冲满则**丢弃并计数**（`dropped/0`），不反压热路径——撞库/爆破的事件风暴不得拖垮 Broker。
 - 审计失败**不影响启动与业务**：writer 挂了/磁盘满，最多丢事件并计数。
 - `flush/0` 提供同步落盘句柄（优雅关闭、运维、测试用）。
+- **drain 不丢并发事件（2026-12-10）**：writer 排空缓冲时**按快照到的 key 逐条删除**，而非 `ets:delete_all_objects/1` 整表清空——否则在 `tab2list` 快照与清表之间由别进程 `emit/1` 插入的事件会被**静默删除且不计入 `dropped/0`**，即一条安全事件凭空消失（`broker_audit_SUITE:concurrent_emit_and_drain_lose_no_events` 钉住：N 个并发 emitter + 独立 flusher 多轮，断言写入条数与去重后条数都等于发出条数、`dropped/0` 为 0）。
 
 **密钥**：32 字节 Ed25519 seed 的 base64，来自 `broker_audit.private_key`（env）或 `broker_audit.private_key_file`。**未配置时默认持久化**：首次 boot 生成 seed 并写入 `broker_audit.key_file`（默认 `<data_dir>/audit.key`，权限 0600），此后重启复用同一把，**链跨重启仍可验**；写文件失败则降级为临时密钥并 `warning`（审计永不阻止启动）。`broker_audit.persist_key = false` 可退回旧的「每 boot 一把」临时行为；生产能力应显式 `broker_audit.private_key` 固定密钥。公钥经 `GET /api/v1/audit/pubkey` 暴露，离线校验方**只需公钥**、无需私钥。
 

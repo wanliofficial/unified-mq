@@ -337,7 +337,14 @@ drain_once(St) ->
             case Rows of
                 [] -> {ok, St};
                 _ ->
-                    _ = try ets:delete_all_objects(?TAB) catch error:badarg -> ok end,
+                    %% Remove exactly the rows we snapshotted, by key. A blanket
+                    %% `ets:delete_all_objects/1' would also wipe any event a
+                    %% concurrent `emit/1' inserts between the `tab2list' above
+                    %% and this call -- silently losing a security event (and
+                    %% without bumping `dropped/0'). Keys are unique, so per-key
+                    %% deletion is exact and the racer survives to the next drain.
+                    _ = try [ets:delete(?TAB, Key) || {Key, _} <- Rows]
+                        catch error:badarg -> ok end,
                     Sorted = lists:keysort(1, Rows),
                     Seq = maps:get(seq, St),
                     Prev = maps:get(prev, St),
