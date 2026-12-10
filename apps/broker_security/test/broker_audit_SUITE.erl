@@ -52,6 +52,7 @@ all() ->
      persisted_key_survives_restart,
      persist_key_disabled_stays_ephemeral,
      rotation_keeps_old_entries_verifiable,
+     rotation_tolerates_missing_trailing_newline,
      rotation_is_refused_for_a_configured_key,
      rotation_is_refused_when_not_persisted,
      admin_pubkey_and_verify_routes].
@@ -515,6 +516,54 @@ rotation_keeps_old_entries_verifiable(Config) ->
     ?assertEqual(Pub2, broker_audit:pubkey()),
     #{ok := true, entries := 4, legacy := 0} = broker_audit:verify(),
     ok.
+
+%% A managed key file whose last line lacks a trailing newline (an operator
+%% edited it, a tool wrote it, or a crash left it partial) must not corrupt the
+%% next rotation: appending must first re-establish the line boundary. With the
+%% old `[append]' write, `seedA' + `seedB\n' would fuse into one undecodable
+%% line, silently dropping the rotated *active* signing key on the next boot --
+%% exactly the restart-verifiability gap #5 exists to guarantee.
+rotation_tolerates_missing_trailing_newline(Config) ->
+    Dir = ?config(dir, Config),
+    KeyFile = filename:join(Dir, "rotate_no_nl.key"),
+    _ = file:delete(KeyFile),
+    Seed1 = <<1:256>>,
+    Seed2 = <<2:256>>,
+    B1 = base64:encode(Seed1),
+    B2 = base64:encode(Seed2),
+    %% Two valid seeds, no trailing newline after the second.
+    ok = file:write_file(KeyFile, <<B1/binary, "\n", B2/binary>>),
+    application:unset_env(broker_audit, private_key),
+    application:set_env(broker_audit, persist_key, true),
+    application:set_env(broker_audit, key_file, "rotate_no_nl.key"),
+    stop_writer(),
+    _P = ensure_writer(),
+    P1 = b64_pub(Seed1),
+    P2 = b64_pub(Seed2),
+    ?assertEqual([P1, P2], broker_audit:pubkeys()),
+    ?assertEqual(P2, broker_audit:pubkey()),
+    {ok, P3} = broker_audit:rotate_key(),
+    ?assertEqual([P1, P2, P3], broker_audit:pubkeys()),
+    %% The store now holds three *distinct* newline-terminated seed lines; the
+    %% first two are byte-identical to what we wrote, and the file ends in a
+    %% newline so the next append stays clean.
+    {ok, KB} = file:read_file(KeyFile),
+    ?assertEqual($\n, binary:last(KB)),
+    Lines = [L || L <- binary:split(KB, <<"\n">>, [global]), L =/= <<>>],
+    ?assertEqual(3, length(Lines)),
+    ?assertEqual([B1, B2], lists:sublist(Lines, 2)),
+    [?assertEqual(32, byte_size(base64:decode(L))) || L <- Lines],
+    %% The rotated key survives a restart -- the whole point of persistence.
+    stop_writer(),
+    _P2 = ensure_writer(),
+    ?assertEqual([P1, P2, P3], broker_audit:pubkeys()),
+    ?assertEqual(P3, broker_audit:pubkey()),
+    ok.
+
+%% The Ed25519 public key (base64) derived from a raw 32-byte seed.
+b64_pub(Seed) ->
+    {Pub, _Priv} = crypto:generate_key(eddsa, ed25519, Seed),
+    base64:encode(Pub).
 
 %% A key pinned by config is owned by config: rotation is refused rather than
 %% silently diverging from what the next boot would load.

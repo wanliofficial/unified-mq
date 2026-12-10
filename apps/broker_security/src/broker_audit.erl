@@ -605,15 +605,20 @@ write_seed_file(File, Seed) ->
         _:_ -> {error, write_failed}
     end.
 
-%% Append a seed line (rotation), preserving the retained keys. Best-effort
-%% chmod; a write failure is returned so rotation can abort instead of switching
-%% to a key it could not persist.
+%% Append a seed line (rotation), preserving the retained keys. A prior line may
+%% lack a trailing newline (edited by hand, written by a tool, or left partial by
+%% a crash); re-establish the boundary first so the new seed is not fused onto
+%% the old one (`seedA' + `seedB' would become one undecodable line, silently
+%% dropping both keys on the next boot). Best-effort chmod; a write failure is
+%% returned so rotation can abort instead of switching to a key it could not
+%% persist.
 append_seed_file(File, Seed) ->
     try
         _ = filelib:ensure_dir(File),
+        Sep = separator(File),
         case file:open(File, [append, raw, binary]) of
             {ok, Fd} ->
-                Result = file:write(Fd, <<(base64:encode(Seed))/binary, $\n>>),
+                Result = file:write(Fd, <<Sep/binary, (base64:encode(Seed))/binary, $\n>>),
                 _ = file:close(Fd),
                 _ = file:change_mode(File, 8#600),
                 Result;
@@ -622,6 +627,19 @@ append_seed_file(File, Seed) ->
         end
     catch
         _:_ -> {error, write_failed}
+    end.
+
+%% `<<>>' when the store is absent/empty or already newline-terminated (the
+%% normal case), else `<<"\n">>' so the appended seed starts its own line.
+separator(File) ->
+    case file:read_file(File) of
+        {ok, Bin} when byte_size(Bin) > 0 ->
+            case binary:last(Bin) of
+                $\n -> <<>>;
+                _ -> <<"\n">>
+            end;
+        _ ->
+            <<>>
     end.
 
 configured_seed() ->
