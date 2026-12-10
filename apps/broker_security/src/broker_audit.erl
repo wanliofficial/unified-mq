@@ -92,6 +92,9 @@
 -export([init/0, reset/0, start_link/0]).
 -export([emit/1, verify/0, verify/1, verify/2, pubkey/0, pubkeys/0,
          rotate_key/0, dropped/0, path/0, flush/0]).
+%% Anchored verification + the pure signer, used to prove the anchor holds.
+-export([verify_anchored/0, verify_anchored/1, anchored_keys/0,
+         signed_line/2, data_dir/0]).
 %% gen_server callbacks (dispatched only at runtime).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
@@ -215,6 +218,90 @@ normalize_pubs(undefined) -> undefined;
 normalize_pubs(Pub) when is_binary(Pub) -> [Pub];
 normalize_pubs(Pubs) when is_list(Pubs) -> Pubs.
 
+%% @doc The storage data directory. The single trusted root for verification:
+%% whoever can write `<data_dir>/*.key' also owns the live process and can sign
+%% anything, so a key materialised there is trusted by construction.
+-spec data_dir() -> file:filename_all().
+data_dir() ->
+    application:get_env(broker_storage, data_dir, "data").
+
+%% @doc The trusted key set for verifying *this* node's live trail file: the live
+%% retained keys plus every `*.key' seed file found under the data directory, so
+%% a key materialised to disk but not loaded (a key from a prior boot, or the
+%% current one after a `reset/0' test hook) is still honoured. This closes the
+%% swap the other way around -- a forged trail signed by a key the node never had
+%% cannot verify, because that key is not here. Returns `[Key | Live]'; `[]' only
+%% when neither disk nor live keys exist (the anchored verifier then reports
+%% nothing-verified rather than accepting).
+-spec anchored_keys() -> [binary()].
+anchored_keys() ->
+    case on_disk_keys() of
+        [] -> pubkeys();
+        OnDisk -> OnDisk ++ pubkeys()
+    end.
+
+%% The public key (base64, what `verify/2' checks against) for every decodable
+%% seed across each `<data_dir>/*.key' file. Seeds are converted the same way
+%% `keys_from_seeds/2' does at boot, so a key materialised on disk -- even one the
+%% live process never loaded -- is trusted and its signed lines verify. Oldest
+%% line first; absent/unreadable files contribute nothing.
+on_disk_keys() ->
+    Dir = data_dir(),
+    Seeds = lists:flatmap(
+              fun(File) -> read_seed_list(filename:join(Dir, File)) end,
+              key_files(Dir)),
+    [base64:encode(Pub) || Seed <- Seeds,
+                           {Pub, _Priv} <-
+                               [crypto:generate_key(eddsa, ed25519, Seed)]].
+
+%% `data_dir/0' is an env string in practice, so `file:list_dir/1' hands back
+%% string names; but the same code must work when the dir is a binary, so accept
+%% either extension shape. (Comparing only to a binary here silently matched
+%% nothing and made anchored verification ignore the on-disk store entirely.)
+key_files(Dir) ->
+    case file:list_dir(Dir) of
+        {ok, Names} -> lists:sort([N || N <- Names, is_key_file(N)]);
+        {error, _} -> []
+    end.
+
+is_key_file(Name) ->
+    filename:extension(Name) =:= ".key" orelse
+        filename:extension(Name) =:= <<".key">>.
+
+%% @doc Verify this node's live trail file against the *anchored* (trusted) key
+%% set -- the authoritative in-band integrity verdict. Use this, not `verify/0',
+%% as the node's own integrity check: it will not accept a trail signed only by
+%% a key the node never held (see `anchored_keys/0').
+-spec verify_anchored() -> map().
+verify_anchored() ->
+    verify_anchored(path()).
+
+%% @doc Verify a specific audit file against the anchored (trusted) key set. The
+%% file need not be this node's own trail -- an operator verifying a backup copy
+%% still checks signatures against keys trusted for *this* node's data directory,
+%% not against a key embedded in the copy itself.
+-spec verify_anchored(file:filename_all()) -> map().
+verify_anchored(Path) ->
+    case anchored_keys() of
+        [] ->
+            %% No trusted key at all (module not started / nothing on disk): report
+            %% it rather than silently accepting a signature-less "ok".
+            #{ok => false, reason => no_trusted_key};
+        Keys ->
+            verify(Path, Keys)
+    end.
+
+%% @doc Build one signed JSON audit line from a map of fields (the caller supplies
+%% `seq'/`prev' plus the record fields; `hash'/`sig' are computed here) signed
+%% with the given raw 32-byte private key. A pure helper for an offline signer or
+%% a test that forges a trail line to prove the anchored verifier rejects a key
+%% it does not trust.
+-spec signed_line(map(), binary()) -> binary().
+signed_line(Fields, Priv) when is_binary(Priv) ->
+    Hash = record_hash(Fields),
+    Sig = bin_to_hex(crypto:sign(eddsa, none, hex_to_bin(Hash), [Priv, ed25519])),
+    iolist_to_binary(json:encode(wire(Fields#{hash => Hash, sig => Sig}))).
+
 %% Every retained public key, or `pubkey()` (which may be `undefined`) when the
 %% module carries no key set at all.
 all_pubkeys() ->
@@ -266,8 +353,7 @@ dropped() ->
 %% @doc The audit file path.
 -spec path() -> file:filename_all().
 path() ->
-    DataDir = application:get_env(broker_storage, data_dir, "data"),
-    filename:join(DataDir, application:get_env(broker_audit, file, ?DEFAULT_FILE)).
+    filename:join(data_dir(), application:get_env(broker_audit, file, ?DEFAULT_FILE)).
 
 %% @doc Synchronously drain the buffer to disk and return. The periodic writer
 %% already drains every ?DRAIN_MS; this is the explicit handle for a graceful

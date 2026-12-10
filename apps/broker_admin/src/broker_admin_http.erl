@@ -89,9 +89,13 @@ route(get, <<"/api/v1/audit/pubkey">>, _H, _B) ->
     json(200, #{pubkey => broker_audit:pubkey()});
 route(get, <<"/api/v1/audit/verify">>, _H, _B) ->
     %% Walk the whole chain: check every prev-link, every hash and every
-    %% signature. 200 with `ok => true' when intact; 409 with `ok => false' and
-    %% the first `tampered_at' seq + `reason' when anything is off.
-    case broker_audit:verify() of
+    %% signature against the *anchored* (trusted) key set -- the live retained
+    %% keys plus every `*.key' under the data directory. Anchoring, not the bare
+    %% in-memory `verify/0', is what stops a swapped live trail file signed by a
+    %% key the node never held from passing (see `broker_audit:anchored_keys/0').
+    %% 200 with `ok => true' when intact; 409 with `ok => false' and the first
+    %% `tampered_at' seq + `reason'; `no_trusted_key' (409) when nothing is trusted.
+    case broker_audit:verify_anchored() of
         #{ok := true} = Ok -> json(200, Ok);
         #{ok := false} = Bad -> json(409, Bad)
     end;

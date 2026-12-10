@@ -56,7 +56,8 @@ all() ->
      rotation_is_refused_for_a_configured_key,
      rotation_is_refused_when_not_persisted,
      concurrent_emit_and_drain_lose_no_events,
-     admin_pubkey_and_verify_routes].
+     admin_pubkey_and_verify_routes,
+     anchored_verify_rejects_a_forged_trail].
 
 -define(DIR, "audit_suite").
 %% A fixed 32-byte seed so signatures are reproducible within a testcase; the
@@ -703,6 +704,94 @@ admin_pubkey_and_verify_routes(_Config) ->
     {405, _, _} = broker_admin_http:handle(
                     get, <<"/api/v1/audit/rotate">>, #{}, <<>>),
     ok.
+
+%%%_* 11. Anchored verification ----------------------------------------------
+
+%% `verify/0' checks a trail against the node's *in-memory* retained keys, and
+%% when the module carries no key (never started / reset) it deliberately skips
+%% the signature check -- so it can report a forged trail "intact". The admin
+%% verify route must not be fooled by that: `verify_anchored/0' derives the
+%% trusted key set from the durable `<data_dir>/*.key' store and always checks a
+%% signature (or reports `no_trusted_key'). This case proves the anchor is real:
+%%   1. a line signed by a key the node never held is genuinely well-signed
+%%      (it verifies when that key is supplied explicitly), so any rejection
+%%      below is about *trust*, not a malformed line;
+%%   2. with a trusted key on disk, anchored verification rejects it --
+%%      `bad_signature' -- while the bare `verify/0' (no live key) vacuously
+%%      accepts it, the exact false-"ok" the route used to return;
+%%   3. materialising the attacker's seed under the data dir flips anchored
+%%      verification to accept, so the anchor really is data-dir trust;
+%%   4. the route, wired to the anchored verifier, answers 409 for the forged
+%%      live trail instead of the old 200.
+anchored_verify_rejects_a_forged_trail(Config) ->
+    Dir = ?config(dir, Config),
+    ForgedPath = filename:join(Dir, "forged.log"),
+    %% Attacker key: a fixed 32-byte seed the node never generates or persists.
+    Seed = <<9:256>>,
+    {Pub, Priv} = crypto:generate_key(eddsa, ed25519, Seed),
+    PubB64 = base64:encode(Pub),
+    Forged = broker_audit:signed_line(
+               #{<<"seq">> => 1, <<"at">> => 1, <<"type">> => <<"forged">>,
+                 <<"result">> => <<"deny">>, <<"prev">> => <<"genesis">>}, Priv),
+    ok = file:write_file(ForgedPath, [Forged, $\n]),
+    %% (1) The line is well-formed: with the attacker's key supplied explicitly it
+    %% verifies. A rejection below therefore means "untrusted key", not "bad line".
+    #{ok := true, entries := 1, legacy := 0} =
+        broker_audit:verify(ForgedPath, [PubB64]),
+    %% (2) A trusted key exists on disk (a node key the attacker does not hold).
+    %% Give it a fixed name so the case is independent of any leftover `*.key'
+    %% files another case may have written under the shared data dir.
+    TrustedSeed = <<7:256>>,
+    {_TPub, _TPriv} = crypto:generate_key(eddsa, ed25519, TrustedSeed),
+    TrustedKey = filename:join(Dir, "trusted_test.key"),
+    ok = file:write_file(TrustedKey, [base64:encode(TrustedSeed), $\n]),
+    %% (3) Anchored verification trusts only the disk store, so it rejects the
+    %% attacker-signed line at seq 1.
+    #{ok := false, tampered_at := 1, reason := bad_signature} =
+        broker_audit:verify_anchored(ForgedPath),
+    %% (4) The decisive hole: with no live key loaded, the bare `verify/0' skips
+    %% the signature check entirely and calls the forged trail intact -- the false
+    %% "ok" the route must never return. Anchored verification still rejects it.
+    without_live_key(fun() ->
+        #{ok := true, entries := 1} = broker_audit:verify(ForgedPath),
+        #{ok := false, reason := bad_signature} =
+            broker_audit:verify_anchored(ForgedPath)
+    end),
+    %% (5) Materialise the attacker's seed under the trusted data dir: now it is
+    %% anchored key material and anchored verification accepts the forged line.
+    ExtraKey = filename:join(Dir, "extra.key"),
+    ok = file:write_file(ExtraKey, [base64:encode(Seed), $\n]),
+    try
+        #{ok := true, entries := 1} = broker_audit:verify_anchored(ForgedPath)
+    after
+        _ = file:delete(ExtraKey)
+    end,
+    %% (6) The route is wired to the anchored verifier: a forged live trail under
+    %% a no-live-key node answers 409 (old `verify/0' would have returned 200).
+    ok = file:write_file(audit_path(), [Forged, $\n]),
+    without_live_key(fun() ->
+        {409, _, BadBody} = broker_admin_http:handle(
+                              get, <<"/api/v1/audit/verify">>, #{}, <<>>),
+        #{<<"ok">> := false, <<"reason">> := <<"bad_signature">>} =
+            json:decode(iolist_to_binary(BadBody))
+    end),
+    _ = file:delete(audit_path()),
+    _ = file:delete(TrustedKey),
+    ok.
+
+%% Run `Fun' with the module's in-memory key state cleared, simulating "writer
+%% never started in this VM", then restore it. `persistent_term' is node-global and
+%% survives process death, so this is the only way to reach the no-key path in a
+%% suite whose boot already loaded a configured key.
+without_live_key(Fun) ->
+    Key = {broker_audit, state},
+    case persistent_term:get(Key, undefined) of
+        undefined ->
+            Fun();
+        Saved ->
+            persistent_term:erase(Key),
+            try Fun() after persistent_term:put(Key, Saved) end
+    end.
 
 
 replace_at(List, Idx, New) ->

@@ -639,7 +639,7 @@ Authorization: Bearer <token>
 | DELETE | `/api/v1/revoke/:principal` | 解除吊销，允许该 principal 重连 |
 | GET | `/api/v1/audit/pubkey` | 当前审计签名公钥（base64）；离线校验只需它 |
 | GET | `/api/v1/audit/pubkeys` | 全部保留审计公钥（旧→新）；跨轮换的离线校验需全集 |
-| GET | `/api/v1/audit/verify` | 逐行验哈希链 + 签名：完好 200，篡改 409（`tampered_at` + `reason`） |
+| GET | `/api/v1/audit/verify` | 逐行验哈希链 + 签名，**锚定到 `<data_dir>/*.key` 键库**（无可信键时 409 `no_trusted_key`）：完好 200，篡改/不可信 409（`tampered_at` + `reason`） |
 | POST | `/api/v1/audit/rotate` | 轮换审计签名密钥（仅托管键库可轮换；配置固定键/临时键返回 409） |
 
 `/readyz` 检查的 app：`broker_storage`、`broker_router`、`broker_queue`、`broker_subscription`、`broker_event`、`broker_security`。`broker_metrics` 与 `broker_admin` 故意不在其中：指标/管理面故障不应把 broker 摘出负载均衡。**判定口径是「已 started」而非「已 loaded」**：一个崩溃但未 unload 的 app 不会被算成就绪（S12-A 修复）。
@@ -782,7 +782,7 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
 - `mnesia/`、`ra/`：S4 控制面（Mnesia 表 + Metadata Raft）；
 - `config-audit.log`：脱敏配置审计；
 - `audit.log`：安全事件防篡改审计（哈希链 + Ed25519 签名，见 `docs/security.md` §11.2）；
-- `audit.key`：审计签名密钥库（base64 的 32B Ed25519 seed，**每行一把、旧→新，末行为当前签名键**，权限 0600）。**未配置 `broker_audit.private_key`/`private_key_file` 时，首次 boot 自动生成并持久化到此处**（`broker_audit.key_file` 可改路径），重启复用同一把、链跨重启可验；执行 `POST /api/v1/audit/rotate` 会**追加**一行新 seed 并切换签名键，旧行保留供验历史。**必须整体与 `audit.log` 一起备份**——丢失它会让该节点既有链无法再用本机当前公钥验签（只能改用历史公钥或重新固定密钥）；`GET /api/v1/audit/pubkey`（当前键）、`GET /api/v1/audit/pubkeys`（全集）、`GET /api/v1/audit/verify` 是配套的离线验证入口。
+- `audit.key`：审计签名密钥库（base64 的 32B Ed25519 seed，**每行一把、旧→新，末行为当前签名键**，权限 0600）。**未配置 `broker_audit.private_key`/`private_key_file` 时，首次 boot 自动生成并持久化到此处**（`broker_audit.key_file` 可改路径），重启复用同一把、链跨重启可验；执行 `POST /api/v1/audit/rotate` 会**追加**一行新 seed 并切换签名键，旧行保留供验历史。**必须整体与 `audit.log` 一起备份**——丢失它会让该节点既有链无法再用本机当前公钥验签（只能改用历史公钥或重新固定密钥）；`GET /api/v1/audit/pubkey`（当前键）、`GET /api/v1/audit/pubkeys`（全集）、`GET /api/v1/audit/verify` 是配套的**锚定**验证入口（以本机 `<data_dir>/*.key` 为可信根，不凭进程内键的「无键即放行」）。
 
 热备份对 WAL 是安全的：正在追加的段按原样复制，恢复时走 `wal_recovery` 的撕裂尾规则；会话与 retain 文件用 temp+rename，读者只会看到完整旧文件或完整新文件。**`mnesia/` 与 `ra/` 是活的控制面状态，没有撕裂尾规则**；要求控制面逐字节一致时，先静止写入或停节点再备份。需要逐字节一致的业务数据同样应先静止写入。
 
