@@ -119,6 +119,10 @@ route(post, <<"/api/v1/audit/rotate">>, _H, _B) ->
     end;
 route(get, <<"/api/v1/version">>, _H, _B) ->
     json(200, broker_version:info());
+route(get, <<"/api/v1/sbom">>, _H, _B) ->
+    %% CycloneDX 1.5 SBOM of the running release (gap #8). Enumeration only --
+    %% no hashes, licenses or transitive C deps (see broker_sbom's module doc).
+    json(200, broker_sbom:bom());
 route(get, <<"/api/v1/backups">>, _H, _B) ->
     json(200, #{backups => broker_backup:list()});
 route(post, <<"/api/v1/backup">>, _H, _B) ->
@@ -168,6 +172,8 @@ route(_Method, <<"/metrics">>, _H, _B) ->
 route(_Method, <<"/api/v1/cluster/members">>, _H, _B) ->
     json(405, #{error => method_not_allowed});
 route(_Method, <<"/api/v1/revoke">>, _H, _B) ->
+    json(405, #{error => method_not_allowed});
+route(_Method, <<"/api/v1/sbom">>, _H, _B) ->
     json(405, #{error => method_not_allowed});
 route(_Method, <<"/api/v1/audit/pubkey">>, _H, _B) ->
     json(405, #{error => method_not_allowed});

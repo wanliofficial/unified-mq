@@ -930,6 +930,7 @@ broker_subscription_worker ──┘                              ├→ broker_
 | 跨节点/复制通道 TLS | S7 之后 | `broker_cluster` 的 ra 复制链路 | Metadata Raft 语义与 Fencing 不变 |
 | Schema Registry 内容校验 | S7 之后 | `broker_event` 校验链新增校验器 | 五档策略与冻结的指标键不变 |
 | 审计日志外部 KMS/HSM 托管 | S7 之后 | `broker_audit` 的密钥来源 | 哈希链/签名/`verify` 契约与脱敏快照不变；哈希链 + Ed25519 签名（2026-11-25）与**进程内持久化 + 密钥轮换（2026-12-10，见 `docs/security.md` §11.2）均已实现**，本条仅剩**外部 KMS/HSM 托管** |
+| 软件物料清单（SBOM，CycloneDX 1.5） | S7 之后 | `broker_admin` 新增 `broker_sbom`，`GET /api/v1/sbom` 暴露清单 | 运行时/协议/审计契约不变；本交付为**纯枚举**（组件名+版本+purl，**无 hashes/许可证/传递 C·NIF 依赖**），SLSA/VEX 等仍属缺口 #8 |
 | 每条规则可配置的「未知扩展属性拒绝」 | S7 之后 | `broker_event` 策略链 | 五档策略与冻结的指标键不变 |
 | 去重/隔离钩子推广到其余协议 | S7 之后 | WS/NATS/AMQP/Kafka/Pulsar 发布路径与 `mqtt_sn_conn` 补 `broker_event:duplicate/1` / `quarantine/2` | 五档策略与 MQTT 现有行为不变；见 `docs/cloudevents-mapping.md` |
 | OTel 等可观测性导出层（~~metrics~~ **metrics 侧已交付 2026-12-09，ADR-050**；剩 trace/log） | S7 之后 | 在 `broker_metrics:snapshot/0` 之上加导出层 —— metrics 侧已用 `broker_metrics_otlp`（OTLP/HTTP JSON，默认关闭）落地；trace/log 侧待做 | 计数点与冻结的键集合不变；`broker_event_trace` 的校验与门控不变，不因导出层而改动 |

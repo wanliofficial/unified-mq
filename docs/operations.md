@@ -630,6 +630,7 @@ Authorization: Bearer <token>
 | POST | `/api/v1/undrain` | 恢复接收新连接 |
 | GET | `/api/v1/config` | 脱敏配置快照 + SHA-256 |
 | GET | `/api/v1/version` | release/OTP/数据格式/配置版本 |
+| GET | `/api/v1/sbom` | CycloneDX 1.5 SBOM：本节点实际加载的组件名+版本（无 hashes/许可证/传递依赖） |
 | GET | `/api/v1/backups` | 备份清单（名称、字节、mtime） |
 | POST | `/api/v1/backup` | 创建一次热备份 |
 | POST | `/api/v1/tls/reload` | 清 `ssl` PEM 缓存，轮换证书 |
@@ -641,6 +642,8 @@ Authorization: Bearer <token>
 | POST | `/api/v1/audit/rotate` | 轮换审计签名密钥（仅托管键库可轮换；配置固定键/临时键返回 409） |
 
 `/readyz` 检查的 app：`broker_storage`、`broker_router`、`broker_queue`、`broker_subscription`、`broker_event`、`broker_security`。`broker_metrics` 与 `broker_admin` 故意不在其中：指标/管理面故障不应把 broker 摘出负载均衡。**判定口径是「已 started」而非「已 loaded」**：一个崩溃但未 unload 的 app 不会被算成就绪（S12-A 修复）。
+
+**SBOM**：`curl -s http://127.0.0.1:8090/api/v1/sbom > sbom.cdx.json` 即得本节点的 CycloneDX 1.5 物料清单，可直接喂给依赖扫描器。它只**枚举**实际加载的组件名与版本（`broker_*` + `ranch`/`ra`/`quicer` + OTP），**不**含 hashes、许可证或传递性 C/NIF 依赖；需要这些必须由构建产物流水线另行生成（仍属缺口 #8）。
 
 #### 可选：OTLP/HTTP 指标推送（`broker_metrics.otlp`，ADR-050）
 
