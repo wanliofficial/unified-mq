@@ -57,7 +57,24 @@
 %% module falls back to an ephemeral key with a warning -- audit must never stop
 %% the broker from booting. The public half is exposed as `pubkey/0', served by
 %% the admin API at `GET /api/v1/audit/pubkey', so an offline verifier needs only
-%% the public key.
+%% the public key (or, after a rotation, the full retained set at `pubkeys/0' /
+%% `GET /api/v1/audit/pubkeys').
+%%
+%% == Key rotation ==
+%%
+%% An integrated operator can call `rotate_key/0' (admin
+%% `POST /api/v1/audit/rotate') to sign *new* entries with a fresh key while the
+%% whole existing chain stays verifiable. The managed key store
+%% (`broker_audit.key_file') is a newline-separated list of base64 seeds,
+%% oldest-to-newest, the last line the active signing key; rotation appends a
+%% seed and switches the active key, and `verify/0,1' then checks each line
+%% against every retained key. The on-disk *record* format is unchanged -- a line
+%% still carries a single `sig', and verification simply tries the known keys
+%% until one matches -- so no verifier needs a per-line key id. Rotation is
+%% refused when the key is pinned via `broker_audit.private_key' /
+%% `private_key_file' (config owns it) or when persistence is off (nothing
+%% durable to rotate). Retained keys are never dropped: discarding one would
+%% strand the history it signed.
 %%
 %% == Boundary: tail truncation ==
 %%
@@ -73,7 +90,8 @@
 
 %% Hot-path emit + the query/verify surface.
 -export([init/0, reset/0, start_link/0]).
--export([emit/1, verify/0, verify/1, verify/2, pubkey/0, dropped/0, path/0, flush/0]).
+-export([emit/1, verify/0, verify/1, verify/2, pubkey/0, pubkeys/0,
+         rotate_key/0, dropped/0, path/0, flush/0]).
 %% gen_server callbacks (dispatched only at runtime).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
@@ -153,25 +171,29 @@ emit(_Other) ->
     ok.
 
 %% @doc Verify the trail at the configured path, checking every signature
-%% against *this node's* public key.
+%% against every retained key (`pubkeys/0'). Before any rotation there is a
+%% single key; after one, older lines verify under an older retained key.
 -spec verify() -> map().
 verify() ->
-    verify(path(), pubkey()).
+    verify(path(), all_pubkeys()).
 
-%% @doc Verify a specific audit file against this node's public key.
+%% @doc Verify a specific audit file against this node's retained keys.
 -spec verify(file:filename_all()) -> map().
 verify(Path) ->
-    verify(Path, pubkey()).
+    verify(Path, all_pubkeys()).
 
-%% @doc Verify a specific audit file against an explicit base64 public key.
-%% Passing a key is how an offline verifier checks a copied log without trusting
-%% (or even running) the node that wrote it. Returns
-%% `#{ok => true, entries => N, legacy => L}` or
+%% @doc Verify a specific audit file against an explicit base64 public key (a
+%% single key) or a list of them (e.g. every key returned by
+%% `GET /api/v1/audit/pubkeys` after a rotation). Passing keys is how an offline
+%% verifier checks a copied log without trusting -- or even running -- the node
+%% that wrote it; a line's signature is accepted if it verifies under any of the
+%% supplied keys. Returns `#{ok => true, entries => N, legacy => L}` or
 %% `#{ok => false, tampered_at => Seq, reason => Reason}`.
-%% `legacy' counts pre-chain lines (present before this module existed) that are
+%% `legacy` counts pre-chain lines (present before this module existed) that are
 %% skipped rather than failed.
--spec verify(file:filename_all(), binary() | undefined) -> map().
-verify(Path, Pub) ->
+-spec verify(file:filename_all(), binary() | [binary()] | undefined) -> map().
+verify(Path, PubOrPubs) ->
+    Pubs = normalize_pubs(PubOrPubs),
     case file:read_file(Path) of
         {error, enoent} ->
             #{ok => true, entries => 0, legacy => 0};
@@ -180,20 +202,59 @@ verify(Path, Pub) ->
         {ok, Bin} ->
             Lines = [L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>>],
             try
-                verify_lines(Lines, undefined, Pub, 0, 0)
+                verify_lines(Lines, undefined, Pubs, 0, 0)
             catch
                 throw:{tampered, Seq, Reason} ->
                     #{ok => false, tampered_at => Seq, reason => Reason}
             end
     end.
 
-%% @doc The node's auditor public key, base64. `undefined' if the module has no
-%% key (not started). Used by the offline verifier and the admin endpoint.
+%% `undefined` preserves the "no key, skip the signature check" path (module not
+%% started); a lone binary is a one-key list; a list is used as-is.
+normalize_pubs(undefined) -> undefined;
+normalize_pubs(Pub) when is_binary(Pub) -> [Pub];
+normalize_pubs(Pubs) when is_list(Pubs) -> Pubs.
+
+%% Every retained public key, or `pubkey()` (which may be `undefined`) when the
+%% module carries no key set at all.
+all_pubkeys() ->
+    case pubkeys() of
+        [] -> pubkey();
+        Pubs -> Pubs
+    end.
+
+%% @doc The node's auditor public key, base64. `undefined` if the module has no
+%% key (not started). This is the *active* signing key; after a rotation, older
+%% lines are still verifiable and their keys are at `pubkeys/0`.
 -spec pubkey() -> binary() | undefined.
 pubkey() ->
     case persistent_term:get(?PT, undefined) of
         #{pubkey := Pub} -> Pub;
         _ -> undefined
+    end.
+
+%% @doc Every retained auditor public key, base64, oldest-to-newest (the last is
+%% the active one). An offline verifier that copies a trail spanning a rotation
+%% needs all of them; `[pubkey()]` before any rotation, `[]` if not started.
+-spec pubkeys() -> [binary()].
+pubkeys() ->
+    case persistent_term:get(?PT, undefined) of
+        #{pubkeys := Pubs} -> Pubs;
+        #{pubkey := Pub} -> [Pub];
+        _ -> []
+    end.
+
+%% @doc Rotate the auditor key: sign new entries with a fresh key while keeping
+%% every existing line verifiable under the retained keys. Only available when
+%% the key is in the managed store (persisted), not when it is pinned by config
+%% or when persistence is off. Flushes buffered events under the current key
+%% before switching, so the rotation boundary is exact. Returns the new active
+%% public key (base64) or `{error, Reason}`.
+-spec rotate_key() -> {ok, binary()} | {error, term()}.
+rotate_key() ->
+    try gen_server:call(?MODULE, rotate_key, 15000)
+    catch exit:{noproc, _} -> {error, not_running};
+          exit:{normal, _} -> {error, not_running}
     end.
 
 %% @doc How many events were dropped because the buffer was full (since boot).
@@ -222,15 +283,18 @@ flush() ->
 %%%_* gen_server ------------------------------------------------------------
 
 init([]) ->
-    {Priv, Pub, Source} = load_key(),
+    {Priv, Pub, Pubs, Source} = load_key(),
     persistent_term:put(?PT, #{priv => Priv, pubkey => base64:encode(Pub),
-                               source => Source}),
+                               pubkeys => Pubs, source => Source}),
     {Seq, Prev} = chain_state(),
     _ = erlang:send_after(?DRAIN_MS, self(), drain),
     {ok, #{seq => Seq, prev => Prev}}.
 
 handle_call(flush, _From, St) ->
     {Reply, St1} = drain_once(St),
+    {reply, Reply, St1};
+handle_call(rotate_key, _From, St) ->
+    {Reply, St1} = do_rotate_key(St),
     {reply, Reply, St1};
 handle_call(reset_chain, _From, _St) ->
     %% Test hook: drop any in-memory cursor and re-read it from the configured
@@ -366,9 +430,9 @@ last_chain_line([Line | Rest]) ->
 
 %%%_* Verification ----------------------------------------------------------
 
-verify_lines([], _Prev, _Pub, Entries, Legacy) ->
+verify_lines([], _Prev, _Pubs, Entries, Legacy) ->
     #{ok => true, entries => Entries, legacy => Legacy};
-verify_lines([Line | Rest], Prev, Pub, Entries, Legacy) ->
+verify_lines([Line | Rest], Prev, Pubs, Entries, Legacy) ->
     try json:decode(Line) of
         #{<<"seq">> := Seq, <<"hash">> := Hash, <<"sig">> := Sig} = Decoded
           when is_integer(Seq), is_binary(Hash), is_binary(Sig) ->
@@ -383,19 +447,19 @@ verify_lines([Line | Rest], Prev, Pub, Entries, Legacy) ->
                 false -> throw({tampered, Seq, hash_mismatch});
                 true -> ok
             end,
-            case Pub =:= undefined orelse verify_sig(Hash, Sig, Pub) of
+            case Pubs =:= undefined orelse verify_sig_any(Hash, Sig, Pubs) of
                 false -> throw({tampered, Seq, bad_signature});
                 true -> ok
             end,
-            verify_lines(Rest, Hash, Pub, Entries + 1, Legacy);
+            verify_lines(Rest, Hash, Pubs, Entries + 1, Legacy);
         _ ->
             %% A line without seq/hash/sig is a legacy (pre-chain) record: skip
             %% it and count it, do not fail -- the operator may have upgraded a
             %% node whose audit log predates this module.
-            verify_lines(Rest, Prev, Pub, Entries, Legacy + 1)
+            verify_lines(Rest, Prev, Pubs, Entries, Legacy + 1)
     catch
         throw:{tampered, _, _} = T -> throw(T);
-        _:_ -> verify_lines(Rest, Prev, Pub, Entries, Legacy + 1)
+        _:_ -> verify_lines(Rest, Prev, Pubs, Entries, Legacy + 1)
     end.
 
 %% Recompute a line's hash from its decoded fields (drop hash/sig), exactly as
@@ -413,7 +477,7 @@ load_key() ->
     case configured_seed() of
         {ok, Seed} ->
             {Pub, Priv} = crypto:generate_key(eddsa, ed25519, Seed),
-            {Priv, Pub, configured};
+            {Priv, Pub, [base64:encode(Pub)], configured};
         undefined ->
             load_or_create_persisted_key()
     end.
@@ -422,21 +486,26 @@ load_key() ->
 %% trail still verifies. This closes the old defect where an ephemeral key made
 %% every restarted chain unverifiable. Every failure degrades to an ephemeral key
 %% rather than failing boot (audit must never take the broker down), but
-%% persistence is the default.
+%% persistence is the default. After a rotation the store holds several seeds;
+%% the last is the active signing key and all are retained for verification.
 load_or_create_persisted_key() ->
     case persist_key_enabled() of
         true ->
             KeyFile = key_path(),
-            case read_seed_file(KeyFile) of
-                {ok, Seed} ->
-                    {Pub, Priv} = crypto:generate_key(eddsa, ed25519, Seed),
-                    {Priv, Pub, persisted};
-                undefined ->
-                    generate_and_persist_key(KeyFile)
+            case read_seed_list(KeyFile) of
+                [] -> generate_and_persist_key(KeyFile);
+                Seeds -> keys_from_seeds(Seeds, persisted)
             end;
         false ->
             ephemeral_key("key persistence is disabled")
     end.
+
+%% Reconstruct the active key (the last seed) plus every retained public key.
+keys_from_seeds(Seeds, Source) ->
+    Pairs = [{Seed, crypto:generate_key(eddsa, ed25519, Seed)} || Seed <- Seeds],
+    Pubs = [base64:encode(Pub) || {_Seed, {Pub, _Priv}} <- Pairs],
+    {_LastSeed, {Pub, Priv}} = lists:last(Pairs),
+    {Priv, Pub, Pubs, Source}.
 
 generate_and_persist_key(KeyFile) ->
     {Pub, Priv} = crypto:generate_key(eddsa, ed25519),
@@ -445,19 +514,19 @@ generate_and_persist_key(KeyFile) ->
             logger:notice("broker_audit: generated and persisted an Ed25519 key "
                           "at ~ts; the trail verifies across restarts. Pin "
                           "broker_audit.private_key to control the key.", [KeyFile]),
-            {Priv, Pub, persisted};
+            {Priv, Pub, [base64:encode(Pub)], persisted};
         {error, Reason} ->
             logger:warning("broker_audit: could not persist the generated key at "
                            "~ts (~p); using an ephemeral key, the trail will not "
                            "verify across restarts.", [KeyFile, Reason]),
-            {Priv, Pub, ephemeral}
+            {Priv, Pub, [base64:encode(Pub)], ephemeral}
     end.
 
 ephemeral_key(Why) ->
     {Pub, Priv} = crypto:generate_key(eddsa, ed25519),
     logger:warning("broker_audit: ~ts; generated an ephemeral Ed25519 key, the "
                    "trail will not verify across restarts.", [Why]),
-    {Priv, Pub, ephemeral}.
+    {Priv, Pub, [base64:encode(Pub)], ephemeral}.
 
 persist_key_enabled() ->
     application:get_env(broker_audit, persist_key, true) =:= true.
@@ -466,8 +535,61 @@ key_path() ->
     DataDir = application:get_env(broker_storage, data_dir, "data"),
     filename:join(DataDir, application:get_env(broker_audit, key_file, "audit.key")).
 
-%% Persist the seed with owner-only permissions. `file:change_mode/2' is
-%% best-effort; a write failure is returned so the caller can fall back to an
+%% Rotate the active key: append a fresh seed to the managed store, then flip the
+%% in-memory active key. Only a `persisted' store is rotatable -- a configured key
+%% is owned by config, and an ephemeral one has nowhere durable to record a new
+%% key. A write failure aborts the rotation (the active key is unchanged), so we
+%% never sign with a key we could not persist.
+do_rotate_key(St) ->
+    case persistent_term:get(?PT, undefined) of
+        #{source := persisted} = Old ->
+            %% Flush buffered events under the current key first, so the rotation
+            %% boundary is exact: everything before it is signed by the old key.
+            {_Reply, St1} = drain_once(St),
+            KeyFile = key_path(),
+            {NewPub, NewPriv} = crypto:generate_key(eddsa, ed25519),
+            case append_seed_file(KeyFile, NewPriv) of
+                ok ->
+                    Pubs = maps:get(pubkeys, Old, [maps:get(pubkey, Old)]),
+                    NewPubB = base64:encode(NewPub),
+                    persistent_term:put(?PT, Old#{priv => NewPriv,
+                                                  pubkey => NewPubB,
+                                                  pubkeys => Pubs ++ [NewPubB]}),
+                    logger:notice("broker_audit: rotated the auditor key; new "
+                                  "entries are signed with ~ts, history stays "
+                                  "verifiable under the retained keys.", [NewPubB]),
+                    {{ok, NewPubB}, St1};
+                {error, Reason} ->
+                    logger:warning("broker_audit: key rotation failed to persist at "
+                                   "~ts (~p); active key unchanged.", [KeyFile, Reason]),
+                    {{error, {persist_failed, Reason}}, St1}
+            end;
+        #{source := Source} ->
+            {{error, {not_rotatable, Source}}, St};
+        _ ->
+            {{error, not_running}, St}
+    end.
+
+%% Read every valid 32-byte seed from the managed store (one base64 per line,
+%% oldest-to-newest). Blank or undecodable lines are skipped; an absent file or
+%% one with no valid seed yields `[]`, which the caller treats as "create".
+read_seed_list(File) ->
+    case file:read_file(File) of
+        {ok, Bin} ->
+            Lines = [L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>>],
+            lists:filtermap(
+              fun(Line) ->
+                  case decode_seed(string:trim(Line)) of
+                      {ok, Seed} -> {true, Seed};
+                      undefined -> false
+                  end
+              end, Lines);
+        {error, _} ->
+            []
+    end.
+
+%% Persist a single seed, overwriting the file (first-boot creation). Owner-only
+%% permissions; a write failure is returned so the caller can fall back to an
 %% ephemeral key instead of failing boot.
 write_seed_file(File, Seed) ->
     try
@@ -476,6 +598,25 @@ write_seed_file(File, Seed) ->
             ok ->
                 _ = file:change_mode(File, 8#600),
                 ok;
+            {error, Reason} ->
+                {error, Reason}
+        end
+    catch
+        _:_ -> {error, write_failed}
+    end.
+
+%% Append a seed line (rotation), preserving the retained keys. Best-effort
+%% chmod; a write failure is returned so rotation can abort instead of switching
+%% to a key it could not persist.
+append_seed_file(File, Seed) ->
+    try
+        _ = filelib:ensure_dir(File),
+        case file:open(File, [append, raw, binary]) of
+            {ok, Fd} ->
+                Result = file:write(Fd, <<(base64:encode(Seed))/binary, $\n>>),
+                _ = file:close(Fd),
+                _ = file:change_mode(File, 8#600),
+                Result;
             {error, Reason} ->
                 {error, Reason}
         end
@@ -530,6 +671,13 @@ verify_sig(Hash, SigHex, PubB64) ->
     catch _:_ ->
         false
     end.
+
+%% A line verifies if its signature matches *any* retained key -- so a trail that
+%% spans a rotation is still accepted. An empty key list can verify nothing.
+verify_sig_any(_Hash, _SigHex, []) ->
+    false;
+verify_sig_any(Hash, SigHex, Pubs) ->
+    lists:any(fun(Pub) -> verify_sig(Hash, SigHex, Pub) end, Pubs).
 
 bin_to_hex(Bin) -> binary:encode_hex(Bin, lowercase).
 hex_to_bin(Hex) -> binary:decode_hex(Hex).

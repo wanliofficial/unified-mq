@@ -95,6 +95,28 @@ route(get, <<"/api/v1/audit/verify">>, _H, _B) ->
         #{ok := true} = Ok -> json(200, Ok);
         #{ok := false} = Bad -> json(409, Bad)
     end;
+route(get, <<"/api/v1/audit/pubkeys">>, _H, _B) ->
+    %% Every retained auditor key (base64, oldest-to-newest). A trail that spans
+    %% a rotation needs all of them for offline verification.
+    json(200, #{pubkeys => broker_audit:pubkeys()});
+route(post, <<"/api/v1/audit/rotate">>, _H, _B) ->
+    %% Rotate the auditor key: new entries are signed with a fresh key while the
+    %% existing chain stays verifiable under the retained keys. Refused (409)
+    %% when the key is pinned by config or persistence is off; other failures
+    %% are 500.
+    case broker_audit:rotate_key() of
+        {ok, Pub} ->
+            audit_admin('audit.rotate', #{result => ok}),
+            json(200, #{rotated => true, pubkey => Pub});
+        {error, {not_rotatable, _} = Reason} ->
+            audit_admin('audit.rotate', #{result => error,
+                                          reason => to_bin(io_lib:format("~p", [Reason]))}),
+            json(409, #{error => to_bin(io_lib:format("~p", [Reason]))});
+        {error, Reason} ->
+            audit_admin('audit.rotate', #{result => error,
+                                          reason => to_bin(io_lib:format("~p", [Reason]))}),
+            json(500, #{error => to_bin(io_lib:format("~p", [Reason]))})
+    end;
 route(get, <<"/api/v1/version">>, _H, _B) ->
     json(200, broker_version:info());
 route(get, <<"/api/v1/backups">>, _H, _B) ->
@@ -150,6 +172,10 @@ route(_Method, <<"/api/v1/revoke">>, _H, _B) ->
 route(_Method, <<"/api/v1/audit/pubkey">>, _H, _B) ->
     json(405, #{error => method_not_allowed});
 route(_Method, <<"/api/v1/audit/verify">>, _H, _B) ->
+    json(405, #{error => method_not_allowed});
+route(_Method, <<"/api/v1/audit/pubkeys">>, _H, _B) ->
+    json(405, #{error => method_not_allowed});
+route(_Method, <<"/api/v1/audit/rotate">>, _H, _B) ->
     json(405, #{error => method_not_allowed});
 route(_Method, _Path, _H, _B) ->
     json(404, #{error => not_found}).

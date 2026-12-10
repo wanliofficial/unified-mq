@@ -280,9 +280,11 @@ MQTT 连接在 CONNECT 时把 `broker_security:tenant_id(Principal)` 写进连�
 
 **密钥**：32 字节 Ed25519 seed 的 base64，来自 `broker_audit.private_key`（env）或 `broker_audit.private_key_file`。**未配置时默认持久化**：首次 boot 生成 seed 并写入 `broker_audit.key_file`（默认 `<data_dir>/audit.key`，权限 0600），此后重启复用同一把，**链跨重启仍可验**；写文件失败则降级为临时密钥并 `warning`（审计永不阻止启动）。`broker_audit.persist_key = false` 可退回旧的「每 boot 一把」临时行为；生产能力应显式 `broker_audit.private_key` 固定密钥。公钥经 `GET /api/v1/audit/pubkey` 暴露，离线校验方**只需公钥**、无需私钥。
 
+**密钥轮换（2026-12-10）**：`POST /api/v1/audit/rotate` 生成新钥并把新 seed 追加到 `key_file`（**每行一把，旧→新，末行为当前签名键**），新条目即用新钥签；`verify` 逐行对**所有保留公钥**尝试验签，因此**轮换前写入的整条历史链在新钥下仍可验**（旧钥永不丢弃）。**on-disk 记录格式不变**——一行仍只有一枚 `sig`，验证只是用已知公钥集合逐一尝试，无需逐行记 key id。轮换**仅对托管键库可用**：`private_key`/`private_key_file` 显式固定的键（由配置拥有）或 `persist_key=false` 的临时键（无处持久化）一律返回 `{error, {not_rotatable, Source}}`。保留的全集经 `GET /api/v1/audit/pubkeys` 暴露，供离线验证方核对跨轮换的整条链。
+
 **校验**：`broker_audit:verify/0,1,2` 逐行验 `prev` 链 + `hash` + `sig`，返回 `#{ok => true, entries => N, legacy => L}` 或 `#{ok => false, tampered_at => Seq, reason => chain_break | hash_mismatch | bad_signature}`。`GET /api/v1/audit/verify` 走同一实现（完好 200，篡改 409）。**legacy 容忍**：无 `seq/hash/sig` 的旧行计入 `legacy`、不判失败。
 
-**边界照实说**：默认密钥已自动持久化到 `<data_dir>/audit.key`（0600），使链跨重启可验；仍**未实现**的是**密钥轮换**（新钥签新条目、旧钥在窗口内仍验历史）与 **HSM/外部 KMS**（见 §12.3）。审计**只记安全事件**，每条成功消息的 publish/subscribe 属流量审计，不入链。**尾截断**（删掉文件末尾 N 行）无法只靠哈希链发现——删尾留下的是仍自洽的更短链，堵住它需要外部锚（把尾部哈希另存、送 append-only 汇或可信时间戳），同样归入未实现项；`verify` 返回的 `entries` 可让监控对异常下降告警，是当前诚实的缓解。
+**边界照实说**：默认密钥已自动持久化到 `<data_dir>/audit.key`（0600），使链跨重启可验；**密钥轮换亦已交付**（见上「密钥轮换」）。仍**未实现**的是 **HSM/外部 KMS**（见 §12.3）——进程内键库与轮换不替代外部托管。审计**只记安全事件**，每条成功消息的 publish/subscribe 属流量审计，不入链。**尾截断**（删掉文件末尾 N 行）无法只靠哈希链发现——删尾留下的是仍自洽的更短链，堵住它需要外部锚（把尾部哈希另存、送 append-only 汇或可信时间戳），同样归入未实现项；`verify` 返回的 `entries` 可让监控对异常下降告警，是当前诚实的缓解。
 
 ---
 
@@ -294,7 +296,7 @@ MQTT 连接在 CONNECT 时把 `broker_security:tenant_id(Principal)` 写进连�
 
 1. ~~跨节点/复制通道的 TLS。~~ **已实现（2026-11-20，ADR-035）**：`broker_cluster.dist_tls` + OTP `-proto_dist inet_tls` + mTLS，默认关闭。**边界照实说**：CA 信任是双向准入闸门；**拨出方向按 SAN 绑定对端身份（证书 SAN 必须写对），拨入方向不校验客户端 SAN**；开关是全组重启，不能灰度混跑；证书轮换需重启。见 `docs/operations.md` §5.5。
 2. Schema Registry 内容校验。
-3. 审计日志的**外部 KMS 托管与轮换**。~~审计日志的哈希链 + Ed25519 签名与防篡改~~ **已实现（2026-11-25，S13，`broker_audit`）**：安全事件走哈希链 + 非对称签名（见 §11.2），`verify` 可定位到首个被篡改的 `seq`，公钥经 `/api/v1/audit/pubkey` 暴露供离线校验。**边界照实说**：默认私钥已**自动持久化**到 `<data_dir>/audit.key`（0600，2026-12-10），使链跨重启可验；显式配置仍走 `broker_audit.private_key`/`private_key_file`。**密钥轮换与 HSM/外部 KMS 仍属本条未实现项**（进程内持久化不替代外部托管）。
+3. 审计日志的**外部 KMS 托管与轮换**。~~审计日志的哈希链 + Ed25519 签名与防篡改~~ **已实现（2026-11-25，S13，`broker_audit`）**：安全事件走哈希链 + 非对称签名（见 §11.2），`verify` 可定位到首个被篡改的 `seq`，公钥经 `/api/v1/audit/pubkey` 暴露供离线校验。**边界照实说**：默认私钥已**自动持久化**到 `<data_dir>/audit.key`（0600，2026-12-10），使链跨重启可验；**密钥轮换亦已交付**（2026-12-10，`POST /api/v1/audit/rotate`，见 §11.2）；显式配置仍走 `broker_audit.private_key`/`private_key_file`。**HSM/外部 KMS 仍属本条未实现项**（进程内键库与轮换不替代外部托管）。
 4. 每条规则可配置的「未知扩展属性拒绝」策略。
 5. `broker_event:duplicate/1` / `quarantine/2` 仅接在 MQTT 发布路径，其余五协议与 S8-C 的 MQTT-SN 都未接（见 `docs/cloudevents-mapping.md` 的「接线范围」注）。**（2026-11-26 部分结案）隔离 `quarantine/2` 已接线到全部发布路径**：MQTT 的 `handle_publish1` 拒绝分支照旧调 `quarantine/2`，其余协议经共享入口 `broker_event:apply_policy/1`（拒绝时写隔离副本）一并落地——`apply_policy/2` 仍是纯校验 seam。去重 `duplicate/1` 仍只接 MQTT，因推广它需为各协议「重复但已 ack」定义 ack 形状（WS 的 `puback.offsets`、MQTT-SN 的 QoS1/2 握手），属产品决策。见 `docs/cloudevents-mapping.md` §5。
 6. ~~可观测性导出层（OTel 等；`broker_metrics:snapshot/0` 之上）。~~ **已交付（2026-12-09，ADR-050）**：`broker_metrics` 之上新增可选的 OTLP/HTTP 指标推送（`broker_metrics_otlp`），默认关闭；驱动 `snapshot/0` 的冻结键集，不新增指标键。**边界**：节点本地、进程内、CUMULATIVE 时间性；不做 trace/log 导出（`broker_event_trace` 仍是 W3C 上下文传播，不是 span 发射器），不做 protobuf 传输（用 OTLP/HTTP 的 JSON 编码，保持 ADR-016「无外部依赖」）。

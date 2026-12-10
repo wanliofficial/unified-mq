@@ -51,6 +51,9 @@ all() ->
      restart_continues_the_chain,
      persisted_key_survives_restart,
      persist_key_disabled_stays_ephemeral,
+     rotation_keeps_old_entries_verifiable,
+     rotation_is_refused_for_a_configured_key,
+     rotation_is_refused_when_not_persisted,
      admin_pubkey_and_verify_routes].
 
 -define(DIR, "audit_suite").
@@ -470,9 +473,81 @@ persist_key_disabled_stays_ephemeral(Config) ->
     #{ok := false, tampered_at := 1, reason := bad_signature} = broker_audit:verify(),
     ok.
 
+%%%_* 9c. Key rotation -------------------------------------------------------
+
+%% Rotating signs new entries with a fresh key while every line written before
+%% the rotation still verifies under the retained old key. The on-disk *record*
+%% format is unchanged; only the managed key store grows a seed.
+rotation_keeps_old_entries_verifiable(Config) ->
+    Dir = ?config(dir, Config),
+    KeyFile = filename:join(Dir, "rotate_test.key"),
+    _ = file:delete(KeyFile),
+    application:unset_env(broker_audit, private_key),
+    application:set_env(broker_audit, persist_key, true),
+    application:set_env(broker_audit, key_file, "rotate_test.key"),
+    stop_writer(),
+    _P = ensure_writer(),
+    Pub1 = broker_audit:pubkey(),
+    ?assertEqual([Pub1], broker_audit:pubkeys()),
+    emit_n(2),
+    {ok, Pub2} = broker_audit:rotate_key(),
+    ?assertNotEqual(Pub1, Pub2),
+    ?assertEqual(Pub2, broker_audit:pubkey()),
+    ?assertEqual([Pub1, Pub2], broker_audit:pubkeys()),
+    emit_n(2),
+    %% The whole 4-line trail verifies: lines 1-2 under Pub1, 3-4 under Pub2.
+    #{ok := true, entries := 4, legacy := 0} = broker_audit:verify(),
+    %% The managed store now holds two seeds (oldest-to-newest).
+    {ok, KB} = file:read_file(KeyFile),
+    Lines = [L || L <- binary:split(KB, <<"\n">>, [global]), L =/= <<>>],
+    ?assertEqual(2, length(Lines)),
+    [?assertEqual(32, byte_size(base64:decode(string:trim(L)))) || L <- Lines],
+    %% Verifying the whole file against *only* the new key must fail at the first
+    %% (old-key) line -- proving the rotation actually changed the signing key.
+    #{ok := false, tampered_at := 1, reason := bad_signature} =
+        broker_audit:verify(audit_path(), Pub2),
+    %% ...and against old+new it passes (the offline-verifier path).
+    #{ok := true, entries := 4} = broker_audit:verify(audit_path(), [Pub1, Pub2]),
+    %% A restart reloads both keys, keeps Pub2 active, and the trail still holds.
+    stop_writer(),
+    _P2 = ensure_writer(),
+    ?assertEqual([Pub1, Pub2], broker_audit:pubkeys()),
+    ?assertEqual(Pub2, broker_audit:pubkey()),
+    #{ok := true, entries := 4, legacy := 0} = broker_audit:verify(),
+    ok.
+
+%% A key pinned by config is owned by config: rotation is refused rather than
+%% silently diverging from what the next boot would load.
+rotation_is_refused_for_a_configured_key(_Config) ->
+    %% init_per_testcase pins private_key, so the writer boots "configured".
+    _P = ensure_writer(),
+    Pub1 = broker_audit:pubkey(),
+    ?assertEqual({error, {not_rotatable, configured}}, broker_audit:rotate_key()),
+    ?assertEqual(Pub1, broker_audit:pubkey()),
+    ?assertEqual([Pub1], broker_audit:pubkeys()),
+    ok.
+
+%% With persistence off there is nowhere durable to record a new key, so rotation
+%% is refused (an ephemeral rotation would be lost on the next boot).
+rotation_is_refused_when_not_persisted(Config) ->
+    Dir = ?config(dir, Config),
+    _ = file:delete(filename:join(Dir, "rotate_off.key")),
+    application:unset_env(broker_audit, private_key),
+    application:set_env(broker_audit, persist_key, false),
+    application:set_env(broker_audit, key_file, "rotate_off.key"),
+    stop_writer(),
+    _P = ensure_writer(),
+    Pub1 = broker_audit:pubkey(),
+    ?assertEqual({error, {not_rotatable, ephemeral}}, broker_audit:rotate_key()),
+    ?assertEqual(Pub1, broker_audit:pubkey()),
+    ok.
+
 %%%_* 10. Admin surface -----------------------------------------------------
 
 admin_pubkey_and_verify_routes(_Config) ->
+    %% Boot the writer first so the routes read the configured key (a writer left
+    %% over from another case would otherwise win until the first emit).
+    _P = ensure_writer(),
     %% pubkey route returns the configured key. `handle/4' returns
     %% {Status, ContentType, Body}; decode the JSON body.
     {200, _, PubBody} = broker_admin_http:handle(
@@ -497,6 +572,16 @@ admin_pubkey_and_verify_routes(_Config) ->
                            get, <<"/api/v1/audit/verify">>, #{}, <<>>),
     #{<<"ok">> := false, <<"tampered_at">> := 2} =
         json:decode(iolist_to_binary(BadBody)),
+    %% `/pubkeys' mirrors the single configured key; a config-pinned key cannot be
+    %% rotated (409), and `/rotate' only accepts POST (405 otherwise).
+    {200, _, KeysBody} = broker_admin_http:handle(
+                           get, <<"/api/v1/audit/pubkeys">>, #{}, <<>>),
+    #{<<"pubkeys">> := [Pub]} = json:decode(iolist_to_binary(KeysBody)),
+    {409, _, RotBody} = broker_admin_http:handle(
+                          post, <<"/api/v1/audit/rotate">>, #{}, <<>>),
+    #{<<"error">> := _} = json:decode(iolist_to_binary(RotBody)),
+    {405, _, _} = broker_admin_http:handle(
+                    get, <<"/api/v1/audit/rotate">>, #{}, <<>>),
     ok.
 
 
