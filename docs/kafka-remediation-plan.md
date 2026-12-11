@@ -30,7 +30,7 @@
 | K-13 | `isolation.level` / `read_committed` | 不全 | M | K-02/K-05 | D |
 | K-14 | 消费 Lag / ISR / under-replicated 指标 | 不全 | M | — | D |
 | K-15 | 增量 Fetch 会话（`session_id`） | 不全 | M | K-07 | D |
-| K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项/长期 |
+| K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项（已确认） |
 | K-17 | `kafka_group` 单进程串行 → 分片/多协调者 | 不全 | M | — | D |
 
 **建议落地批次**：
@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；**批次 B 进行中——K-05（幂等去重）、K-07（Fetch 长轮询）已落地**，K-06 待 §6 第 4 条（持久化后端）决策；批次 C–D 未开始。四份遗留决策见 §6。
+**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；**批次 B 进行中——K-05（幂等去重）、K-07（Fetch 长轮询）已落地**，K-06 后端已定为复用 `broker_storage`（§6 第 4 条），待实现；批次 C–D 未开始。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -197,10 +197,10 @@
 - **目标**：按需实现增量会话，减少重复分区元数据；依赖 K-07 的延迟路径。
 - **工作量**：M。
 
-### `[ ]` K-16　多副本 / ISR / HW / leader-epoch（超单节点）
+### `[x]` K-16　多副本 / ISR / HW / leader-epoch（超单节点）——**已确认永久不立项**
 - **文档判据**：`kafka_design.md` §3.3、`pegasus` §8。
 - **现状**：单 broker、HW=LSO=logStart=逻辑尾，无 ISR/leader 选举/`leader-epoch-checkpoint`。
-- **判定**：**超出本项目单节点定位**。建议在 §4.8 明确「replication factor 恒为 1，不支持多副本」，不立项；如未来要支持，工作量 XL。
+- **判定（2026-12-11 已确认）**：**超出本项目单节点定位，永久不立项**。已在 `docs/protocol-compatibility.md` §4.8 写死「replication factor 恒为 1，不支持多副本」。如未来要支持，工作量 XL。
 
 ### `[ ]` K-17　`kafka_group` 单进程串行 → 分片
 - **证据**：`kafka_group` 是全局唯一 gen_server，所有租户/组的 Join/Sync/Heartbeat/Commit 串行。
@@ -238,5 +238,8 @@
 1. **压缩依赖策略**：K-01 是只做 gzip（对齐参考、零依赖），还是引入 snappy/lz4/zstd 依赖（对齐 `kafka_design.md` 的推荐）？建议先 gzip，其余以 76 明确拒绝。
    - **已确认（2026-12-11）**：只做 gzip（`zlib` 内置、零新依赖）；snappy/lz4/zstd 一律回 `UNSUPPORTED_COMPRESSION_TYPE(76)`。
 2. **Admin API 范围**：只做只读内省（`ListGroups`/`DescribeGroups`/`DescribeConfigs`），还是连建删主题一起做？
+   - **已确认（2026-12-11）**：**连同建删主题/分区一起做**（`CreateTopics`/`DeleteTopics`/`DeleteRecords`/`CreatePartitions`/`DeleteGroups`/`DescribeConfigs`/`AlterConfigs` 等）。该类接口的真实建删依赖存储层的可建/可删分区，故排期上仍受 **K-08/K-10** 约束（见总表 K-11）。
 3. **K-16 多副本**：确认是否永久不立项；若确认，在 §4.8 写死「replication factor = 1」。
+   - **已确认（2026-12-11）**：**永久不立项**，`docs/protocol-compatibility.md` §4.8 写死「replication factor = 1」。
 4. **offset 持久化后端**：K-06 复用 `broker_storage` 还是独立表？（影响 K-08 的索引设计）
+   - **已确认（2026-12-11）**：**复用 `broker_storage`**，按 `__consumer_offsets` 式把位移提交写成专用分区里的记录，启动重放重建内存索引；与 K-08 的索引设计对齐（见 K-06「落地口径」）。
