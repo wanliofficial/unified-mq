@@ -70,6 +70,11 @@ all() ->
      same_group_name_scopes_committed_offsets_by_tenant].
 
 init_per_testcase(_Case, Config) ->
+    %% This suite starts the coordinator directly, without `broker_storage',
+    %% so durable offset commits are opted out (K-06's persisted path is
+    %% covered by `kafka_conn_SUITE').
+    _ = application:load(broker_proto_kafka),
+    ok = application:set_env(broker_proto_kafka, offset_persistence, false),
     {ok, Pid} = kafka_group:start_link(),
     unlink(Pid),
     [{group_pid, Pid} | Config].

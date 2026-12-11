@@ -4,7 +4,9 @@
 %% FindCoordinator points every group at this broker, JoinGroup performs a
 %% barrier-based rebalance, SyncGroup distributes the leader's assignment,
 %% Heartbeat keeps members alive, LeaveGroup removes them, and
-%% OffsetCommit/OffsetFetch store committed offsets in memory.
+%% OffsetCommit/OffsetFetch store committed offsets durably: every commit is
+%% appended to a private `__consumer_offsets'-style log (see
+%% `kafka_offset_store') and replayed at boot, so a restart keeps them.
 %%
 %% How a rebalance runs here:
 %%   * every JoinGroup starts a new generation and marks the other known
@@ -18,8 +20,8 @@
 %%     group until its session expires.
 %%
 %% Deliberate v1 limits (documented in `docs/protocol-compatibility.md' §4.8):
-%%   * a single coordinator (this node), no `__consumer_offsets' topic;
-%%   * committed offsets are in-memory and reset on restart;
+%%   * a single coordinator (this node);
+%%   * committed offsets are durable, but the log is append-only (uncompacted);
 %%   * session timeouts are swept every second; the group protocol is
 %%     `consumer' only.
 -module(kafka_group).
@@ -44,6 +46,7 @@
 -define(INCONSISTENT_GROUP_PROTOCOL, 23).
 -define(REBALANCE_IN_PROGRESS, 27).
 -define(MEMBER_ID_REQUIRED, 79).
+-define(UNKNOWN_SERVER_ERROR, -1).
 
 %%%_* API ----------------------------------------------------------------
 
@@ -89,7 +92,17 @@ fetch_offsets(Tenant, Group, Topics) ->
 
 init([]) ->
     erlang:send_after(?SWEEP_MS, self(), sweep),
-    {ok, #{groups => #{}, offsets => #{}}}.
+    case kafka_offset_store:open() of
+        {ok, Store} ->
+            {ok, #{groups => #{}, offsets => kafka_offset_store:replay(Store),
+                    store => Store}};
+        disabled ->
+            {ok, #{groups => #{}, offsets => #{}, store => disabled}};
+        {error, Reason} ->
+            %% Refuse to boot on a broken offset log: falling back to memory
+            %% would acknowledge commits that the next restart forgets.
+            {stop, {offset_store_open_failed, Reason}}
+    end.
 
 handle_call({join, _Group, <<>>, _InstanceId, _ProtocolType, _Protocols, _Sess,
              _Rebal, _Pid}, _From, State) ->
@@ -116,12 +129,24 @@ handle_call({close_member, Group, MemberId}, _From, State) ->
 handle_call({commit, Group, Generation, MemberId, Offsets}, _From, State) ->
     case commit_error(Group, Generation, MemberId, State) of
         ok ->
-            Persisted = maps:get(offsets, State),
-            New = lists:foldl(
-                    fun({Topic, Partition, Offset, Meta}, Acc) ->
-                            Acc#{{Group, Topic, Partition} => {Offset, Meta}}
-                    end, Persisted, Offsets),
-            {reply, ok, State#{offsets := New}};
+            Store = maps:get(store, State),
+            Entries = [{Group, Topic, Partition, Offset, Meta}
+                       || {Topic, Partition, Offset, Meta} <- Offsets],
+            case kafka_offset_store:append(Store, Entries) of
+                ok ->
+                    Persisted = maps:get(offsets, State),
+                    New = lists:foldl(
+                            fun({Topic, Partition, Offset, Meta}, Acc) ->
+                                    Acc#{{Group, Topic, Partition} => {Offset, Meta}}
+                            end, Persisted, Offsets),
+                    {reply, ok, State#{offsets := New}};
+                {error, Reason} ->
+                    %% The commit was not durable, so the in-memory map must not
+                    %% move either: an OffsetFetch of a phantom commit would be
+                    %% worse than a retryable error.
+                    logger:error("offset commit append failed: ~p", [Reason]),
+                    {reply, {error, ?UNKNOWN_SERVER_ERROR}, State}
+            end;
         {error, _Code} = Error ->
             {reply, Error, State}
     end;
@@ -169,8 +194,8 @@ handle_info({rebalance_timeout, Group, Generation}, State) ->
 handle_info(_Other, State) ->
     {noreply, State}.
 
-terminate(_Reason, _State) ->
-    ok.
+terminate(_Reason, State) ->
+    kafka_offset_store:close(maps:get(store, State, disabled)).
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.

@@ -62,6 +62,7 @@ all() ->
      immediate_sync_error_discards_previous_generation,
      offset_commit_and_fetch,
      offset_commit_fences_stale_members,
+     committed_offsets_survive_a_coordinator_restart,
      offset_commit_response_uses_the_authorization_that_allowed_the_mutation,
      leave_group_removes_member,
      correlation_id_is_echoed,
@@ -135,6 +136,10 @@ init_per_testcase(Case, Config) ->
     ok = application:set_env(broker_proto_kafka, listeners,
                              [#{port => 0, ref => ?REF,
                                 num_acceptors => 4, max_connections => 128}]),
+    %% K-06: this suite runs the full app (broker_storage first), so offset
+    %% commits go through the durable path. Written every case because
+    %% `kafka_group_SUITE' turns it off for its standalone coordinator.
+    ok = application:set_env(broker_proto_kafka, offset_persistence, true),
     {ok, _} = application:ensure_all_started(broker_storage),
     ok = create_partitions(),
     {ok, _} = application:ensure_all_started(broker_proto_kafka),
@@ -951,6 +956,27 @@ offset_commit_fences_stale_members(Config) ->
     {0, [{Topic, [{0, 0}]}]} =
         commit_offsets(C, Group, Generation, MemberId, [{Topic, Parts}]),
     ?assertEqual({5, [{Topic, 0, 5, <<"committed">>, 0}]},
+                 fetch_offsets(C, Group, [{Topic, [0]}])),
+    ok.
+
+%% K-06: an acknowledged OffsetCommit is durable. The regression is a
+%% coordinator restart: before the fix the map was in-memory only, so the
+%% fetch below answered -1. Only the coordinator is restarted; storage and the
+%% WAL writer stay up, exactly like a supervisor restart in production.
+committed_offsets_survive_a_coordinator_restart(Config) ->
+    C = connect(Config),
+    Group = <<"ct-durable-offsets">>,
+    Topic = <<"ct.durable.offsets">>,
+    #{member_id := MemberId} = join_group(C, Group, <<>>, []),
+    #{error := 0, generation := Generation} =
+        join_group(C, Group, MemberId, []),
+    {0, _} = commit_offsets(C, Group, Generation, MemberId,
+                            [{Topic, [{0, 42, <<"durable">>}]}]),
+    ?assertEqual({42, [{Topic, 0, 42, <<"durable">>, 0}]},
+                 fetch_offsets(C, Group, [{Topic, [0]}])),
+    ok = supervisor:terminate_child(broker_proto_kafka_sup, kafka_group),
+    {ok, _} = supervisor:restart_child(broker_proto_kafka_sup, kafka_group),
+    ?assertEqual({42, [{Topic, 0, 42, <<"durable">>, 0}]},
                  fetch_offsets(C, Group, [{Topic, [0]}])),
     ok.
 

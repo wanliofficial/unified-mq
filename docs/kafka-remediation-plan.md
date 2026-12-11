@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；**批次 B 进行中——K-05（幂等去重）、K-07（Fetch 长轮询）已落地**，K-06 后端已定为复用 `broker_storage`（§6 第 4 条），待实现；批次 C–D 未开始。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询），实现与证伪用例见各项「落地」行；批次 C–D 未开始。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -126,13 +126,14 @@
 - **状态位置**：生产者表在**连接进程**内（`#st.producers`），不在 `broker_storage`：幂等是「同一 TCP 会话内重试」的协议契约，Kafka 的生产者状态也随 leader 变更失效；重连后客户端重新 `InitProducerId`（epoch 重置），旧表无须跨连接。代价见 §4.8 限制（重连后不再去重旧序列）。
 - **回归用例**：`kafka_conn_SUITE:idempotent_produce_deduplicates_a_retry`（重发同批 → 同 offset 且库里仍 2 条；跳号回 45 且不追加；`-1` 批头仍逐条追加）、`producer_epoch_fences_older_batches`（epoch 2 → 1 回 47、epoch 3 从 0 重开）。源码级变异（`idempotent_step` 恒 `append`）让两例分别红在 `{0,0}≠{0,2}` 与 `{47,-1}≠{0,1}`。外部证据：sarama 套件新增 `idempotent_producer`（`Producer.Idempotent=true`，5 条 offset 0..4、无重复），12→13 例全 PASS。
 
-### `[ ]` K-06　消费位移持久化
-- **类型**：不全（§4.8 已声明「offset 内存态」）。
-- **证据**：`kafka_group.erl:87-89` 状态里 `offsets => #{}`；`:113-124` 仅改内存 map；重启即丢。
+### `[x]` K-06　消费位移持久化
+- **类型**：不全（原 §4.8 声明「offset 内存态」）。
+- **证据**：原 `kafka_group.erl` 状态只有 `offsets => #{}`，commit 仅改内存 map；重启即丢。
 - **文档判据**：`pegasus` §7.3（`__consumer_offsets` 持久化）；`kafka_design.md` §3.1（Coordinator 的持久化职责）。
-- **目标**：提交的位移落盘（复用 `broker_storage`/WAL 或独立表），重启后 `OffsetFetch` 仍可读回。
-- **修复方向**：`kafka_group` 的 commit/fetch 走一个持久后端；启动时加载。保持租户隔离键 `{Tenant, Group, Topic, Partition}`。
-- **验收**：新用例——提交 → 重启协调器 → `fetch_offsets` 返回同值；断电模拟（进程重启）不丢。
+- **目标**：提交的位移落盘，重启后 `OffsetFetch` 仍可读回。
+- **落地（2026-12-11，批次 B）**：新增 `kafka_offset_store`，按 §6 决策复用 `broker_storage`：每次 `OffsetCommit` 的每个 `{Tenant,Group,Topic,Partition,Offset,Meta}` 编码成一条 `#broker_message{}`（`payload = term_to_binary({Key, Offset, Meta})`，其中 `Key = {{Tenant,Group},Topic,Partition}`），追加到保留分区 `-1` 的私有 WAL（负 id 不会与 `broker_queue` 的 `0..N-1` 冲突）。`append(..., fsync)` **先落盘再改内存**；append 失败回 `UNKNOWN_SERVER_ERROR(-1)` 且内存 map 不动，避免 `OffsetFetch` 读到幻影提交。启动时 `replay/1` 分页 `read_from/3` 重建 `#{{Tenant,Group},Topic,Partition} => {Offset,Meta}`，后写覆盖先写。目录用 `{broker_storage data_dir}/kafka_offsets/wal/-1`：`wal_gc` 只扫 `{data_dir}/wal/*`，保留策略不会误删位移日志。开关 `broker_proto_kafka.offset_persistence`（默认 `true`；独立启动协调器的 `kafka_group_SUITE` 置 `false`）；打开失败直接 `{stop, ...}`，不静默降级为内存。
+- **回归用例**：`kafka_conn_SUITE:committed_offsets_survive_a_coordinator_restart`——提交 offset `42` / meta `<<"durable">>` 后 `supervisor:terminate_child/restart_child` 只重启 `kafka_group`（存储与 WAL 进程保留），`fetch_offsets` 仍回 `{42, [{Topic, 0, 42, <<"durable">>, 0}]}`。把 `kafka_group` 回退到 `f4fdb40` 后该例红在重启后的 `-1`。
+- **边界**：位移日志只追加、不压实（无快照/compaction），长期高频提交会线性增长，属 K-10；后端配成 `broker_storage_memory` 时仍随节点重启丢失（配置问题，非本项遗漏）。
 - **工作量/依赖**：M / 无。
 
 ### `[x]` K-07　Fetch 长轮询 / 延迟操作
@@ -225,7 +226,7 @@
 
 每个任务合入前须满足（与 `progress.md` 既有增量一致）：
 - 新增/更新的回归用例**能证伪**：先在坏实现上跑红、再在修复后跑绿（非空验证）。
-- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：K-07 合入后为 2914 passed；离线 Paho 外部套件 skip 性质不变）。
+- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：K-06 合入后为 2915 passed；离线 Paho 外部套件 skip 性质不变）。
 - `rebar3 dialyzer` 仅既有告警（当前为 `pulsar_conn.erl:255`），无新增。
 - `rebar3 xref` 无新增 undefined/unreachable；unused-export 维持基线。
 - `rebar3 as prod release` 装配成功。
