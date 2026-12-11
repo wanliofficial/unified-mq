@@ -40,6 +40,12 @@ all() ->
      failed_batch_does_not_append_a_prefix,
      produce_limit_failure_does_not_append_a_prefix,
      list_offsets_earliest_latest,
+     gzip_produce_roundtrip,
+     unsupported_compression_is_refused_with_76,
+     transactional_init_producer_id_is_refused,
+     transactional_produce_is_refused,
+     fetch_out_of_range_is_reported,
+     list_offsets_by_timestamp,
      empty_topic_fetch_is_empty,
      unknown_partition_is_an_error,
      find_coordinator_points_here,
@@ -496,6 +502,105 @@ list_offsets_earliest_latest(Config) ->
     {Earliest, Latest} = list_offsets(C, <<"ct.list">>, 0),
     ?assertEqual(0, Earliest),
     ?assertEqual(3, Latest),
+    ok.
+
+%% K-01: a gzip-compressed Produce batch is decoded and stored, and Fetch
+%% returns the records (uncompressed on the wire, since the adapter re-encodes).
+%% kafka-clients with `compression.type=gzip' sends exactly this shape; before
+%% the fix the produce was refused as CORRUPT_MESSAGE.
+gzip_produce_roundtrip(Config) ->
+    C = connect(Config),
+    Value = binary:copy(<<"gzip-payload-">>, 64),
+    Records = [#{offset => 0, timestamp => 4242, key => <<"k">>,
+                 value => Value, headers => []}],
+    Batch = iolist_to_binary(kafka_codec:encode_record_batch(0, Records, gzip)),
+    ?assertEqual({0, 0}, produce_batch(C, <<"ct.gzip">>, 0, Batch)),
+    {1, [Fetched]} = fetch(C, <<"ct.gzip">>, 0, 0),
+    ?assertEqual(<<"k">>, maps:get(key, Fetched)),
+    ?assertEqual(Value, maps:get(value, Fetched)),
+    ?assertEqual(4242, maps:get(timestamp, Fetched)),
+    ok.
+
+%% K-01: a compression type the adapter does not implement must be refused
+%% with UNSUPPORTED_COMPRESSION_TYPE (76), not CORRUPT_MESSAGE (2): the bytes
+%% are well-formed, only the codec is missing. The batch below is a valid
+%% uncompressed one with its compression bits flipped and the CRC recomputed,
+%% so only the compression check can reject it.
+unsupported_compression_is_refused_with_76(Config) ->
+    C = connect(Config),
+    Records = [#{offset => 0, timestamp => 1, key => undefined,
+                 value => <<"snappy">>, headers => []}],
+    Plain = iolist_to_binary(kafka_codec:encode_record_batch(0, Records)),
+    ?assertEqual({76, -1},
+                 produce_batch(C, <<"ct.snappy">>, 0,
+                               retag_compression(Plain, 2))),
+    %% Nothing was appended: a valid batch on the same topic starts at 0.
+    ?assertEqual({0, 0},
+                 produce_one(C, <<"ct.snappy">>, 0, undefined, <<"ok">>)),
+    ok.
+
+%% K-02: a transactional producer must be told the truth. `transactional_id'
+%% is only meaningful with AddPartitionsToTxn/EndTxn/read_committed, none of
+%% which exist here, so InitProducerId refuses it with INVALID_TXN_STATE (48).
+%% An idempotent producer (null transactional id) still gets a producer id.
+transactional_init_producer_id_is_refused(Config) ->
+    C = connect(Config),
+    {0, ProducerId} = init_producer_id(C, undefined),
+    ?assert(ProducerId >= 0),
+    ?assertEqual({48, -1}, init_producer_id(C, <<"ct-txn">>)),
+    ok.
+
+%% K-02: Produce carrying a transactional id is refused per partition with 48
+%% and appends nothing; the same records without the transactional id succeed.
+transactional_produce_is_refused(Config) ->
+    C = connect(Config),
+    Batch = iolist_to_binary(
+              kafka_codec:encode_record_batch(
+                0, records(0, [<<"txn-value">>]))),
+    ?assertEqual({48, -1},
+                 produce_batch_txn(C, <<"ct.txn">>, 0, <<"ct-txn">>, Batch)),
+    %% No prefix was written.
+    ?assertEqual({0, 0}, produce_batch(C, <<"ct.txn">>, 0, Batch)),
+    {1, [Record]} = fetch(C, <<"ct.txn">>, 0, 0),
+    ?assertEqual(<<"txn-value">>, maps:get(value, Record)),
+    ok.
+
+%% K-03: an offset past the log end is OFFSET_OUT_OF_RANGE (1) so the client
+%% can apply auto.offset.reset; only offset == log end is a legal empty batch.
+%% Before this both cases returned error 0, leaving a consumer that had seeked
+%% past the end spinning forever.
+fetch_out_of_range_is_reported(Config) ->
+    C = connect(Config),
+    ?assertEqual({0, 0}, produce_one(C, <<"ct.range">>, 0, undefined, <<"one">>)),
+    ?assertMatch({0, 1, [#{offset := 0, value := <<"one">>}]},
+                 fetch_raw(C, <<"ct.range">>, 0, 0)),
+    ?assertEqual({0, 1, []}, fetch_raw(C, <<"ct.range">>, 0, 1)),
+    ?assertEqual({1, -1, []}, fetch_raw(C, <<"ct.range">>, 0, 2)),
+    ?assertEqual({1, -1, []}, fetch_raw(C, <<"ct.range">>, 0, -1)),
+    ok.
+
+%% K-04: ListOffsets must implement the real timestamp semantics.
+%%   -3 -> offset of the record with the highest timestamp
+%%   >= 0 -> first record whose timestamp is at or after the value, else -1
+%% Before this every timestamp other than -2 returned the log end.
+list_offsets_by_timestamp(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.time">>,
+    ?assertEqual({0, 0}, produce_one_at(C, Topic, 0, 1000, <<"t1000">>)),
+    ?assertEqual({0, 1}, produce_one_at(C, Topic, 0, 2000, <<"t2000">>)),
+    ?assertEqual({0, 2}, produce_one_at(C, Topic, 0, 3000, <<"t3000">>)),
+    %% An out-of-order append: the newest offset is not the newest timestamp.
+    ?assertEqual({0, 3}, produce_one_at(C, Topic, 0, 1500, <<"t1500">>)),
+    %% -2/-1 keep their meaning: earliest 0, latest = log end.
+    ?assertEqual({0, 4}, list_offsets(C, Topic, 0)),
+    %% -3 is the highest timestamp (B=2), not the log end (B=4).
+    ?assertEqual(2, list_offset_at(C, Topic, 0, -3)),
+    %% First record at or after the timestamp, scanning in offset order.
+    ?assertEqual(1, list_offset_at(C, Topic, 0, 2000)),
+    ?assertEqual(1, list_offset_at(C, Topic, 0, 1600)),
+    ?assertEqual(2, list_offset_at(C, Topic, 0, 2500)),
+    ?assertEqual(2, list_offset_at(C, Topic, 0, 3000)),
+    ?assertEqual(-1, list_offset_at(C, Topic, 0, 3001)),
     ok.
 
 empty_topic_fetch_is_empty(Config) ->
@@ -1334,8 +1439,11 @@ produce_batch(C, Topic, Partition, Batch) ->
     {Error, Base}.
 
 produce_body(Topic, Partition, Batch) ->
+    produce_body(undefined, Topic, Partition, Batch).
+
+produce_body(TransactionalId, Topic, Partition, Batch) ->
     iolist_to_binary(
-      [kafka_codec:nullable_string(undefined),
+      [kafka_codec:nullable_string(TransactionalId),
        kafka_codec:int16(1),                    % acks
        kafka_codec:int32(5000),
        kafka_codec:array(
@@ -1350,12 +1458,54 @@ produce_body(Topic, Partition, Batch) ->
                       end, [{P, Batch}])])
          end, [{Topic, Partition}])]).
 
+produce_one_at(C, Topic, Partition, Timestamp, Value) ->
+    Batch = iolist_to_binary(
+              kafka_codec:encode_record_batch(
+                0, [#{offset => 0, timestamp => Timestamp, key => undefined,
+                      value => Value, headers => []}])),
+    produce_batch(C, Topic, Partition, Batch).
+
+produce_batch_txn(C, Topic, Partition, TransactionalId, Batch) ->
+    Resp = request(C, 0, 8, produce_body(TransactionalId, Topic, Partition, Batch)),
+    {ok, [#{name := Topic, partitions := [#{error := Error,
+                                            base_offset := Base}]}]} =
+        parse_produce(Resp),
+    {Error, Base}.
+
+%% Produce a valid batch with its compression type flipped and the CRC
+%% recomputed: the decoder sees a well-formed batch whose codec is missing.
+retag_compression(Bin, Type) ->
+    <<BaseOffset:64/signed, _BatchLength:32/signed, Rest/binary>> = Bin,
+    <<Epoch:32/signed, 2:8, _OldCrc:32/unsigned, Checked/binary>> = Rest,
+    <<_OldAttributes:16/signed, CheckedTail/binary>> = Checked,
+    NewChecked = <<Type:16/signed, CheckedTail/binary>>,
+    NewCrc = kafka_codec:crc32c(NewChecked),
+    After = <<Epoch:32/signed, 2:8, NewCrc:32/unsigned, NewChecked/binary>>,
+    <<BaseOffset:64/signed, (byte_size(After)):32/signed, After/binary>>.
+
+init_producer_id(C, TransactionalId) ->
+    Body = iolist_to_binary([kafka_codec:nullable_string(TransactionalId),
+                             kafka_codec:int32(60000)]),
+    Resp = request(C, 22, 0, Body),
+    {_Throttle, R1} = kafka_codec:get_int32(Resp),
+    {Error, R2} = kafka_codec:get_int16(R1),
+    {ProducerId, R3} = kafka_codec:get_int64(R2),
+    {_Epoch, _R4} = kafka_codec:get_int16(R3),
+    {Error, ProducerId}.
+
 fetch(C, Topic, Partition, Offset) ->
     Resp = request(C, 1, 11, fetch_body(Topic, Partition, Offset)),
     {ok, [#{partitions := [#{error := Error, high := High,
                              records := Records}]}]} = parse_fetch(Resp),
     ?assertEqual(0, Error),
     {High, Records}.
+
+%% Like fetch/4 but keeps the error code, for the OFFSET_OUT_OF_RANGE case.
+fetch_raw(C, Topic, Partition, Offset) ->
+    Resp = request(C, 1, 11, fetch_body(Topic, Partition, Offset)),
+    {ok, [#{partitions := [#{error := Error, high := High,
+                             records := Records}]}]} = parse_fetch(Resp),
+    {Error, High, Records}.
 
 fetch_body(Topic, Partition, Offset) ->
     iolist_to_binary(
@@ -1384,6 +1534,9 @@ fetch_body(Topic, Partition, Offset) ->
        kafka_codec:string(<<>>)]).                 % rack id
 
 list_offsets_body(Topic, Partition) ->
+    list_offsets_body_at(Topic, Partition, [-2, -1]).
+
+list_offsets_body_at(Topic, Partition, Timestamps) ->
     iolist_to_binary(
       [kafka_codec:int32(-1),
        kafka_codec:int8(0),
@@ -1397,7 +1550,7 @@ list_offsets_body(Topic, Partition) ->
                                 [kafka_codec:int32(Part),
                                  kafka_codec:int32(-1),
                                  kafka_codec:int64(Ts)])
-                      end, [-2, -1])])
+                      end, Timestamps)])
          end, [{Topic, Partition}])]).
 
 parse_metadata_response(Bin) ->
@@ -1422,6 +1575,13 @@ list_offsets(C, Topic, Partition) ->
     {ok, [#{partitions := Parts}]} = parse_list_offsets(Resp),
     [Earliest, Latest] = [O || #{offset := O} <- Parts],
     {Earliest, Latest}.
+
+list_offset_at(C, Topic, Partition, Timestamp) ->
+    Resp = request(C, 2, 5,
+                   list_offsets_body_at(Topic, Partition, [Timestamp])),
+    {ok, [#{partitions := [#{error := 0, offset := Offset}]}]} =
+        parse_list_offsets(Resp),
+    Offset.
 
 join_group(C, Group, MemberId, Protocols) ->
     Resp = request(C, 11, 5, join_group_body(Group, MemberId, Protocols)),

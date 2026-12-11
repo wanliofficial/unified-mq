@@ -49,7 +49,7 @@ var registry = []struct {
 	{"consumer_group_two_members", consumerGroupTwoMembers},
 	{"leave_group_frees_membership", leaveGroupFreesMembership},
 	{"sasl_plain_auth", saslPlainAuth},
-	{"compression_is_refused", compressionIsRefused},
+	{"compression_gzip_accepted_snappy_refused", compressionGzipAcceptedSnappyRefused},
 }
 
 func main() {
@@ -778,8 +778,14 @@ func saslPlainAuth(e env) (string, error) {
 	return "PLAIN accepted for the right password, refused for the wrong one", nil
 }
 
-func compressionIsRefused(e env) (string, error) {
+// compressionGzipAcceptedSnappyRefused pins the 2026-12-11 compression policy:
+// gzip batches are decoded/stored/served back byte-for-byte, while a codec the
+// adapter does not implement (snappy) is refused with a visible error instead
+// of being accepted and stored unreadable. Before this case, any compressed
+// produce was refused (CORRUPT_MESSAGE), which made gzip producers unusable.
+func compressionGzipAcceptedSnappyRefused(e env) (string, error) {
 	cfg := baseConfig()
+	cfg.Producer.Partitioner = sarama.NewManualPartitioner
 	cfg.Producer.Compression = sarama.CompressionGZIP
 	client, err := newClient(e, cfg)
 	if err != nil {
@@ -790,21 +796,47 @@ func compressionIsRefused(e env) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("producer: %w", err)
 	}
-	defer producer.Close()
+	topic := unique("gzip-topic")
+	_, offset, err := send(producer, topic, 0, "gzip-key", "gzip-payload", nil)
+	if err != nil {
+		return "", fmt.Errorf("gzip produce: %w", err)
+	}
+	messages, err := consumeN(client, topic, 0, offset, 1)
+	if err != nil {
+		return "", fmt.Errorf("gzip consume: %w", err)
+	}
+	if got := string(messages[0].Value); got != "gzip-payload" {
+		return "", fmt.Errorf("gzip roundtrip value = %q", got)
+	}
+	producer.Close()
 
-	topic := unique("compressed-topic")
+	snappyCfg := baseConfig()
+	snappyCfg.Producer.Partitioner = sarama.NewManualPartitioner
+	snappyCfg.Producer.Compression = sarama.CompressionSnappy
+	snappyClient, err := newClient(e, snappyCfg)
+	if err != nil {
+		return "", err
+	}
+	defer snappyClient.Close()
+	snappyProducer, err := sarama.NewSyncProducerFromClient(snappyClient)
+	if err != nil {
+		return "", fmt.Errorf("snappy producer: %w", err)
+	}
+	defer snappyProducer.Close()
+
+	snappyTopic := unique("snappy-topic")
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := send(producer, topic, 0, "", "compressed", nil)
+		_, _, err := send(snappyProducer, snappyTopic, 0, "", "snappy", nil)
 		done <- err
 	}()
 	select {
 	case err := <-done:
 		if err == nil {
-			return "", errors.New("compressed produce was accepted")
+			return "", errors.New("snappy produce was accepted")
 		}
-		return fmt.Sprintf("compressed produce refused: %v", err), nil
+		return fmt.Sprintf("gzip accepted (offset %d), snappy refused: %v", offset, err), nil
 	case <-time.After(15 * time.Second):
-		return "", errors.New("compressed produce neither succeeded nor failed in 15s")
+		return "", errors.New("snappy produce neither succeeded nor failed in 15s")
 	}
 }

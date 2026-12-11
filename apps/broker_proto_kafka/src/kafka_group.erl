@@ -41,6 +41,7 @@
 %% Kafka error codes used here.
 -define(UNKNOWN_MEMBER_ID, 25).
 -define(ILLEGAL_GENERATION, 22).
+-define(INCONSISTENT_GROUP_PROTOCOL, 23).
 -define(REBALANCE_IN_PROGRESS, 27).
 -define(MEMBER_ID_REQUIRED, 79).
 
@@ -51,8 +52,10 @@ start_link() ->
 
 %% @doc Join (or re-join) a group. `Protocols' is `[{Name, Metadata}]' as the
 %% client sent them; `Metadata' is opaque to this module. Returns
-%% `{ok, Reply}' with the fields the JoinGroup response needs, or
-%% `{error, Code, NewMemberId}' for the KIP-394 empty-id handshake.
+%% `{ok, Reply}' with the fields the JoinGroup response needs,
+%% `{error, Code, NewMemberId}' for the KIP-394 empty-id handshake, or
+%% `{error, Code}' (e.g. INCONSISTENT_GROUP_PROTOCOL 23 when no assignor is
+%% supported by every member).
 %% The coordinator's internal group key is `{Tenant, Group}'. The same Kafka
 %% group name in two tenants therefore has independent members, generations,
 %% assignments, waiters, rebalance timers and committed offsets (ADR-036).
@@ -236,28 +239,48 @@ begin_rebalance(Grp) ->
 %% re-join in time are dropped (their session is over). Returns
 %% `#{MemberId => {From, Reply}}' plus the new state, so the inline caller can
 %% take its own reply instead of having it sent twice.
+%%
+%% When no assignor is supported by every member the generation still closes,
+%% but every waiter gets INCONSISTENT_GROUP_PROTOCOL and the chosen protocol is
+%% cleared so the next rebalance votes again.
 complete_rebalance(Group, Grp, State) ->
     Waiters = maps:get(join_waiters, Grp),
     Members0 = maps:get(members, Grp),
     Members = maps:filter(fun(_Id, M) -> maps:get(joined, M) end, Members0),
-    Leader = leader(Grp, Members),
-    Protocol = choose_protocol(Grp, Members),
-    Replies =
-        maps:from_list(
-          [{MemberId,
-            {From,
-             case maps:is_key(MemberId, Members) of
-                 true -> {ok, join_reply(MemberId, Leader, Protocol, Grp, Members)};
-                 false -> {error, ?UNKNOWN_MEMBER_ID}
-             end}}
-           || {MemberId, From} <- maps:to_list(Waiters)]),
     Members1 = maps:map(fun(_Id, M) -> M#{joined => true} end, Members),
-    Grp1 = Grp#{join_waiters := #{},
-                members := Members1,
-                leader := Leader,
-                protocol := Protocol,
-                rebalancing := false},
-    {Replies, State#{groups := (maps:get(groups, State))#{Group => Grp1}}}.
+    case choose_protocol(Grp, Members) of
+        {ok, Protocol} ->
+            Leader = leader(Grp, Members),
+            Replies =
+                maps:from_list(
+                  [{MemberId,
+                    {From,
+                     case maps:is_key(MemberId, Members) of
+                         true ->
+                             {ok, join_reply(MemberId, Leader, Protocol, Grp,
+                                             Members)};
+                         false ->
+                             {error, ?UNKNOWN_MEMBER_ID}
+                     end}}
+                   || {MemberId, From} <- maps:to_list(Waiters)]),
+            Grp1 = Grp#{join_waiters := #{},
+                        members := Members1,
+                        leader := Leader,
+                        protocol := Protocol,
+                        rebalancing := false},
+            {Replies, State#{groups := (maps:get(groups, State))#{Group => Grp1}}};
+        error ->
+            Replies =
+                maps:from_list(
+                  [{MemberId,
+                    {From, {error, ?INCONSISTENT_GROUP_PROTOCOL}}}
+                   || {MemberId, From} <- maps:to_list(Waiters)]),
+            Grp1 = Grp#{join_waiters := #{},
+                        members := Members1,
+                        protocol := undefined,
+                        rebalancing := false},
+            {Replies, State#{groups := (maps:get(groups, State))#{Group => Grp1}}}
+    end.
 
 join_reply(MemberId, Leader, Protocol, Grp, Members) ->
     #{generation => maps:get(generation, Grp),
@@ -274,13 +297,58 @@ join_reply(MemberId, Leader, Protocol, Grp, Members) ->
                   []
           end}.
 
-choose_protocol(#{protocol := P}, _Members) when P =/= undefined ->
-    P;
-choose_protocol(_Grp, Members) ->
-    case [Name || M <- maps:values(Members),
-                  {Name, _} <- maps:get(protocols, M, [])] of
-        [Name | _] -> Name;
-        [] -> <<"range">>
+%% Pick the assignor for the new generation. Kafka requires the chosen protocol
+%% to be understood by *every* member, so this intersects the members' lists
+%% rather than taking the first member's first entry: a member that only speaks
+%% `roundrobin' must never be handed a `range' assignment (or vice versa).
+%%
+%% A member that sent no protocols is a wildcard (the test harness opens groups
+%% with `[]'); it constrains nothing. When no common protocol exists the join
+%% fails with INCONSISTENT_GROUP_PROTOCOL, which is what kafka-clients expects
+%% when members have no assignor in common.
+choose_protocol(Grp, Members) ->
+    %% Sorted member ids keep the choice deterministic regardless of map order.
+    Lists = [protocol_names(M)
+             || {_Id, M} <- lists:sort(maps:to_list(Members)),
+                protocol_names(M) =/= []],
+    case dedup(lists:append(Lists)) of
+        [] ->
+            %% Nobody sent a list: keep the historical fallback.
+            {ok, <<"range">>};
+        Candidates ->
+            case [P || P <- Candidates, supported_by_all(P, Lists)] of
+                [] -> error;
+                Eligible -> {ok, prefer(maps:get(protocol, Grp, undefined), Eligible)}
+            end
+    end.
+
+protocol_names(Member) ->
+    [Name || {Name, _} <- maps:get(protocols, Member, [])].
+
+supported_by_all(Protocol, Lists) ->
+    lists:all(fun(Names) -> lists:member(Protocol, Names) end, Lists).
+
+%% Stay on the protocol already in use when it is still supported, so an
+%% unrelated rebalance does not churn the assignor (and its sticky assignment
+%% metadata). Otherwise take the first common protocol in member preference
+%% order.
+prefer(undefined, [Protocol | _]) ->
+    Protocol;
+prefer(Current, Eligible) ->
+    case lists:member(Current, Eligible) of
+        true -> Current;
+        false -> hd(Eligible)
+    end.
+
+dedup(List) ->
+    dedup(List, []).
+
+dedup([], Acc) ->
+    lists:reverse(Acc);
+dedup([H | T], Acc) ->
+    case lists:member(H, Acc) of
+        true -> dedup(T, Acc);
+        false -> dedup(T, [H | Acc])
     end.
 
 metadata_for(Protocol, Member) ->

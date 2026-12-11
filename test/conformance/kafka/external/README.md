@@ -32,7 +32,7 @@ test/conformance/kafka/external/run.sh 127.0.0.1 <port> [case]
 newest = 10）、`consume_from_newest`（tail consumer 只看到 offset 3）、`consumer_group_delivers`（一个成员收全 6 条、无重复）、
 `consumer_group_commits_and_resumes`（提交后新会话 0 重投）、`consumer_group_two_members`（两个成员各拿一个分区、3/3 不重复）、
 `leave_group_frees_membership`（LeaveGroup 后新成员拿到两个分区）、`sasl_plain_auth`（正确口令通过 / 错误口令被拒）、
-`compression_is_refused`（未实现的压缩必须被拒，而不是静默写坏数据）
+`compression_gzip_accepted_snappy_refused`（gzip 批必须解码/存储/回放一致；未实现的 snappy 必须被拒，而不是静默写坏数据）
 
 ## 这套件逼出来的适配器改动
 

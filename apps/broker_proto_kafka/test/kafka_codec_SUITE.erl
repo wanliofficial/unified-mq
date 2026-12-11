@@ -18,6 +18,8 @@ all() ->
      bool_roundtrip,
      crc32c_known_vector,
      record_batch_roundtrip,
+     record_batch_gzip_roundtrip,
+     record_batch_unsupported_compression_is_tagged,
      record_batch_multiple_records,
      record_batch_multiple_batches,
      record_batch_headers_and_timestamps,
@@ -118,6 +120,52 @@ record_batch_roundtrip(_Config) ->
     ?assertEqual(<<"k">>, maps:get(key, R)),
     ?assertEqual(<<"v">>, maps:get(value, R)),
     ok.
+
+%% K-01: the decoder accepts gzip batches, which kafka-clients picks when
+%% `compression.type=gzip' (the one type the reference adapter supports too).
+%% Before this, any non-zero attribute nibble was refused, so a compressing
+%% producer could not publish at all.
+record_batch_gzip_roundtrip(_Config) ->
+    Value = binary:copy(<<"compressible-payload-">>, 32),
+    Records = [#{offset => N, timestamp => 2000 + N, key => <<"k">>,
+                 value => Value, headers => []} || N <- [3, 4, 5]],
+    Plain = iolist_to_binary(kafka_codec:encode_record_batch(3, Records)),
+    Gzipped = iolist_to_binary(kafka_codec:encode_record_batch(3, Records, gzip)),
+    ?assert(byte_size(Gzipped) < byte_size(Plain)),
+    {ok, [#{base_offset := 3, records := Decoded}], <<>>} =
+        kafka_codec:decode_record_batches(Gzipped),
+    ?assertEqual([3, 4, 5], [maps:get(offset, R) || R <- Decoded]),
+    ?assertEqual([2003, 2004, 2005], [maps:get(timestamp, R) || R <- Decoded]),
+    ?assertEqual([Value, Value, Value], [maps:get(value, R) || R <- Decoded]),
+    ok.
+
+%% K-01: snappy/lz4/zstd are not implemented, but the decoder says so with a
+%% tagged error (the connection maps it to UNSUPPORTED_COMPRESSION_TYPE 76).
+%% It must not report `{error, unsupported_compression}' in a way that the
+%% caller confuses with a corrupt batch, and it must not report
+%% `truncated_batch' either.
+record_batch_unsupported_compression_is_tagged(_Config) ->
+    Records = [#{offset => 0, timestamp => 1, key => undefined,
+                 value => <<"snappy">>, headers => []}],
+    Plain = iolist_to_binary(kafka_codec:encode_record_batch(0, Records)),
+    lists:foreach(
+      fun(Type) ->
+              ?assertEqual({error, {unsupported_compression, Type}},
+                           kafka_codec:decode_record_batches(
+                             retag_compression(Plain, Type)))
+      end, [2, 3, 4]),
+    ok.
+
+%% Flip the compression bits of a valid batch and recompute the CRC, so the
+%% decoder reaches the compression check instead of failing CRC validation.
+retag_compression(Bin, Type) ->
+    <<BaseOffset:64/signed, _BatchLength:32/signed, Rest/binary>> = Bin,
+    <<Epoch:32/signed, 2:8, _OldCrc:32/unsigned, Checked/binary>> = Rest,
+    <<_OldAttributes:16/signed, CheckedTail/binary>> = Checked,
+    NewChecked = <<Type:16/signed, CheckedTail/binary>>,
+    NewCrc = kafka_codec:crc32c(NewChecked),
+    After = <<Epoch:32/signed, 2:8, NewCrc:32/unsigned, NewChecked/binary>>,
+    <<BaseOffset:64/signed, (byte_size(After)):32/signed, After/binary>>.
 
 record_batch_multiple_records(_Config) ->
     Records = [#{offset => N, timestamp => 1000 + N,

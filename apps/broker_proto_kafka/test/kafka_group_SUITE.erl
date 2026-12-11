@@ -41,6 +41,8 @@
          commit_and_fetch_offsets/1,
          commit_fences_member_and_generation/1,
          session_timeout_sweeps_dead_member/1,
+         protocol_is_supported_by_every_member/1,
+         no_common_assignor_is_inconsistent_group_protocol/1,
          same_group_name_scopes_members_generation_and_assignments_by_tenant/1,
          same_group_name_scopes_committed_offsets_by_tenant/1]).
 
@@ -62,6 +64,8 @@ all() ->
      commit_and_fetch_offsets,
      commit_fences_member_and_generation,
      session_timeout_sweeps_dead_member,
+     protocol_is_supported_by_every_member,
+     no_common_assignor_is_inconsistent_group_protocol,
      same_group_name_scopes_members_generation_and_assignments_by_tenant,
      same_group_name_scopes_committed_offsets_by_tenant].
 
@@ -392,6 +396,69 @@ session_timeout_sweeps_dead_member(_Config) ->
     M1 ! stop,
     M2 ! stop.
 
+%% K-09: the assignor must be understood by every member. `sticky' is first in
+%% m1's preference list and is what generation 1 picks, but m2 only speaks
+%% `range', so generation 2 must settle on `range' for both. Before this the
+%% coordinator kept `sticky' and m2 was handed an assignment it could not
+%% decode.
+protocol_is_supported_by_every_member(_Config) ->
+    Self = self(),
+    M1Protocols = [{<<"sticky">>, <<"m1-sticky">>},
+                   {<<"range">>, <<"m1-range">>}],
+    M1 = spawn(fun() ->
+        {ok, J1} = join_as(?GROUP, <<"m1">>, M1Protocols),
+        Self ! {m1_first, J1},
+        timer:sleep(200),
+        {ok, J2} = join_as(?GROUP, <<"m1">>, M1Protocols),
+        Self ! {m1_again, J2}
+    end),
+    M2 = spawn(fun() ->
+        timer:sleep(100),
+        {ok, J} = join_as(?GROUP, <<"m2">>, [{<<"range">>, <<"m2-range">>}]),
+        Self ! {m2, J}
+    end),
+    J1 = wait_msg(m1_first, 2000),
+    ?assertEqual(<<"sticky">>, maps:get(protocol, J1)),
+    J1b = wait_msg(m1_again, 2000),
+    J2 = wait_msg(m2, 2000),
+    ?assertEqual(<<"range">>, maps:get(protocol, J1b)),
+    ?assertEqual(<<"range">>, maps:get(protocol, J2)),
+    %% The leader's member list carries the metadata that belongs to the chosen
+    %% protocol, so it assigns with range's user data, not sticky's.
+    ?assertEqual(<<"m1">>, maps:get(leader, J1b)),
+    ?assertEqual(<<"m1-range">>,
+                 proplists:get_value(<<"m1">>,
+                                     [{Id, Meta} || {Id, _, Meta} <-
+                                                        maps:get(members, J1b)])),
+    M1 ! stop,
+    M2 ! stop.
+
+%% K-09: when the members' assignor lists do not intersect, the generation is
+%% refused with INCONSISTENT_GROUP_PROTOCOL (23) for *every* waiter -- never a
+%% silent pick that some client cannot use -- and the chosen protocol is
+%% cleared so a later generation votes again.
+no_common_assignor_is_inconsistent_group_protocol(_Config) ->
+    Self = self(),
+    M1 = spawn(fun() ->
+        {ok, J1} = join_as(?GROUP, <<"m1">>, [{<<"range">>, <<>>}]),
+        Self ! {m1_first, J1},
+        timer:sleep(200),
+        Self ! {m1_again, join_as(?GROUP, <<"m1">>, [{<<"range">>, <<>>}])}
+    end),
+    M2 = spawn(fun() ->
+        timer:sleep(100),
+        Self ! {m2, join_as(?GROUP, <<"m2">>, [{<<"roundrobin">>, <<>>}])}
+    end),
+    J1 = wait_msg(m1_first, 2000),
+    ?assertEqual(<<"range">>, maps:get(protocol, J1)),
+    ?assertEqual({error, 23}, wait_msg(m1_again, 2000)),
+    ?assertEqual({error, 23}, wait_msg(m2, 2000)),
+    Groups = maps:get(groups, sys:get_state(kafka_group)),
+    ?assertEqual(undefined,
+                 maps:get(protocol, maps:get({?TENANT, ?GROUP}, Groups))),
+    M1 ! stop,
+    M2 ! stop.
+
 %% The wire group name is not an isolation boundary. Identical member ids in
 %% two tenants must still have independent membership, generations, pending
 %% syncs and assignments; a forged member id cannot reach the other tenant.
@@ -461,6 +528,13 @@ join_blocking(Group, MemberId) ->
     after 2000 ->
         ct:fail(no_join_reply)
     end.
+
+%% Join a member with an explicit protocol list (K-09 tests). The call blocks
+%% until the rebalance barrier completes, so a multi-member generation must be
+%% driven by spawning callers, as the roundrobin cases above do.
+join_as(Group, MemberId, Protocols) ->
+    kafka_group:join(?TENANT, Group, MemberId, undefined, <<"consumer">>,
+                     Protocols, 10000, 5000).
 
 wait_msg(Tag, Timeout) ->
     receive

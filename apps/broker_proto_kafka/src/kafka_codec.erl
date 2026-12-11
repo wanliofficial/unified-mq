@@ -10,6 +10,14 @@
 %% non-flexible version), so the decoders below only implement those shapes.
 %% The single flexible shape is `ApiVersions' v3, which clients send before
 %% any version negotiation exists.
+%%
+%% Compression posture (2026-12-11, remediation K-01): RecordBatch v2 supports
+%% gzip only (Erlang `zlib', zero dependencies). The encoder takes
+%% `none | gzip' and the decoder returns `{error, {unsupported_compression,
+%% Type}}' for snappy/lz4/zstd, which `kafka_conn' maps to
+%% UNSUPPORTED_COMPRESSION_TYPE (76) instead of CORRUPT_MESSAGE (2): the bytes
+%% are well-formed, only the codec is missing. Records are stored uncompressed
+%% and Fetch re-encodes with compression type 0.
 -module(kafka_codec).
 
 -export([%% decoders
@@ -27,7 +35,8 @@
          uvarint/1, varint/1, varlong/1,
          compact_string/1, compact_array/2, tagged_fields/1,
          %% record batch
-         encode_record_batch/2, decode_record_batches/1, crc32c/1]).
+         encode_record_batch/2, encode_record_batch/3, decode_record_batches/1,
+         crc32c/1]).
 
 %%%_* Scalars -------------------------------------------------------------
 
@@ -180,17 +189,26 @@ skip_tagged(N, R) ->
 %% `#{offset := non_neg_integer(), timestamp := integer(),
 %%    key := binary() | undefined, value := binary() | undefined,
 %%    headers := [{binary(), binary() | undefined}]}'.
-encode_record_batch(_BaseOffset, []) ->
-    <<>>;
 encode_record_batch(BaseOffset, Records) ->
+    encode_record_batch(BaseOffset, Records, none).
+
+%% @doc Encode a v2 RecordBatch with optional compression. `Compression' is
+%% `none' or `gzip'. gzip is the one compression type the reference adapter
+%% also supports; snappy/lz4/zstd are refused on decode with a tagged error (the
+%% connection then answers UNSUPPORTED_COMPRESSION_TYPE, not CORRUPT_MESSAGE).
+encode_record_batch(_BaseOffset, [], _Compression) ->
+    <<>>;
+encode_record_batch(BaseOffset, Records, Compression) ->
     Last = lists:last(Records),
     BaseTs = lists:min([maps:get(timestamp, R) || R <- Records]),
     MaxTs = lists:max([maps:get(timestamp, R) || R <- Records]),
     LastDelta = maps:get(offset, Last) - BaseOffset,
-    Encoded = [encode_record(BaseOffset, BaseTs, R) || R <- Records],
+    Encoded = iolist_to_binary([encode_record(BaseOffset, BaseTs, R)
+                                || R <- Records]),
+    {Attributes, Payload} = compress_record_bytes(Compression, Encoded),
     %% The CRC covers everything after the CRC field: attributes onwards.
     %% partitionLeaderEpoch and magic sit before it and are not covered.
-    Checked = <<0:16,                         % attributes: no compression
+    Checked = <<Attributes:16/signed,
                 LastDelta:32/signed,
                 BaseTs:64/signed,
                 MaxTs:64/signed,
@@ -198,11 +216,14 @@ encode_record_batch(BaseOffset, Records) ->
                 -1:16/signed,                 % producer epoch
                 -1:32/signed,                 % base sequence
                 (length(Records)):32/signed,
-                (iolist_to_binary(Encoded))/binary>>,
+                Payload/binary>>,
     Crc = crc32c(Checked),
     AfterLength = <<-1:32/signed, 2:8, Crc:32/unsigned, Checked/binary>>,
     BatchLength = byte_size(AfterLength),
     <<BaseOffset:64/signed, BatchLength:32/signed, AfterLength/binary>>.
+
+compress_record_bytes(none, Bin) -> {0, Bin};
+compress_record_bytes(gzip, Bin) -> {1, zlib:gzip(Bin)}.
 
 encode_record(BaseOffset, BaseTs, #{offset := Offset, timestamp := Ts} = R) ->
     Key = maps:get(key, R, undefined),
@@ -249,18 +270,34 @@ decode_batch_body(BaseOffset, 2, <<Attributes:16/signed,
                                 _LastDelta:32/signed, BaseTs:64/signed,
                                 _MaxTs:64/signed, _Pid:64/signed, _Pepoch:16/signed,
                                 _Seq:32/signed, Count:32/signed, RecordsBin/binary>>,
-                   Tail, Acc) when Attributes band 7 =:= 0 ->
-    case decode_records(BaseOffset, BaseTs, Count, RecordsBin, Tail, []) of
-        {ok, Records, Tail2} ->
-            decode_record_batches_acc(
-              Tail2, [#{base_offset => BaseOffset, records => Records} | Acc]);
+                   Tail, Acc) ->
+    case decompress_record_bytes(Attributes band 7, RecordsBin) of
+        {ok, Raw} ->
+            case decode_records(BaseOffset, BaseTs, Count, Raw, Tail, []) of
+                {ok, Records, Tail2} ->
+                    decode_record_batches_acc(
+                      Tail2, [#{base_offset => BaseOffset, records => Records} | Acc]);
+                {error, _} = Error ->
+                    Error
+            end;
         {error, _} = Error ->
             Error
     end;
 decode_batch_body(_BaseOffset, Magic, _Checked, _Tail, _Acc) when Magic =/= 2 ->
     {error, {unsupported_magic, Magic}};
 decode_batch_body(_BaseOffset, _Magic, _Checked, _Tail, _Acc) ->
-    {error, unsupported_compression}.
+    {error, truncated_batch}.
+
+%% Compression type is the low 3 bits of the batch attributes. `none' and
+%% `gzip' are decoded; anything else is refused with a tagged error so the
+%% connection can answer UNSUPPORTED_COMPRESSION_TYPE (76) instead of lying
+%% that the bytes are corrupt.
+decompress_record_bytes(0, Bin) -> {ok, Bin};
+decompress_record_bytes(1, Bin) ->
+    try {ok, zlib:gunzip(Bin)}
+    catch _:_ -> {error, bad_gzip}
+    end;
+decompress_record_bytes(Type, _Bin) -> {error, {unsupported_compression, Type}}.
 
 decode_records(_BaseOffset, _BaseTs, 0, _Bin, Tail, Acc) ->
     {ok, lists:reverse(Acc), Tail};

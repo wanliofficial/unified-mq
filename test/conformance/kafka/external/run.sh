@@ -34,7 +34,7 @@ CASES=(
   consumer_group_two_members
   leave_group_frees_membership
   sasl_plain_auth
-  compression_is_refused
+  compression_gzip_accepted_snappy_refused
 )
 if [ -n "$ONLY" ]; then
   CASES=("$ONLY")

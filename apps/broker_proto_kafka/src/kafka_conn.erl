@@ -18,6 +18,14 @@
 %% every API advertises one exact non-flexible version, the last one before
 %% the flexible encoding. Only ApiVersions v3 is flexible, as clients send it
 %% before negotiating.
+%%
+%% Error posture for the unimplemented halves (remediation K-01..K-04,
+%% 2026-12-11): gzip-compressed RecordBatches are decoded and stored as plain
+%% records (other codecs answer UNSUPPORTED_COMPRESSION_TYPE 76), a non-null
+%% transactional id answers INVALID_TXN_STATE 48 on both InitProducerId and
+%% Produce, a Fetch offset outside `[0, log end]' answers OFFSET_OUT_OF_RANGE
+%% 1, and ListOffsets implements `-3' (max timestamp) and positive timestamps
+%% instead of always returning the log end.
 -module(kafka_conn).
 
 -behaviour(gen_server).
@@ -468,14 +476,24 @@ partition_entry(P) ->
 %%%_* Produce -------------------------------------------------------------
 
 handle_produce(Version, Corr, Body, St) ->
-    {_TransactionalId, R1} = kafka_codec:get_nullable_string(Body),
+    {TransactionalId, R1} = kafka_codec:get_nullable_string(Body),
     {Acks, R2} = kafka_codec:get_int16(R1),
     {_Timeout, R3} = kafka_codec:get_int32(R2),
     {Topics, _R4} = kafka_codec:get_array(fun get_produce_topic/1, R3),
     Responses =
         [begin
              {Name, Partitions} = Topic,
-             Parts = [produce_partition(Version, Name, P, St) || P <- Partitions],
+             Parts = case TransactionalId of
+                         undefined ->
+                             [produce_partition(Version, Name, P, St)
+                              || P <- Partitions];
+                         _ ->
+                             %% Transactions are not implemented: refuse every
+                             %% partition with INVALID_TXN_STATE (48) instead of
+                             %% silently writing a non-transactional record.
+                             [produce_error(Version, Index, 48)
+                              || {Index, _Records} <- Partitions]
+                     end,
              iolist_to_binary([kafka_codec:string(Name),
                                kafka_codec:array(fun(X) -> X end, Parts)])
          end || Topic <- Topics],
@@ -521,6 +539,8 @@ produce_partition(Version, Topic, {Index, Records}, St) ->
                     case kafka_codec:decode_record_batches(Records) of
                         {ok, Batches, _Tail} ->
                             append_batches(Version, Topic, Index, Batches, St);
+                        {error, {unsupported_compression, _}} ->
+                            produce_error(Version, Index, 76); % UNSUPPORTED_COMPRESSION_TYPE
                         {error, _Reason} ->
                             produce_error(Version, Index, 2) % CORRUPT_MESSAGE
                     end
@@ -714,6 +734,13 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
                 true ->
                     Limit = max(1, min(MaxBytes, RequestMax div max(1, 8))),
                     case topic_entries(Partition, destination(Topic), St#st.tenant) of
+                        {ok, _Entries, Total} when FetchOffset < 0;
+                                                   FetchOffset > Total ->
+                            %% The client asked for an offset outside the log.
+                            %% Kafka answers OFFSET_OUT_OF_RANGE so the consumer
+                            %% can reset per auto.offset.reset; returning an
+                            %% empty batch with error 0 would spin forever.
+                            fetch_error(Partition, 1);
                         {ok, Entries, Total} ->
                             Candidates = [E || {K, _Abs, _Msg} = E <- Entries,
                                                K >= FetchOffset],
@@ -889,17 +916,53 @@ offsets_partition(Topic, {Partition, Timestamp}, St) ->
                                       <<-1:64/signed>>, <<-1:64/signed>>,
                                       <<-1:32/signed>>]);
                 true ->
-                    Count = topic_count(Partition, destination(Topic)),
-                    Offset = case Timestamp of
-                                 -2 -> 0;                      % earliest
-                                 _ -> Count                    % shared latest B
-                             end,
+                    Offset = offset_for_timestamp(Timestamp, Partition,
+                                                  destination(Topic),
+                                                  St#st.tenant),
                     iolist_to_binary([<<Partition:32/signed, 0:16/signed>>,
                                       <<-1:64/signed>>,
                                       <<Offset:64/signed>>,
                                       <<-1:32/signed>>])
             end
     end.
+
+%% Kafka ListOffsets timestamps: -1 latest, -2 earliest, -3 max timestamp,
+%% >= 0 first record at or after the timestamp. There is no .timeindex here, so
+%% this is a linear scan over the same tenant-filtered view Fetch uses; the
+%% records already carry `created_at' (set from the produced timestamp).
+offset_for_timestamp(Timestamp, Partition, Destination, Tenant) ->
+    case topic_entries(Partition, Destination, Tenant) of
+        {error, _} ->
+            -1;
+        {ok, Entries, Total} ->
+            case Timestamp of
+                -2 -> 0;
+                -1 -> Total;
+                -3 -> max_timestamp_offset(Entries);
+                Ts when Ts >= 0 -> first_offset_at_or_after(Entries, Ts);
+                _ -> Total
+            end
+    end.
+
+first_offset_at_or_after([], _Ts) ->
+    -1;
+first_offset_at_or_after([{K, _Abs, Msg} | Rest], Ts) ->
+    case Msg#broker_message.created_at >= Ts of
+        true -> K;
+        false -> first_offset_at_or_after(Rest, Ts)
+    end.
+
+max_timestamp_offset([]) ->
+    -1;
+max_timestamp_offset([{K0, _, M0} | Rest]) ->
+    {K, _} = lists:foldl(
+               fun({K1, _, M1}, {BestK, BestTs}) ->
+                       case M1#broker_message.created_at > BestTs of
+                           true -> {K1, M1#broker_message.created_at};
+                           false -> {BestK, BestTs}
+                       end
+               end, {K0, M0#broker_message.created_at}, Rest),
+    K.
 
 %%%_* FindCoordinator -----------------------------------------------------
 
@@ -929,6 +992,18 @@ handle_join_group(Corr, Body, St) ->
         {ok, Reply} ->
             BodyOut = join_response(0, Reply),
             {noreply, send_noreply(Corr, BodyOut, remember_group(Group, Reply, St))};
+        {error, Code} ->
+            %% No assignor in common: answer INCONSISTENT_GROUP_PROTOCOL for
+            %% every member; kafka-clients surfaces it instead of assigning
+            %% partitions nobody can consume.
+            BodyOut = iolist_to_binary(
+                        [<<0:32/signed>>, <<Code:16/signed>>,
+                         <<-1:32/signed>>,
+                         kafka_codec:string(<<>>),
+                         kafka_codec:string(<<>>),
+                         kafka_codec:string(<<>>),
+                         kafka_codec:array(fun(X) -> X end, [])]),
+            send_response(Corr, BodyOut, St);
         {error, Code, NewMemberId} ->
             BodyOut = iolist_to_binary(
                         [<<0:32/signed>>, <<Code:16/signed>>,
@@ -1164,12 +1239,23 @@ group_offsets(Entries) ->
 %%%_* InitProducerId ------------------------------------------------------
 
 handle_init_producer_id(Corr, Body, St) ->
-    {_TransactionalId, R1} = kafka_codec:get_nullable_string(Body),
+    {TransactionalId, R1} = kafka_codec:get_nullable_string(Body),
     {_Timeout, _R2} = kafka_codec:get_int32(R1),
-    BodyOut = iolist_to_binary([<<0:32/signed>>, <<0:16/signed>>,
-                                <<(St#st.producer_id):64/signed>>,
-                                <<0:16/signed>>]),
-    send_response(Corr, BodyOut, St#st{producer_id = St#st.producer_id + 1}).
+    case TransactionalId of
+        undefined ->
+            BodyOut = iolist_to_binary([<<0:32/signed>>, <<0:16/signed>>,
+                                        <<(St#st.producer_id):64/signed>>,
+                                        <<0:16/signed>>]),
+            send_response(Corr, BodyOut, St#st{producer_id = St#st.producer_id + 1});
+        _ ->
+            %% Transactions are not implemented (see docs/protocol-compatibility.md
+            %% §4.8 limitations). Refuse a transactional producer with
+            %% INVALID_TXN_STATE (48) rather than handing back a producer id and
+            %% letting the client believe EOS is available.
+            BodyOut = iolist_to_binary([<<0:32/signed>>, <<48:16/signed>>,
+                                        <<-1:64/signed>>, <<-1:16/signed>>]),
+            send_response(Corr, BodyOut, St)
+    end.
 
 %%%_* Helpers -------------------------------------------------------------
 

@@ -1,0 +1,237 @@
+# Kafka 适配器整改任务清单（`broker_proto_kafka`）
+
+> 生成：2026-12-11　|　代码基线：`main`（`5764182` 之后）　|　状态口：`[ ]` 未开始　`[~]` 进行中　`[x]` 已完成
+> 依据三份文档：
+> 1. `topcss/SQLiteAnything` —— `docs/kafka-plan.md` / `docs/kafka.md`（参考实现：21 API、Kafka 2.3 级、gzip、事务回 48、ListOffsets `-3`/正时间戳）
+> 2. `ForceInjection/Big-Data-Theory-and-Practice` —— `courses/chapter10/Kafka 设计与实现.md`（实现级：§2.1 生产者、§2.2 消费者、§2.3 语义、§3.1 网络、§3.2 存储/索引/清理、§3.3 副本）
+> 3. `pegasuswang` —— 《深入理解 Kafka》读书笔记（§5 日志、§6 服务端延迟操作、§7 消费组/`__consumer_offsets`/幂等/事务、§8 副本、§10 监控）
+>
+> 判定口径：**不对**＝语义错误/会产生错误结果；**不全**＝功能降级或缺失；**边界**＝单节点设计取舍、§4.8 已声明。
+> 本清单只列「需要改动」的项；已与文档对齐的部分见 §4，避免重复立项。
+
+---
+
+## 0. 总表速览
+
+| 编号 | 任务 | 类型 | 工作量 | 依赖 | 批次 |
+|---|---|---|---|---|---|
+| K-01 | 支持压缩生产（至少 gzip）+ 正确错误码 | 不对 | M | — | A |
+| K-02 | 事务生产者回 `INVALID_TXN_STATE(48)` | 不对 | S | — | A |
+| K-03 | Fetch 越界回 `OFFSET_OUT_OF_RANGE(1)` | 不对 | S | — | A |
+| K-04 | `ListOffsets` 支持 `-3` 与正时间戳 | 不对 | M | — | A |
+| K-05 | 幂等去重（PID + sequence） | 不全 | L | K-01（批头解析） | B |
+| K-06 | 消费位移持久化（重启不丢） | 不全 | M | — | B |
+| K-07 | Fetch 长轮询 / 延迟操作（`MaxWait`/`MinBytes`） | 不全 | M–L | — | B |
+| K-08 | 存储索引：Fetch 由 O(n) 改索引定位 + offset 稳定化 | 不全 | L | — | C |
+| K-09 | 分配策略改为「多数成员支持」投票 | 不对/不全 | S–M | — | A |
+| K-10 | 日志保留删除 + 压缩（retention / compaction） | 不全 | L | K-08 | D |
+| K-11 | Admin API（建/删主题、分区、删记录、配置、组内省） | 不全 | M–L | K-08/K-10 | D |
+| K-12 | 静态成员（`group_instance_id` 作身份） | 不全 | M | — | D |
+| K-13 | `isolation.level` / `read_committed` | 不全 | M | K-02/K-05 | D |
+| K-14 | 消费 Lag / ISR / under-replicated 指标 | 不全 | M | — | D |
+| K-15 | 增量 Fetch 会话（`session_id`） | 不全 | M | K-07 | D |
+| K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项/长期 |
+| K-17 | `kafka_group` 单进程串行 → 分片/多协调者 | 不全 | M | — | D |
+
+**建议落地批次**：
+- **批次 A（一次迭代即可，均可脱离存储重构）**：K-01、K-02、K-03、K-04、K-09。目标是消除「文档可直接判错」的确定性缺陷。
+- **批次 B（需小型设计：持久化 + 延迟操作 + 幂等状态）**：K-05、K-06、K-07。
+- **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
+- **批次 D（按业务需要排期）**：其余 P2。
+
+**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；批次 B–D 未开始。四份遗留决策见 §6。
+
+---
+
+## 1. P0 —— 确定性缺陷（「不对」，文档可直接判错）
+
+> 共同特征：**协议语义错误**，客户端会拿到错误结果、卡死或被拒绝合法请求。均**不需改存储模型**，可独立修。
+
+### `[x]` K-01　压缩生产者被拒 / 压缩错误码不对
+- **类型**：不对（拒绝合法请求）。
+- **证据**：`kafka_codec.erl:252` 仅接受 `Attributes band 7 =:= 0`；`:262` 对非 0 压缩返回 `{error, unsupported_compression}`；`kafka_conn.erl:524-525` 再把它转成 `CORRUPT_MESSAGE(2)`。
+- **文档判据**：`kafka_design.md` §2.1.4 / §2.1.6 明确推荐 `compression.type=snappy/lz4/gzip`；参考 `kafka.md` 支持 gzip。
+- **现状**：任何启用压缩的 `kafka-clients` 生产者都会被拒（`CORRUPT_MESSAGE`），即文档推荐的默认实践直接产不出消息。
+- **目标**：至少支持 **gzip**（Erlang `zlib` 内置，无新依赖）；snappy/lz4/zstd 视依赖策略决定「支持」或「回 `UNSUPPORTED_COMPRESSION_TYPE(76)`」——**绝不能再回 `CORRUPT_MESSAGE`**（那是格式损坏的码，误导客户端）。
+- **修复方向**：`decode_batch_body/5` 按压缩位分派，gzip 用 `zlib:gunzip/1` 解出内层 record 再解析；保持「解压后存明文、Fetch 重新编码为 `attributes=0`」的现有路径。真正不支持的压缩类型回 76。
+- **验收**：`kafka_codec_SUITE` 增 gzip 批 round-trip；`kafka_conn_SUITE` / 外部 sarama 套件用 `compression.type=gzip` 生产→消费逐字节一致；不支持类型断言错误码 76。
+- **工作量/依赖**：M / 无。参考实现亦仅 gzip，对齐即可。
+- **落地（2026-12-11，批次 A）**：`kafka_codec:encode_record_batch/3` 增 `none | gzip`；`decompress_record_bytes/2` 按 attributes 低 3 位分派（0 = none、1 = gzip、其余 `{error, {unsupported_compression, Type}}`）；`kafka_conn:produce_partition` 把该错误映射为 76，其余解码错误仍是 2。写入仍是解压后的明文，Fetch 重新编码为 `attributes=0`。回归用例：`kafka_codec_SUITE:record_batch_gzip_roundtrip`、`record_batch_unsupported_compression_is_tagged`、`kafka_conn_SUITE:gzip_produce_roundtrip`、`unsupported_compression_is_refused_with_76`（旧实现上分别 `undef`/返回 2）。
+
+### `[x]` K-02　事务生产者被静默接受
+- **类型**：不对（应拒绝却接受）。
+- **证据**：`kafka_conn.erl:1166-1172` `handle_init_producer_id` 读 `_TransactionalId` 后丢弃，无条件成功并递增 `producer_id`；`Produce:471` 同样丢弃 `_TransactionalId`。
+- **文档判据**：`kafka_design.md` §2.3.1（Exactly-Once 依赖事务）；`pegasus` §7.4；参考 `kafka-plan.md` 对带 `transactional_id` 的请求回 **48 `INVALID_TXN_STATE`**。
+- **现状**：`initTransactions()`/`beginTransaction()` 全部「成功」，但 `AddPartitionsToTxn`、`EndTxn`、控制消息、`read_committed` 都不存在——**事务语义静默落空**，比明确不支持更危险。
+- **目标**：`InitProducerId` 收到非空 `transactional_id` → 回 `INVALID_TXN_STATE(48)`；`Produce` 携带非空 `transactional_id` → 同样拒绝。幂等（`transactional_id=null`）仍可发号，但**文档需如实标注无去重**（去重见 K-05）。
+- **修复方向**：`handle_init_producer_id` 分支判空；`handle_produce` 读到的 `TransactionalId` 不再 `_` 丢弃。`?SUPPORTED` 保持 `InitProducerId 0`（Kafka 语义允许回错误码）。
+- **验收**：新用例——带 `transactional_id` 的 `InitProducerId` 返回 48；不带返回成功；`Produce` 带 `transactional_id` 返回 48。sarama/Java 事务生产者能拿到明确错误而非假成功。
+- **工作量/依赖**：S / 无。
+- **落地（2026-12-11，批次 A）**：`handle_init_producer_id` 对非空 `transactional_id` 回 48（producer id/epoch 填 -1）且不递增计数器；`handle_produce` 读到非空 transactional id 时对每个分区回 48、整批不写日志。回归用例：`kafka_conn_SUITE:transactional_init_producer_id_is_refused`、`transactional_produce_is_refused`（旧实现分别返回 0 / 写入成功）。
+
+### `[x]` K-03　Fetch 越界不回 `OFFSET_OUT_OF_RANGE`
+- **类型**：不对（消费者卡死）。
+- **证据**：`kafka_conn.erl:705-739` `fetch_partition/4` 对合法分区**永远回 error 0**；当 `FetchOffset > Total` 时 `Candidates=[]`、`Base=FetchOffset`，返回空批且无错误。
+- **文档判据**：`kafka_design.md` §2.2.3（`auto.offset.reset` earliest/latest/none）；`pegasus` §3.1；参考 `kafka.md` 的 ListOffsets/Fetch 越界语义。
+- **现状**：消费位移一旦越过日志尾（未来加 retention、或 `seek` 过界），客户端**永远拿到空批原地空转**，既不报错也不按 `auto.offset.reset` 重置。
+- **目标**：`FetchOffset < logStart(0)` 或 `FetchOffset > logEnd(Total)` → 回 `OFFSET_OUT_OF_RANGE(1)`；`FetchOffset =:= logEnd` 仍是合法的「暂无新消息」，回空批 + error 0。
+- **修复方向**：`fetch_partition` 内加边界判断，先于 `topic_entries` 扇出。注意 `Total` 已是逻辑尾（与 HW/LEO 同值），可直接用。
+- **验收**：新用例——`FetchOffset = Total+1` 断言 error 1；`FetchOffset = Total` 断言 error 0 空批；端到端用消费者「提交一个超尾 offset」验证触发 reset。
+- **工作量/依赖**：S / 无。
+- **落地（2026-12-11，批次 A）**：`fetch_partition/3` 在 `topic_entries` 之后、组装批次之前判 `FetchOffset < 0 orelse FetchOffset > Total` → `fetch_error(Partition, 1)`；`= Total` 仍回 error 0 空批。回归用例：`kafka_conn_SUITE:fetch_out_of_range_is_reported`（旧实现对 +1 回 0 空批、对 -1 回 0 并从 0 开始投递）。
+
+### `[x]` K-04　`ListOffsets` 的 `-3` 与正时间戳全返 latest
+- **类型**：不对（按时间定位消费位点会错）。
+- **证据**：`kafka_conn.erl:893-895`
+  ```erlang
+  Offset = case Timestamp of
+               -2 -> 0;          % earliest
+               _  -> Count        % 其它全部当 latest
+           end,
+  ```
+- **文档判据**：`kafka_design.md` §3.2.2 `.timeindex`、§3.2.4 索引；`pegasus` §5.3 时间戳索引；参考 `kafka.md` 对 `-3`/正时间戳的正确语义。
+- **现状**：`-2`（earliest）正确；`-1`（latest）返回 `Count` 恰好也对；**`-3`（max timestamp）与任意正时间戳都错误地返回队尾**，`offsets_for_times()`（按时间 seek）静默错位。
+- **目标**：`-1`→`Count`；`-2`→`0`（或未来 logStart）；`-3`→最大时间戳对应 offset（无记录则 `-1`）；**正时间戳 ts → 第一条 `created_at >= ts` 的 offset，无则 `-1`**。
+- **修复方向**：消息已带 `created_at`（`kafka_conn.erl:600`，produce 时写入），`topic_entries` 返回的 entries 里可一并取时间戳做线性查找（当前无 `.timeindex`，先用扫描实现，K-08 后再换索引）。注意返回值中的 timestamp 字段按 v5 语义填 `-1` 或实际值。
+- **验收**：新用例——三条已知时间戳的消息，`offsets_for_times` 对「中间时刻」返回正确 offset，对「早于全部」返回 `-1`；`-3` 返回最大时间戳 offset；`-2`/`-1` 不变。
+- **工作量/依赖**：M / 无（K-08 可后续优化为二分）。
+- **落地（2026-12-11，批次 A）**：`offsets_partition` 改走 `offset_for_timestamp/4`：`-2`→0、`-1`→总条数、`-3`→`created_at` 最大的那条的 offset（空则 -1）、`ts >= 0`→offset 顺序上第一条 `created_at >= ts`（无则 -1）。仍是线性扫描（索引属 K-08），响应里的 timestamp 字段按现状填 -1。回归用例：`kafka_conn_SUITE:list_offsets_by_timestamp`（含乱序时间戳：最新 offset 不是最大时间戳，-3 必须回 B=2 而非队尾 4；旧实现回 4）。
+
+### `[x]` K-09　分配策略不是「多数成员支持」投票
+- **类型**：不对/不全（可能分到客户端不实现的 assignor）。
+- **证据**：`kafka_group.erl:277-284` `choose_protocol/2` 一旦组内已定就**粘死**，否则取「第一个成员的第一个策略」。
+- **文档判据**：`pegasus` §7.2.2（JoinGroup 阶段「选多数消费者都支持的候选，否则抛异常」）。
+- **现状**：若新成员不支持旧策略，仍会被分到一个它不实现的 assignor → 客户端异常。
+- **目标**：每次再平衡统计各候选协议在成员中的支持数，选**支持数最多**的；无任何被全体支持者时按 Kafka 语义回 `INCONSISTENT_GROUP_PROTOCOL(23)`。
+- **修复方向**：改 `choose_protocol` 为对 `Members` 的 `protocols` 做计数求众数；结果随 `join_reply` 下发。
+- **验收**：新用例——两成员分别只支持 `range`/`roundrobin`、第三成员两者都支持 → 选被更多人支持的；全无交集 → 回 23。
+- **工作量/依赖**：S–M / 无。
+- **落地（2026-12-11，批次 A）**：`choose_protocol/2` 改为对成员协议列表求交集（等价「全体支持」，Kafka 的真实约束；发空列表的成员视为通配，保持既有套件里 `join_group(..., [])` 的握手路径），交集里优先保留现任协议以免无谓换 assignor；交集为空 → `{error, 23}`。`complete_rebalance/3` 在该情形给**全部** waiter 回 23、清空 `protocol`（下一代替重新投票）；`kafka_conn:handle_join_group` 增 `{error, Code}` 的 JoinGroup 错误编码。回归用例：`kafka_group_SUITE:protocol_is_supported_by_every_member`（gen 1 选 sticky，m2 只支持 range → gen 2 必须降到 range，且 leader 名单带 range 元数据）、`no_common_assignor_is_inconsistent_group_protocol`（旧实现 gen 2 仍回 sticky / 无交集时回 `{ok, range}`）。
+
+---
+
+## 2. P1 —— 核心机制缺失（「不全」，需小型设计/中等工作量）
+
+### `[ ]` K-05　幂等去重（PID + sequence）
+- **类型**：不全。
+- **证据**：`handle_init_producer_id` 只发号；`Produce` 从不校验 `sequence`；编码固定 `producer id/epoch/base sequence = -1`（`kafka_codec.erl:197-199`），解码批头 `_Pid/_Pepoch/_Seq` 被丢弃（`kafka_codec.erl:250`）。
+- **文档判据**：`kafka_design.md` §2.3.2 / §3.2.2 `.snapshot`（生产者状态快照「支持幂等/事务」）；`pegasus` §7.4.2（`SN_new = SN_old+1` 才接受、重复丢弃、跳号抛 `OutOfOrderSequence`）。
+- **现状**：`enable.idempotence=true` 的客户端重试仍产生重复（静默）。
+- **目标**：解析批头真实 `producer_id/epoch/base_sequence`；按 `<producer_id, partition>` 维护 last seq——`SN == last+1` 接受、`SN <= last` 丢弃并返回原 offset、`SN > last+1` 回 `OUT_OF_ORDER_SEQUENCE(45)`。
+- **修复方向**：codec 解出批头三字段；`kafka_conn` 增生产者状态表（进程内或 `broker_storage`）；produce 路径接入校验。**依赖 K-01 的批头解析改造**。
+- **验收**：新用例——seq 连续接受、重复 seq 幂等（同 offset、库中只一条）、跳号回 45；sarama/Java 幂等生产者可启用。
+- **工作量/依赖**：L / K-01。
+
+### `[ ]` K-06　消费位移持久化
+- **类型**：不全（§4.8 已声明「offset 内存态」）。
+- **证据**：`kafka_group.erl:87-89` 状态里 `offsets => #{}`；`:113-124` 仅改内存 map；重启即丢。
+- **文档判据**：`pegasus` §7.3（`__consumer_offsets` 持久化）；`kafka_design.md` §3.1（Coordinator 的持久化职责）。
+- **目标**：提交的位移落盘（复用 `broker_storage`/WAL 或独立表），重启后 `OffsetFetch` 仍可读回。
+- **修复方向**：`kafka_group` 的 commit/fetch 走一个持久后端；启动时加载。保持租户隔离键 `{Tenant, Group, Topic, Partition}`。
+- **验收**：新用例——提交 → 重启协调器 → `fetch_offsets` 返回同值；断电模拟（进程重启）不丢。
+- **工作量/依赖**：M / 无。
+
+### `[ ]` K-07　Fetch 长轮询 / 延迟操作
+- **类型**：不全。
+- **证据**：`kafka_conn.erl:662-672` `handle_fetch` 读 `_MaxWait`/`_MinBytes` 后丢弃，空结果立即返回。
+- **文档判据**：`kafka_design.md` §3.1 请求处理 + `pegasus` §6.3 `DelayedFetch`（凑够 `min.bytes` 或到 `max.wait` 才返回）。
+- **目标**：`MaxWait > 0` 且当前可读字节 < `MinBytes` 时挂起请求，直到新消息到达或超时；超时回空批。
+- **修复方向**：延迟查询需在消息 append 时被唤醒——可挂接 `broker_subscription` 的投递信号或定期 tick；注意**不能**破坏同连接请求的 FIFO（历史教训见 `docs/todo.md` 2026-12-08 十一更新：异步化 JoinGroup 曾触发 `CorrelationIdMismatchException`）。
+- **验收**：新用例——空分区上 `MaxWait=500ms` 的 Fetch 在收到 Produce 后 ~立即返回，未收到时约 500ms 返回；`MinBytes`=1 行为正确。
+- **工作量/依赖**：M–L / 无。
+
+### `[ ]` K-08　存储索引：Fetch 由 O(n) 全扫改索引定位；offset 稳定化
+- **类型**：不全（文档核心机制缺失），是 K-10/K-11 的前置。
+- **证据**：`kafka_conn.erl:743-798` `topic_entries→collect_entries` **每次从物理 0 翻页全扫**并现场累加逻辑 `K`；`append_batches:572-577` 用扫描重算 base offset。
+- **文档判据**：`kafka_design.md` §3.2.4（稀疏索引二分）、§3.2.6（Log-as-data vs WAL）；`pegasus` §5.3。
+- **现状**：每次 `poll()` 线性扫整个分区；offset 是派生值而非存储位置，**一旦引入删除就整体错位**。
+- **目标**：为分区/目的地建立「逻辑 offset → 物理位置」索引（沿用文档 4KB 一档的稀疏索引思路）；offset 落成稳定字段（或至少对删除不敏感的稳定映射）。
+- **修复方向**：在 `broker_queue`/适配器层增索引维护；`collect_entries` 改为「索引定位 + 顺序读」，不再从 0。改动面大，需单独设计稿。
+- **验收**：基准对比——大分区（如 100 万条）单次 Fetch 不再随总量线性劣化；offset 在删除/重构后仍指向同一消息。
+- **工作量/依赖**：L / 无（K-10 前置）。
+
+---
+
+## 3. P2 —— 边界 / 长期项（「不全」或超出单节点范围）
+
+### `[ ]` K-10　日志保留删除 + 压缩（retention / compaction）
+- **文档判据**：`kafka_design.md` §3.2.5、`pegasus` §5.4。
+- **现状**：`prepare_records:602` `expires_at = undefined`，无 retention/compaction，日志无界增长；`DeleteRecords(21)` 也未实现。
+- **目标**：支持按时间/大小删除、按 key compaction（含 tombstone）；`log_start_offset` 相应推进。
+- **依赖**：**必须 K-08 先完成**，否则删除会让派生 offset 错位。
+- **工作量**：L。
+
+### `[ ]` K-11　Admin API
+- **文档判据**：参考 `kafka.md` 的 21 API；`pegasus` §4.1–§4.3（主题/分区/配置管理）。
+- **缺失**：`CreateTopics(19)`、`DeleteTopics(20)`、`DeleteRecords(21)`、`CreatePartitions(37)`、`DeleteGroups(42)`、`DescribeConfigs(32)`、`AlterConfigs(33)`、`ListGroups(16)`、`DescribeGroups(15)`。
+- **现状**：`kafka_conn.erl:57-63` 的 `?SUPPORTED` 无这些 key，`kafka_conn_SUITE` 亦无。
+- **目标**：至少实现只读的 `ListGroups`/`DescribeGroups`/`DescribeConfigs`（内省价值高、改动小）；写类 Admin 随 K-08/K-10 一起做。
+- **工作量**：M–L / 依赖 K-08、K-10。
+
+### `[ ]` K-12　静态成员（`group_instance_id` 作身份）
+- **文档判据**：KIP-394 静态成员；`pegasus` §7.2 的成员模型。
+- **现状**：`kafka_group.erl:270` 只在成员元数据里透传 `instance_id`，**不参与身份/去重**，重启后拿不到原分配。
+- **目标**：`group_instance_id` 非空时作为成员稳定身份，短暂离线不触发再平衡、重连沿用原 member。
+- **工作量**：M。
+
+### `[ ]` K-13　`isolation.level` / `read_committed`
+- **文档判据**：`kafka_design.md` §2.3.1；`pegasus` §7.4.3。
+- **现状**：`handle_fetch:667` 丢弃 `_Isolation`，LSO 恒填 `Total`。
+- **依赖**：K-02 + K-05（无事务/幂等则 `read_committed` 无意义）。
+- **工作量**：M。
+
+### `[ ]` K-14　消费 Lag / ISR / under-replicated 指标
+- **文档判据**：`pegasus` §10（消费滞后、失效分区告警）；`kafka_design.md` §4.3（监控告警）。
+- **现状**：无 `committed offset` 与 HW 的差值、无 ISR/under-replicated（单副本下后者暂无意义，但消费 Lag 可做）。
+- **目标**：`broker_metrics` 暴露每 `{Tenant, Group, Topic, Partition}` 的 lag。
+- **工作量**：M。
+
+### `[ ]` K-15　增量 Fetch 会话（`session_id`）
+- **文档判据**：Fetch v11 的会话语义；参考 `kafka.md` 的 Fetch 11。
+- **现状**：`handle_fetch:668` 丢弃 `_SessionId/_SessionEpoch/_Forgotten`，`session_id` 恒 0（sessionless，已声明）。
+- **目标**：按需实现增量会话，减少重复分区元数据；依赖 K-07 的延迟路径。
+- **工作量**：M。
+
+### `[ ]` K-16　多副本 / ISR / HW / leader-epoch（超单节点）
+- **文档判据**：`kafka_design.md` §3.3、`pegasus` §8。
+- **现状**：单 broker、HW=LSO=logStart=逻辑尾，无 ISR/leader 选举/`leader-epoch-checkpoint`。
+- **判定**：**超出本项目单节点定位**。建议在 §4.8 明确「replication factor 恒为 1，不支持多副本」，不立项；如未来要支持，工作量 XL。
+
+### `[ ]` K-17　`kafka_group` 单进程串行 → 分片
+- **证据**：`kafka_group` 是全局唯一 gen_server，所有租户/组的 Join/Sync/Heartbeat/Commit 串行。
+- **文档判据**：文档的 GroupCoordinator 为「每组一协调者」。
+- **目标**：按 `{Tenant, Group}` 分片到多个协调者进程，降低串行瓶颈。
+- **工作量**：M。
+
+---
+
+## 4. 已与文档对齐、无需整改（避免重复立项）
+
+- **RecordBatch v2 + CRC32C**：`kafka_codec.erl:183-205/229-259` 结构逐字节正确（varint、base offset/timestamp 增量、CRC 覆盖 attributes 之后全部字节、headers）。这是最该肯定的部分。
+- **分区分配在客户端**：`kafka_group.erl:262-275/332-357` 只转发 leader 方案，与文档「broker 不参与分配细节、只存方案」一致。
+- **版本协商诚实**：`kafka_conn.erl:57-63` 只广告真正实现的区间，**优于**参考实现旧版「min 一律 0」。
+- **KIP-394 空 member id 握手**：`kafka_group.erl:91-95` 已实现。
+- **再平衡屏障 + 代际 + `REBALANCE_IN_PROGRESS` + 1s 会话扫描**：`kafka_group.erl:148-153/415-432`，与文档一致。
+- **SASL/PLAIN + TLS**：`broker_security_tls` 路径已支持，**强于**参考实现（其明确不适用 TLS 生产）。
+
+---
+
+## 5. 验收基线与门禁（沿用仓库惯例）
+
+每个任务合入前须满足（与 `progress.md` 既有增量一致）：
+- 新增/更新的回归用例**能证伪**：先在坏实现上跑红、再在修复后跑绿（非空验证）。
+- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：批次 A 合入后为 2908 passed；离线 Paho 外部套件 skip 性质不变）。
+- `rebar3 dialyzer` 仅既有告警（当前为 `pulsar_conn.erl:255`），无新增。
+- `rebar3 xref` 无新增 undefined/unreachable；unused-export 维持基线。
+- `rebar3 as prod release` 装配成功。
+- 文档同步：`docs/protocol-compatibility.md` §4.8 / §5 对应行、`progress.md` 增条目（带日期与 file:line）。
+
+---
+
+## 6. 遗留决策点（需产品确认）
+
+1. **压缩依赖策略**：K-01 是只做 gzip（对齐参考、零依赖），还是引入 snappy/lz4/zstd 依赖（对齐 `kafka_design.md` 的推荐）？建议先 gzip，其余以 76 明确拒绝。
+   - **已确认（2026-12-11）**：只做 gzip（`zlib` 内置、零新依赖）；snappy/lz4/zstd 一律回 `UNSUPPORTED_COMPRESSION_TYPE(76)`。
+2. **Admin API 范围**：只做只读内省（`ListGroups`/`DescribeGroups`/`DescribeConfigs`），还是连建删主题一起做？
+3. **K-16 多副本**：确认是否永久不立项；若确认，在 §4.8 写死「replication factor = 1」。
+4. **offset 持久化后端**：K-06 复用 `broker_storage` 还是独立表？（影响 K-08 的索引设计）
