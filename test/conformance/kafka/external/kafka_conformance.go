@@ -50,6 +50,7 @@ var registry = []struct {
 	{"leave_group_frees_membership", leaveGroupFreesMembership},
 	{"sasl_plain_auth", saslPlainAuth},
 	{"compression_gzip_accepted_snappy_refused", compressionGzipAcceptedSnappyRefused},
+	{"idempotent_producer", idempotentProducer},
 }
 
 func main() {
@@ -776,6 +777,59 @@ func saslPlainAuth(e env) (string, error) {
 		return "", errors.New("wrong password was accepted")
 	}
 	return "PLAIN accepted for the right password, refused for the wrong one", nil
+}
+
+// idempotentProducer drives sarama's idempotent producer (Producer.Idempotent),
+// which only works if the broker honours the producer id it hands out in
+// InitProducerId and validates the base_sequence stamped on every batch. The
+// adapter keeps that sequence per {producer id, topic, partition} and answers a
+// retried range with the offset it already has instead of appending a copy
+// (kafka_conn_SUITE:idempotent_produce_deduplicates_a_retry pins the retry
+// path; this case proves a real client runs with idempotence enabled and that
+// its offsets stay dense).
+func idempotentProducer(e env) (string, error) {
+	cfg := baseConfig()
+	cfg.Producer.Idempotent = true
+	cfg.Producer.Partitioner = sarama.NewManualPartitioner
+	// An idempotent producer keeps one in-flight request per connection.
+	cfg.Net.MaxOpenRequests = 1
+	client, err := newClient(e, cfg)
+	if err != nil {
+		return "", err
+	}
+	defer client.Close()
+	producer, err := sarama.NewSyncProducerFromClient(client)
+	if err != nil {
+		return "", fmt.Errorf("producer: %w", err)
+	}
+
+	topic := unique("idempotent-topic")
+	for i := 0; i < 5; i++ {
+		_, offset, err := send(producer, topic, 0, "", fmt.Sprintf("idem-%d", i), nil)
+		if err != nil {
+			producer.Close()
+			return "", fmt.Errorf("send %d: %w", i, err)
+		}
+		if offset != int64(i) {
+			producer.Close()
+			return "", fmt.Errorf("message %d got offset %d", i, offset)
+		}
+	}
+	producer.Close()
+
+	messages, err := consumeN(client, topic, 0, sarama.OffsetOldest, 5)
+	if err != nil {
+		return "", err
+	}
+	for i, msg := range messages {
+		if got := string(msg.Value); got != fmt.Sprintf("idem-%d", i) {
+			return "", fmt.Errorf("message %d = %q", i, got)
+		}
+		if msg.Offset != int64(i) {
+			return "", fmt.Errorf("message %d offset = %d", i, msg.Offset)
+		}
+	}
+	return "idempotent producer: 5 messages at offsets 0..4, no duplicates", nil
 }
 
 // compressionGzipAcceptedSnappyRefused pins the 2026-12-11 compression policy:

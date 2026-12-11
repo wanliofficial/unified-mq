@@ -86,6 +86,11 @@
     groups = #{} :: #{binary() => binary()},   % group => member id
     pending_sync = #{} :: #{{binary(), binary(), binary(), integer()} => integer()},
     producer_id = 1 :: integer(),
+    %% K-05 idempotent-producer state, per `{ProducerId, Topic, Partition}'
+    %% (a broker partition is shared by every topic here, so Kafka's
+    %% per-topic-partition key needs the topic too). Only the last few batch
+    %% sequence ranges are kept, which is all a retry can ever ask about.
+    producers = #{} :: #{{integer(), binary(), integer()} => map()},
     %% S12-B (ADR-032 D7): whether this connection holds a row in
     %% `connections_current'. Metrics may be off, in which case nothing was
     %% added and `connection_closed/1' must not subtract.
@@ -480,30 +485,38 @@ handle_produce(Version, Corr, Body, St) ->
     {Acks, R2} = kafka_codec:get_int16(R1),
     {_Timeout, R3} = kafka_codec:get_int32(R2),
     {Topics, _R4} = kafka_codec:get_array(fun get_produce_topic/1, R3),
-    Responses =
-        [begin
-             {Name, Partitions} = Topic,
-             Parts = case TransactionalId of
-                         undefined ->
-                             [produce_partition(Version, Name, P, St)
-                              || P <- Partitions];
-                         _ ->
-                             %% Transactions are not implemented: refuse every
-                             %% partition with INVALID_TXN_STATE (48) instead of
-                             %% silently writing a non-transactional record.
-                             [produce_error(Version, Index, 48)
-                              || {Index, _Records} <- Partitions]
-                     end,
-             iolist_to_binary([kafka_codec:string(Name),
-                               kafka_codec:array(fun(X) -> X end, Parts)])
-         end || Topic <- Topics],
+    {Responses, St1} =
+        lists:foldl(
+          fun({Name, Partitions}, {Acc, StAcc}) ->
+                  {Parts, StNext} =
+                      produce_parts(Version, TransactionalId, Name, Partitions,
+                                    StAcc),
+                  Body1 = iolist_to_binary(
+                            [kafka_codec:string(Name),
+                             kafka_codec:array(fun(X) -> X end, Parts)]),
+                  {[Body1 | Acc], StNext}
+          end, {[], St}, Topics),
     BodyOut = iolist_to_binary(
-                [kafka_codec:array(fun(X) -> X end, Responses),
+                [kafka_codec:array(fun(X) -> X end, lists:reverse(Responses)),
                  <<0:32/signed>>]),
     case Acks of
-        0 -> {noreply, St};
-        _ -> send_response(Corr, BodyOut, St)
+        0 -> {noreply, St1};
+        _ -> send_response(Corr, BodyOut, St1)
     end.
+
+%% Every partition of a topic, threading the connection state (the idempotent
+%% producer table changes when records are appended).
+produce_parts(Version, TransactionalId, _Name, Partitions, St)
+  when TransactionalId =/= undefined ->
+    %% Transactions are not implemented: refuse every partition with
+    %% INVALID_TXN_STATE (48) instead of silently writing a non-transactional
+    %% record.
+    {[produce_error(Version, Index, 48) || {Index, _Records} <- Partitions], St};
+produce_parts(Version, undefined, Name, Partitions, St) ->
+    lists:mapfoldl(fun({Index, Records}, StAcc) ->
+                           produce_partition(Version, Name, {Index, Records},
+                                             StAcc)
+                   end, St, Partitions).
 
 get_produce_topic(Bin) ->
     {Name, R1} = kafka_codec:get_string(Bin),
@@ -518,7 +531,7 @@ get_produce_partition(Bin) ->
 produce_partition(Version, Topic, {Index, Records}, St) ->
     case Index >= 0 andalso Index < partition_count() of
         false ->
-            produce_error(Version, Index, 3);           % UNKNOWN_TOPIC_OR_PARTITION
+            {produce_error(Version, Index, 3), St};     % UNKNOWN_TOPIC_OR_PARTITION
         true ->
             %% ACL gate on the topic a record would be written to. The
             %% destination is the same `kafka/<topic>' form routing and
@@ -534,15 +547,15 @@ produce_partition(Version, Topic, {Index, Records}, St) ->
                     broker_metrics:inc(authz_failures),
                     logger:warning("kafka produce not authorized topic=~p "
                                    "principal=~p", [Topic, St#st.principal]),
-                    produce_error(Version, Index, 29);  % TOPIC_AUTHORIZATION_FAILED
+                    {produce_error(Version, Index, 29), St}; % TOPIC_AUTHORIZATION_FAILED
                 true ->
                     case kafka_codec:decode_record_batches(Records) of
                         {ok, Batches, _Tail} ->
                             append_batches(Version, Topic, Index, Batches, St);
                         {error, {unsupported_compression, _}} ->
-                            produce_error(Version, Index, 76); % UNSUPPORTED_COMPRESSION_TYPE
+                            {produce_error(Version, Index, 76), St}; % UNSUPPORTED_COMPRESSION_TYPE
                         {error, _Reason} ->
-                            produce_error(Version, Index, 2) % CORRUPT_MESSAGE
+                            {produce_error(Version, Index, 2), St} % CORRUPT_MESSAGE
                     end
             end
     end.
@@ -580,25 +593,192 @@ deny_consume(Topic, St) ->
 append_batches(Version, Topic, Partition, Batches, St) ->
     Destination = destination(Topic),
     Refs = route_refs(Destination, St),
-    Records = lists:append([Records || #{records := Records} <- Batches]),
+    case plan_idempotent(Topic, Partition, Batches, St#st.producers) of
+        {error, Code} ->
+            {produce_error(Version, Partition, Code), St};
+        {ok, [], Duplicates} ->
+            %% Every batch in the request is a retry of records already in the
+            %% log: answer the offset those records already have, append
+            %% nothing. This is what makes `acks=all' + retries idempotent
+            %% instead of duplicating.
+            {FirstOffset, _Range} = hd(Duplicates),
+            {produce_ok(Version, Partition, FirstOffset), St};
+        {ok, Append, _Duplicates} ->
+            Records = lists:append([Rs || {#{records := Rs}, _First} <- Append]),
+            do_append(Version, Topic, Partition, Destination, Refs, Records,
+                      Append, St)
+    end.
+
+do_append(Version, Topic, Partition, Destination, Refs, Records, Append, St) ->
     case prepare_records(Topic, Partition, Records, Destination, St, []) of
         {error, _Reason} = Error ->
-            produce_failure(Version, Partition, Error);
+            {produce_failure(Version, Partition, Error), St};
         {ok, Accepted} ->
             case broker_queue:append_batch(Partition, Accepted, fsync) of
                 {ok, []} ->
-                    produce_ok(Version, Partition,
-                               topic_count(Partition, Destination));
+                    {produce_ok(Version, Partition,
+                                topic_count(Partition, Destination)), St};
                 {ok, [FirstPhysical | _] = Offsets} ->
                     %% Later appends may already be visible; only this batch's
                     %% predecessors contribute to its logical base offset.
                     Base = topic_count_before(Partition, Destination, FirstPhysical),
                     dispatch_records(lists:zip(Accepted, Offsets), Partition, Refs),
-                    produce_ok(Version, Partition, Base);
+                    Producers = commit_producers(Topic, Partition, Append, Base,
+                                                 St#st.producers),
+                    {produce_ok(Version, Partition, Base),
+                     St#st{producers = Producers}};
                 {error, _Reason} = Error ->
-                    produce_failure(Version, Partition, Error)
+                    {produce_failure(Version, Partition, Error), St}
             end
     end.
+
+%%%_* Idempotent producer (K-05) ------------------------------------------
+
+%% Keep this many batch ranges per producer: a retry can only ask about
+%% something recent, and Kafka's own producer state is bounded the same way.
+-define(PRODUCER_HISTORY, 5).
+
+%% Split a produce request's batches into "append these" and "this range is
+%% already in the log, answer with the original offset".
+%%
+%% Kafka's sequence contract, per `{ProducerId, Topic, Partition}' (the topic
+%% is part of the key here because a broker partition holds every topic):
+%%   * seq == last + 1  -> append;
+%%   * seq =< last      -> a retry: if the whole range was appended before,
+%%                         answer its base offset, otherwise the sequence is
+%%                         too old to answer -> OUT_OF_ORDER_SEQUENCE_NUMBER;
+%%   * seq > last + 1   -> OUT_OF_ORDER_SEQUENCE_NUMBER (45), nothing appended;
+%%   * a lower producer epoch than the stored one is fenced with
+%%     INVALID_PRODUCER_EPOCH (47); a higher epoch resets the sequence.
+%% Batches without producer state (`producer_id' or `base_sequence' = -1) are
+%% appended untouched: that client did not opt into idempotence.
+%%
+%% Validation covers the whole request before anything is written, so a
+%% rejected request never leaves a prefix behind -- the same guarantee the
+%% rest of the produce path gives.
+plan_idempotent(Topic, Partition, Batches, Producers) ->
+    plan_idempotent(Batches, {Topic, Partition}, Producers, [], []).
+
+plan_idempotent([], _Key, _Producers, Append, Duplicates) ->
+    {ok, lists:reverse(Append), lists:reverse(Duplicates)};
+plan_idempotent([#{producer_id := Pid, producer_epoch := Epoch,
+                   base_sequence := Seq, records := Records} = Batch | Rest],
+                {Topic, Partition} = Key, Producers, Append, Duplicates) ->
+    Count = length(Records),
+    case Pid >= 0 andalso Seq >= 0 of
+        false ->
+            plan_idempotent(Rest, Key, Producers, [{Batch, Seq} | Append],
+                            Duplicates);
+        true ->
+            Key1 = {Pid, Topic, Partition},
+            Prev = maps:get(Key1, Producers, undefined),
+            case idempotent_step(Prev, Epoch, Seq, Count) of
+                {error, Code} ->
+                    {error, Code};
+                {duplicate, BaseOffset} ->
+                    plan_idempotent(Rest, Key, Producers,
+                                    Append, [{BaseOffset, {Seq, Seq + Count - 1}}
+                                             | Duplicates]);
+                append ->
+                    Producers1 = remember_range(Key1, Prev, Epoch, Seq, Count,
+                                                Producers),
+                    plan_idempotent(Rest, Key, Producers1,
+                                    [{Batch, Seq} | Append], Duplicates)
+            end
+    end.
+
+idempotent_step(undefined, _Epoch, 0, _Count) ->
+    append;
+idempotent_step(undefined, _Epoch, _Seq, _Count) ->
+    %% A fresh producer id must start at sequence 0.
+    {error, 45};                                    % OUT_OF_ORDER_SEQUENCE_NUMBER
+idempotent_step(#{epoch := Stored}, Epoch, _Seq, _Count) when Epoch < Stored ->
+    {error, 47};                                    % INVALID_PRODUCER_EPOCH
+idempotent_step(#{epoch := Stored}, Epoch, Seq, _Count) when Epoch > Stored ->
+    case Seq of
+        0 -> append;                                 % new epoch: sequence restarts
+        _ -> {error, 45}
+    end;
+idempotent_step(#{batches := Batches}, _Epoch, Seq, Count) ->
+    Last = case Batches of
+               [{_First, LastSeq, _Base} | _] -> LastSeq;
+               [] -> -1
+           end,
+    case Seq of
+        _ when Seq =:= Last + 1 ->
+            append;
+        _ when Seq =< Last ->
+            case find_range(Batches, Seq, Seq + Count - 1) of
+                {ok, -1} -> {error, 45};   % planned but not yet appended
+                {ok, BaseOffset} -> {duplicate, BaseOffset};
+                error -> {error, 45}
+            end;
+        _ ->
+            {error, 45}
+    end.
+
+find_range([], _First, _Last) ->
+    error;
+find_range([{RangeFirst, RangeLast, BaseOffset} | _Rest], First, Last)
+  when RangeFirst =< First, RangeLast >= Last ->
+    {ok, BaseOffset};
+find_range([_ | Rest], First, Last) ->
+    find_range(Rest, First, Last).
+
+%% Provisional state for the batches planned so far in this request. The base
+%% offset of a batch is only known after the append, so it is filled in by
+%% commit_producers/5 (-1 meanwhile; a retry of a batch from the same request
+%% is refused rather than answered with a bogus offset).
+remember_range(Key, Prev, Epoch, First, Count, Producers) ->
+    Entries = case Prev of
+                  #{epoch := Epoch, batches := Bs} -> Bs;
+                  _ -> []                                   % new epoch
+              end,
+    Producers#{Key => #{epoch => Epoch,
+                        batches => lists:sublist([{First, First + Count - 1, -1}
+                                                  | Entries], ?PRODUCER_HISTORY)}}.
+
+%% Once the append returned the base offset, record where each planned batch
+%% actually landed so a later retry can be answered. `Offset' walks forward by
+%% each batch's record count, matching the single append_batch/3 call.
+commit_producers(Topic, Partition, Append, Base, Producers) ->
+    {Producers1, _Next} =
+        lists:foldl(
+          fun({#{producer_id := Pid, base_sequence := Seq,
+                 producer_epoch := Epoch, records := Records}, First},
+              {Ps, Offset}) ->
+                  Key = {Pid, Topic, Partition},
+                  Count = length(Records),
+                  Ps1 = case Pid >= 0 andalso Seq >= 0 of
+                            false ->
+                                %% A batch without producer state is not part
+                                %% of the dedup contract: no entry, but it
+                                %% still consumes offsets.
+                                Ps;
+                            true ->
+                                %% The planned entry from remember_range/6
+                                %% still carries the placeholder -1: drop it,
+                                %% only appended ranges are answerable (a retry
+                                %% of a planned-but-unappended batch must be
+                                %% refused, never answered with a bogus offset).
+                                Entries0 =
+                                    case maps:get(Key, Ps, undefined) of
+                                        #{epoch := Epoch, batches := Bs} -> Bs;
+                                        _ -> []
+                                    end,
+                                Entries = [E || {_, _, Off} = E <- Entries0,
+                                                Off =/= -1],
+                                Ps#{Key =>
+                                        #{epoch => Epoch,
+                                          batches =>
+                                              lists:sublist(
+                                                [{First, First + Count - 1,
+                                                  Offset} | Entries],
+                                                ?PRODUCER_HISTORY)}}
+                        end,
+                  {Ps1, Offset + Count}
+          end, {Producers, Base}, Append),
+    Producers1.
 
 prepare_records(_Topic, _Partition, [], _Destination, _St, Acc) ->
     {ok, lists:reverse(Acc)};

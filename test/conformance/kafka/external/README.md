@@ -8,7 +8,7 @@ S5 的第三方客户端证据是 **官方 Java 客户端**（`test/protocol-com
 
 | 文件 | 作用 |
 |---|---|
-| `kafka_conformance.go` | 12 个契约 case 的驱动，只用公开 API（`Client` / `SyncProducer` / `Consumer` / `ConsumerGroup`），不手写线协议 |
+| `kafka_conformance.go` | 13 个契约 case 的驱动，只用公开 API（`Client` / `SyncProducer` / `Consumer` / `ConsumerGroup`），不手写线协议 |
 | `kafka_sarama_conformance_SUITE.erl` | CT 套件：每 case 独立 broker（`port => 0`）+ 独立数据目录；工具链缺失整包 `{skip,_}` |
 | `go.mod` / `go.sum` | 钉死依赖图，离线可复现（`GOPROXY=off` 也能构建） |
 | `run.sh` | 对**已运行** broker 手工复跑全部 case |
@@ -25,14 +25,15 @@ test/conformance/kafka/external/run.sh 127.0.0.1 <port> [case]
 
 `go` 缺失、或离线模块缓存满足不了 `go.mod` 的依赖图时，套件/脚本都以 **skip（退出码 2）** 收场，不会把门禁打红。
 
-## 12 个 case（逐条对账 `docs/protocol-compatibility.md` §4.8）
+## 13 个 case（逐条对账 `docs/protocol-compatibility.md` §4.8）
 
 `metadata_and_partitions`（Metadata 报 1 个 broker / 2 个分区 / leader 地址）、`produce_consume`（payload 往返与 offset）、
 `key_roundtrip`（record key）、`headers_roundtrip`（record headers，CloudEvents 场景）、`offsets_are_sequential`（10 条 0..9 连续，
 newest = 10）、`consume_from_newest`（tail consumer 只看到 offset 3）、`consumer_group_delivers`（一个成员收全 6 条、无重复）、
 `consumer_group_commits_and_resumes`（提交后新会话 0 重投）、`consumer_group_two_members`（两个成员各拿一个分区、3/3 不重复）、
 `leave_group_frees_membership`（LeaveGroup 后新成员拿到两个分区）、`sasl_plain_auth`（正确口令通过 / 错误口令被拒）、
-`compression_gzip_accepted_snappy_refused`（gzip 批必须解码/存储/回放一致；未实现的 snappy 必须被拒，而不是静默写坏数据）
+`compression_gzip_accepted_snappy_refused`（gzip 批必须解码/存储/回放一致；未实现的 snappy 必须被拒，而不是静默写坏数据）、
+`idempotent_producer`（`Producer.Idempotent = true` + `Net.MaxOpenRequests = 1`：5 条消息 offset 恰为 0..4、读回无重复，钉住服务端按 `base_sequence` 去重）
 
 ## 这套件逼出来的适配器改动
 

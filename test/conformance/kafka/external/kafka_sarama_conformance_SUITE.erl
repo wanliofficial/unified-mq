@@ -46,7 +46,8 @@ all() ->
      consumer_group_two_members,
      leave_group_frees_membership,
      sasl_plain_auth,
-     compression_gzip_accepted_snappy_refused].
+     compression_gzip_accepted_snappy_refused,
+     idempotent_producer].
 
 %%%_* CT scaffolding -----------------------------------------------------------
 
@@ -153,6 +154,7 @@ leave_group_frees_membership(Config) ->
     run_case(leave_group_frees_membership, Config).
 compression_gzip_accepted_snappy_refused(Config) ->
     run_case(compression_gzip_accepted_snappy_refused, Config).
+idempotent_producer(Config) -> run_case(idempotent_producer, Config).
 
 %% The one case that demands credentials: the broker refuses every request
 %% until PLAIN authentication succeeds, so a passing run also proves the gate

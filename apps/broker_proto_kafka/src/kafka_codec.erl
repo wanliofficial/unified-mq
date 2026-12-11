@@ -35,8 +35,8 @@
          uvarint/1, varint/1, varlong/1,
          compact_string/1, compact_array/2, tagged_fields/1,
          %% record batch
-         encode_record_batch/2, encode_record_batch/3, decode_record_batches/1,
-         crc32c/1]).
+         encode_record_batch/2, encode_record_batch/3, encode_record_batch/4,
+         decode_record_batches/1, crc32c/1]).
 
 %%%_* Scalars -------------------------------------------------------------
 
@@ -199,6 +199,16 @@ encode_record_batch(BaseOffset, Records) ->
 encode_record_batch(_BaseOffset, [], _Compression) ->
     <<>>;
 encode_record_batch(BaseOffset, Records, Compression) ->
+    encode_record_batch(BaseOffset, Records, Compression, #{}).
+
+%% @doc Encode a v2 RecordBatch carrying the idempotent-producer header.
+%% `Producer' is `#{producer_id := integer(), producer_epoch := integer(),
+%% base_sequence := integer()}'; the defaults are `-1' ("no producer state"),
+%% exactly what a non-idempotent client sends. The receiver validates the
+%% sequence per `{ProducerId, Topic, Partition}' and drops retries.
+encode_record_batch(_BaseOffset, [], _Compression, _Producer) ->
+    <<>>;
+encode_record_batch(BaseOffset, Records, Compression, Producer) ->
     Last = lists:last(Records),
     BaseTs = lists:min([maps:get(timestamp, R) || R <- Records]),
     MaxTs = lists:max([maps:get(timestamp, R) || R <- Records]),
@@ -206,15 +216,18 @@ encode_record_batch(BaseOffset, Records, Compression) ->
     Encoded = iolist_to_binary([encode_record(BaseOffset, BaseTs, R)
                                 || R <- Records]),
     {Attributes, Payload} = compress_record_bytes(Compression, Encoded),
+    ProducerId = maps:get(producer_id, Producer, -1),
+    ProducerEpoch = maps:get(producer_epoch, Producer, -1),
+    BaseSequence = maps:get(base_sequence, Producer, -1),
     %% The CRC covers everything after the CRC field: attributes onwards.
     %% partitionLeaderEpoch and magic sit before it and are not covered.
     Checked = <<Attributes:16/signed,
                 LastDelta:32/signed,
                 BaseTs:64/signed,
                 MaxTs:64/signed,
-                -1:64/signed,                 % producer id: unknown
-                -1:16/signed,                 % producer epoch
-                -1:32/signed,                 % base sequence
+                ProducerId:64/signed,         % producer id: -1 = none
+                ProducerEpoch:16/signed,
+                BaseSequence:32/signed,
                 (length(Records)):32/signed,
                 Payload/binary>>,
     Crc = crc32c(Checked),
@@ -268,15 +281,23 @@ decode_record_batches(Bin) ->
 
 decode_batch_body(BaseOffset, 2, <<Attributes:16/signed,
                                 _LastDelta:32/signed, BaseTs:64/signed,
-                                _MaxTs:64/signed, _Pid:64/signed, _Pepoch:16/signed,
-                                _Seq:32/signed, Count:32/signed, RecordsBin/binary>>,
+                                _MaxTs:64/signed, ProducerId:64/signed,
+                                ProducerEpoch:16/signed, BaseSequence:32/signed,
+                                Count:32/signed, RecordsBin/binary>>,
                    Tail, Acc) ->
     case decompress_record_bytes(Attributes band 7, RecordsBin) of
         {ok, Raw} ->
             case decode_records(BaseOffset, BaseTs, Count, Raw, Tail, []) of
                 {ok, Records, Tail2} ->
                     decode_record_batches_acc(
-                      Tail2, [#{base_offset => BaseOffset, records => Records} | Acc]);
+                      Tail2,
+                      [#{base_offset => BaseOffset,
+                         %% Idempotent-producer header: -1 when the client sent
+                         %% no producer state (kafka_conn then skips dedup).
+                         producer_id => ProducerId,
+                         producer_epoch => ProducerEpoch,
+                         base_sequence => BaseSequence,
+                         records => Records} | Acc]);
                 {error, _} = Error ->
                     Error
             end;

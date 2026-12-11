@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；批次 B–D 未开始。四份遗留决策见 §6。
+**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；**批次 B 进行中——K-05 已落地**，K-06 待 §6 第 4 条（持久化后端）决策、K-07 未开始；批次 C–D 未开始。四份遗留决策见 §6。
 
 ---
 
@@ -112,7 +112,7 @@
 
 ## 2. P1 —— 核心机制缺失（「不全」，需小型设计/中等工作量）
 
-### `[ ]` K-05　幂等去重（PID + sequence）
+### `[x]` K-05　幂等去重（PID + sequence）
 - **类型**：不全。
 - **证据**：`handle_init_producer_id` 只发号；`Produce` 从不校验 `sequence`；编码固定 `producer id/epoch/base sequence = -1`（`kafka_codec.erl:197-199`），解码批头 `_Pid/_Pepoch/_Seq` 被丢弃（`kafka_codec.erl:250`）。
 - **文档判据**：`kafka_design.md` §2.3.2 / §3.2.2 `.snapshot`（生产者状态快照「支持幂等/事务」）；`pegasus` §7.4.2（`SN_new = SN_old+1` 才接受、重复丢弃、跳号抛 `OutOfOrderSequence`）。
@@ -121,6 +121,10 @@
 - **修复方向**：codec 解出批头三字段；`kafka_conn` 增生产者状态表（进程内或 `broker_storage`）；produce 路径接入校验。**依赖 K-01 的批头解析改造**。
 - **验收**：新用例——seq 连续接受、重复 seq 幂等（同 offset、库中只一条）、跳号回 45；sarama/Java 幂等生产者可启用。
 - **工作量/依赖**：L / K-01。
+- **落地（2026-12-11，批次 B）**：`kafka_codec:encode_record_batch/4` 接受 `#{producer_id, producer_epoch, base_sequence}`（缺省 -1，即非幂等客户端），`decode_record_batches/1` 把批头三字段带回批 map（此前丢弃）；`kafka_conn` 增 `#st.producers`，键为 `{ProducerId, Topic, Partition}`——比 Kafka 的 `<PID, 分区>` 多一维 `Topic`，因为本适配器一个 broker 分区承载**所有** topic，只用 PID+分区会让两个 topic 的同号生产者互相污染序列。每个键保留最近 **5** 个批序列区间（`?PRODUCER_HISTORY`），重试只可能问最近的区间，状态因此有界。
+- **落地口径**：`seq == last+1` → 追加；`seq =< last` 且整个区间都追加过 → **回原 base offset、不追加**；区间未知（太旧）或 `seq > last+1` → `OUT_OF_ORDER_SEQUENCE_NUMBER(45)`；epoch 低于已见 → `INVALID_PRODUCER_EPOCH(47)`，高于已见 → 序列从 0 重开（新实例复用号不会被误判为重试）；`producer_id` 或 `base_sequence` 为 -1 的批**永不**去重（客户端未开启幂等，两批相同记录就是两条）。**整条请求先全部校验再追加**，被拒请求不会留下半截前缀。
+- **状态位置**：生产者表在**连接进程**内（`#st.producers`），不在 `broker_storage`：幂等是「同一 TCP 会话内重试」的协议契约，Kafka 的生产者状态也随 leader 变更失效；重连后客户端重新 `InitProducerId`（epoch 重置），旧表无须跨连接。代价见 §4.8 限制（重连后不再去重旧序列）。
+- **回归用例**：`kafka_conn_SUITE:idempotent_produce_deduplicates_a_retry`（重发同批 → 同 offset 且库里仍 2 条；跳号回 45 且不追加；`-1` 批头仍逐条追加）、`producer_epoch_fences_older_batches`（epoch 2 → 1 回 47、epoch 3 从 0 重开）。源码级变异（`idempotent_step` 恒 `append`）让两例分别红在 `{0,0}≠{0,2}` 与 `{47,-1}≠{0,1}`。外部证据：sarama 套件新增 `idempotent_producer`（`Producer.Idempotent=true`，5 条 offset 0..4、无重复），12→13 例全 PASS。
 
 ### `[ ]` K-06　消费位移持久化
 - **类型**：不全（§4.8 已声明「offset 内存态」）。
@@ -220,7 +224,7 @@
 
 每个任务合入前须满足（与 `progress.md` 既有增量一致）：
 - 新增/更新的回归用例**能证伪**：先在坏实现上跑红、再在修复后跑绿（非空验证）。
-- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：批次 A 合入后为 2908 passed；离线 Paho 外部套件 skip 性质不变）。
+- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：K-05 合入后为 2911 passed；离线 Paho 外部套件 skip 性质不变）。
 - `rebar3 dialyzer` 仅既有告警（当前为 `pulsar_conn.erl:255`），无新增。
 - `rebar3 xref` 无新增 undefined/unreachable；unused-export 维持基线。
 - `rebar3 as prod release` 装配成功。

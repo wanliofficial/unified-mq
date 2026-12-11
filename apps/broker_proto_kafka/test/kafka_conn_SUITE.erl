@@ -46,6 +46,8 @@ all() ->
      transactional_produce_is_refused,
      fetch_out_of_range_is_reported,
      list_offsets_by_timestamp,
+     idempotent_produce_deduplicates_a_retry,
+     producer_epoch_fences_older_batches,
      empty_topic_fetch_is_empty,
      unknown_partition_is_an_error,
      find_coordinator_points_here,
@@ -601,6 +603,56 @@ list_offsets_by_timestamp(Config) ->
     ?assertEqual(2, list_offset_at(C, Topic, 0, 2500)),
     ?assertEqual(2, list_offset_at(C, Topic, 0, 3000)),
     ?assertEqual(-1, list_offset_at(C, Topic, 0, 3001)),
+    ok.
+
+%% K-05: an idempotent producer's retry must not duplicate. The batch header
+%% carries producer_id/epoch/base_sequence; the receiver remembers the sequence
+%% range per {ProducerId, Topic, Partition} (Kafka's key, plus the topic because
+%% a broker partition here holds every topic). A retried range is answered with
+%% the offset the records already have, a gap is OUT_OF_ORDER_SEQUENCE_NUMBER
+%% (45) and appends nothing, and a batch without producer state (the default
+%% `-1' header) is never deduplicated.
+idempotent_produce_deduplicates_a_retry(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.idem">>,
+    Batch = idempotent_batch(7, 0, 0, [<<"a">>, <<"b">>]),
+    ?assertEqual({0, 0}, produce_batch(C, Topic, 0, Batch)),
+    %% The same producer re-sends the same sequence range: a retry.
+    ?assertEqual({0, 0}, produce_batch(C, Topic, 0, Batch)),
+    ?assertMatch({2, [#{offset := 0, value := <<"a">>},
+                      #{offset := 1, value := <<"b">>}]},
+                 fetch(C, Topic, 0, 0)),
+    %% A gap in the sequence is refused and appends nothing.
+    ?assertEqual({45, -1},
+                 produce_batch(C, Topic, 0,
+                               idempotent_batch(7, 0, 5, [<<"gap">>]))),
+    ?assertEqual(2, element(1, fetch(C, Topic, 0, 0))),
+    %% The next sequence continues where the log ends.
+    ?assertEqual({0, 2},
+                 produce_batch(C, Topic, 0, idempotent_batch(7, 0, 2, [<<"c">>]))),
+    %% No producer state: the client opted out of idempotence, so two
+    %% identical batches are two records (the pre-existing behaviour).
+    Plain = iolist_to_binary(kafka_codec:encode_record_batch(0, records(0, [<<"p">>]))),
+    ?assertEqual({0, 3}, produce_batch(C, Topic, 0, Plain)),
+    ?assertEqual({0, 4}, produce_batch(C, Topic, 0, Plain)),
+    ?assertEqual(5, element(1, fetch(C, Topic, 0, 0))),
+    ok.
+
+%% K-05: a producer epoch the broker has already moved past is fenced with
+%% INVALID_PRODUCER_EPOCH (47); a higher epoch starts the sequence over at 0.
+%% Without this a restarted producer that reused a sequence number would be
+%% mistaken for a retry and silently dropped.
+producer_epoch_fences_older_batches(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.epoch">>,
+    ?assertEqual({0, 0},
+                 produce_batch(C, Topic, 0, idempotent_batch(11, 2, 0, [<<"e2">>]))),
+    ?assertEqual({47, -1},
+                 produce_batch(C, Topic, 0, idempotent_batch(11, 1, 1, [<<"stale">>]))),
+    ?assertEqual({0, 1},
+                 produce_batch(C, Topic, 0, idempotent_batch(11, 3, 0, [<<"e3">>]))),
+    ?assertMatch({2, [#{value := <<"e2">>}, #{value := <<"e3">>}]},
+                 fetch(C, Topic, 0, 0)),
     ok.
 
 empty_topic_fetch_is_empty(Config) ->
@@ -1424,6 +1476,14 @@ records(BaseOffset, Items) ->
                        end,
               Record#{offset => BaseOffset + N - 1, timestamp => 1000 + N - 1}
       end, lists:seq(1, length(Items)), Items).
+
+%% A v2 batch carrying the idempotent-producer header (K-05).
+idempotent_batch(ProducerId, Epoch, BaseSequence, Values) ->
+    iolist_to_binary(
+      kafka_codec:encode_record_batch(
+        0, records(0, Values), none,
+        #{producer_id => ProducerId, producer_epoch => Epoch,
+          base_sequence => BaseSequence})).
 
 produce_one(C, Topic, Partition, Key, Value) ->
     Records = [#{offset => 0, timestamp => erlang:system_time(millisecond),

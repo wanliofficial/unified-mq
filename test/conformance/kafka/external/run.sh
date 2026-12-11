@@ -35,6 +35,7 @@ CASES=(
   leave_group_frees_membership
   sasl_plain_auth
   compression_gzip_accepted_snappy_refused
+  idempotent_producer
 )
 if [ -n "$ONLY" ]; then
   CASES=("$ONLY")
