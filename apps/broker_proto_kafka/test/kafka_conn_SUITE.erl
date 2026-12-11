@@ -50,6 +50,10 @@ all() ->
      producer_epoch_fences_older_batches,
      empty_topic_fetch_is_empty,
      unknown_partition_is_an_error,
+     %% K-07 delayed Fetch (max_wait / min_bytes)
+     fetch_wakes_when_a_record_arrives,
+     fetch_times_out_at_max_wait_when_min_bytes_unmet,
+     fetch_min_bytes_gate_returns_immediately_when_met,
      find_coordinator_points_here,
      consumer_group_join_sync_heartbeat,
      concurrent_member_syncs_keep_response_correlations,
@@ -661,6 +665,79 @@ empty_topic_fetch_is_empty(Config) ->
     ?assertEqual(0, High),
     ?assertEqual([], Records),
     ok.
+
+%% K-07: a Fetch that cannot meet `min_bytes' on an empty log parks. A
+%% publish from another connection wakes it well before `max_wait', and the
+%% reply carries the freshly produced record. With no parking (the pre-K-07
+%% adapter) the empty Fetch would have returned immediately with no record.
+fetch_wakes_when_a_record_arrives(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.wake">>,
+    Other = connect(Config),
+    Start = erlang:monotonic_time(millisecond),
+    %% Send the Fetch but read nothing yet; on an empty log it must park.
+    _Corr = send_request(C, 1, 11, fetch_body_opts(Topic, 0, 0, 30000, 1)),
+    %% Give the server time to park and register its wake-up subscription.
+    timer:sleep(150),
+    {0, _} = produce_one(Other, Topic, 0, undefined, <<"late">>),
+    {High, Records} = read_fetch(C),
+    Elapsed = erlang:monotonic_time(millisecond) - Start,
+    ?assertEqual(1, High),
+    ?assertMatch([#{offset := 0, value := <<"late">>}], Records),
+    %% Woken by the record, not by the 30s deadline.
+    ?assert(Elapsed < 5000),
+    ok.
+
+%% K-07: `min_bytes' that can never be met turns the Fetch into a wait until
+%% `max_wait', after which it answers empty -- exactly Kafka's contract.
+fetch_times_out_at_max_wait_when_min_bytes_unmet(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.timeout">>,
+    Start = erlang:monotonic_time(millisecond),
+    %% Empty log + `min_bytes' that never arrives: the Fetch waits out the
+    %% full `max_wait' and then answers empty, exactly as Kafka does.
+    {High, Records} = fetch(C, Topic, 0, 0, 200, 1048576),
+    Elapsed = erlang:monotonic_time(millisecond) - Start,
+    ?assertEqual(0, High),
+    ?assertMatch([], Records),
+    %% It waited for the deadline rather than returning immediately.
+    ?assert(Elapsed >= 150),
+    ok.
+
+%% K-07: when the bytes already in the log satisfy `min_bytes', the Fetch
+%% does NOT park -- it answers on the spot with the record.
+fetch_min_bytes_gate_returns_immediately_when_met(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.gate">>,
+    Other = connect(Config),
+    {0, _} = produce_one(Other, Topic, 0, undefined, <<"hello">>),
+    Start = erlang:monotonic_time(millisecond),
+    %% max_wait is large; a correct `min_bytes' check must not wait it out.
+    {High, Records} = fetch(C, Topic, 0, 0, 30000, 1),
+    Elapsed = erlang:monotonic_time(millisecond) - Start,
+    ?assertEqual(1, High),
+    ?assertMatch([#{offset := 0, value := <<"hello">>}], Records),
+    ?assert(Elapsed < 500),
+    ok.
+
+%% Like fetch/4 but with an explicit max_wait and min_bytes.
+fetch(C, Topic, Partition, Offset, MaxWait, MinBytes) ->
+    Resp = request(C, 1, 11,
+                   fetch_body_opts(Topic, Partition, Offset, MaxWait, MinBytes)),
+    {ok, [#{partitions := [#{error := Error, high := High,
+                             records := Records}]}]} = parse_fetch(Resp),
+    ?assertEqual(0, Error),
+    {High, Records}.
+
+%% Read the reply to a Fetch that was sent with `send_request/4' (i.e. the
+%% request and its response are read in separate steps, needed to interpose
+%% a produce between them for the wake-up case).
+read_fetch(C) ->
+    {_Corr, Resp} = recv_response_any(C#c.s),
+    {ok, [#{partitions := [#{error := Error, high := High,
+                             records := Records}]}]} = parse_fetch(Resp),
+    ?assertEqual(0, Error),
+    {High, Records}.
 
 unknown_partition_is_an_error(Config) ->
     C = connect(Config),
@@ -1568,10 +1645,15 @@ fetch_raw(C, Topic, Partition, Offset) ->
     {Error, High, Records}.
 
 fetch_body(Topic, Partition, Offset) ->
+    fetch_body_opts(Topic, Partition, Offset, 100, 1).
+
+%% Same as `fetch_body/3' but with an explicit `max_wait' (ms) and
+%% `min_bytes', so a test can drive the delayed-operation behaviour.
+fetch_body_opts(Topic, Partition, Offset, MaxWait, MinBytes) ->
     iolist_to_binary(
       [kafka_codec:int32(-1),                      % replica id
-       kafka_codec:int32(100),                     % max wait
-       kafka_codec:int32(1),                       % min bytes
+       kafka_codec:int32(MaxWait),                 % max wait
+       kafka_codec:int32(MinBytes),                % min bytes
        kafka_codec:int32(1048576),                 % max bytes
        kafka_codec:int8(0),                        % isolation
        kafka_codec:int32(0),                       % session id

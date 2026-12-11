@@ -57,6 +57,11 @@
 -define(SASL_HANDSHAKE, 17).
 -define(SASL_AUTHENTICATE, 36).
 
+%% K-07: upper bound on a parked Fetch. A client may ask for any `max_wait';
+%% the connection (and every request queued behind it) stays occupied for at
+%% most this long.
+-define(FETCH_MAX_WAIT_MS, 30000).
+
 %% Advertised versions: exactly what this module implements.
 %% Advertised `{ApiKey, MinVersion, MaxVersion}'. Every range is the honest set
 %% of versions this adapter actually dispatches: advertising `min = 0' for a
@@ -91,6 +96,14 @@
     %% per-topic-partition key needs the topic too). Only the last few batch
     %% sequence ranges are kept, which is all a retry can ever ask about.
     producers = #{} :: #{{integer(), binary(), integer()} => map()},
+    %% K-07 delayed Fetch. A Fetch that cannot meet `min_bytes' right away
+    %% parks here; the socket stops being read (no further requests are
+    %% dispatched) so the response order stays the request order, and a
+    %% wake-up subscription or the deadline resumes it.
+    pending_fetch = undefined :: undefined | map(),
+    %% K-07 wake-up subscription shared by every parked Fetch on this
+    %% connection: one client id, one router filter per destination fetched.
+    fetch_watch = undefined :: undefined | map(),
     %% S12-B (ADR-032 D7): whether this connection holds a row in
     %% `connections_current'. Metrics may be off, in which case nothing was
     %% added and `connection_closed/1' must not subtract.
@@ -111,6 +124,7 @@ init({Ref, Transport, _Opts}) ->
              counted = broker_metrics:connection_opened()}}.
 
 terminate(_Reason, #st{groups = Groups, counted = Counted} = St) ->
+    release_fetch(St),
     ok = broker_metrics:connection_closed(Counted),
     ok = broker_admission:release(St#st.admission),
     %% MQ-17 #10: drop this session from the revocation index on every ending.
@@ -160,6 +174,16 @@ handle_info({kafka_sync_result, {Tenant, Group}, Generation, MemberId, Assignmen
         error ->
             {noreply, St}
     end;
+handle_info({broker_deliver, ClientId, _QoS, _Refs, _Delivery},
+            #st{pending_fetch = #{client_id := ClientId}} = St) ->
+    %% K-07: a record landed on a destination this connection is parked on.
+    %% Re-evaluate; a parked Fetch stays parked when it still cannot meet
+    %% `min_bytes', with its original deadline.
+    wake_fetch(St);
+handle_info({fetch_timeout, ClientId},
+            #st{pending_fetch = #{client_id := ClientId}} = St) ->
+    %% K-07: `max_wait' expired. Answer with whatever is in the log.
+    wake_fetch(St);
 handle_info(broker_revocation_evict, St) ->
     %% MQ-17 #10: the revoked principal names this session. There is no
     %% close-frame stage in the Kafka protocol here; stop and let ranch close
@@ -175,6 +199,10 @@ code_change(_OldVsn, St, _Extra) -> {ok, St}.
 on_data(Data, St) ->
     case parse(<<(St#st.buffer)/binary, Data/binary>>, St#st{buffer = <<>>}) of
         {noreply, St1} -> rearm(St1);
+        {parked, St1} ->
+            %% K-07: do not rearm -- the socket stays passive, so a later
+            %% request cannot overtake the parked Fetch response.
+            {noreply, St1};
         Other -> Other
     end.
 
@@ -188,6 +216,10 @@ parse(<<Size:32/signed, Rest/binary>>, St) when byte_size(Rest) >= Size ->
     <<Payload:Size/binary, Tail/binary>> = Rest,
     case handle_request(Payload, St) of
         {noreply, St1} -> parse(Tail, St1);
+        {parked, St1} ->
+            %% K-07: keep the unparsed tail; it is dispatched, in order, once
+            %% the parked Fetch has been answered.
+            {parked, St1#st{buffer = Tail}};
         Stop -> Stop
     end;
 parse(Buffer, St) ->
@@ -860,9 +892,22 @@ produce_error_tail(_Version) ->
 %%%_* Fetch ---------------------------------------------------------------
 
 handle_fetch(Corr, Body, St) ->
+    handle_fetch(Corr, Body, St, undefined, false).
+
+%% K-07 delayed operation (`max_wait' / `min_bytes'). `Deadline' is the
+%% monotonic millisecond by which the reply must be sent even if `min_bytes'
+%% was never reached: it is minted on the first attempt and reused by every
+%% wake-up, so a spurious wake does not restart the wait. `Force' answers now.
+%%
+%% While parked, the connection stops reading the socket (see `on_data/2'),
+%% so responses stay in request order -- the same FIFO the Java client's
+%% `inFlightRequests' requires. The price is that a pipelined request behind a
+%% parked Fetch waits up to `max_wait'; clients that pipeline (producers) do
+%% not send Fetch, and a consumer fetches one partition set at a time.
+handle_fetch(Corr, Body, St, Deadline0, Force0) ->
     {_ReplicaId, R1} = kafka_codec:get_int32(Body),
-    {_MaxWait, R2} = kafka_codec:get_int32(R1),
-    {_MinBytes, R3} = kafka_codec:get_int32(R2),
+    {MaxWait, R2} = kafka_codec:get_int32(R1),
+    {MinBytes, R3} = kafka_codec:get_int32(R2),
     {MaxBytes, R4} = kafka_codec:get_int32(R3),
     {_Isolation, R5} = kafka_codec:get_int8(R4),
     {_SessionId, R6} = kafka_codec:get_int32(R5),
@@ -870,19 +915,130 @@ handle_fetch(Corr, Body, St) ->
     {Topics, R8} = kafka_codec:get_array(fun get_fetch_topic/1, R7),
     {_Forgotten, R9} = kafka_codec:get_array(fun get_forgotten/1, R8),
     {_Rack, _R10} = kafka_codec:get_string(R9),
-    Responses =
+    Evaluated =
         [begin
              {Name, Parts} = Topic,
-             Encoded = [fetch_partition(Name, P, MaxBytes, St) || P <- Parts],
-             iolist_to_binary([kafka_codec:string(Name),
-                               kafka_codec:array(fun(X) -> X end, Encoded)])
+             PartitionResults =
+                 [fetch_partition(Name, P, MaxBytes, St) || P <- Parts],
+             Encoded = [Bin || {Bin, _Info} <- PartitionResults],
+             {iolist_to_binary(
+                [kafka_codec:string(Name),
+                 kafka_codec:array(fun(X) -> X end, Encoded)]),
+              [Info || {_Bin, Info} <- PartitionResults]}
          end || Topic <- Topics],
-    BodyOut = iolist_to_binary(
-                [<<0:32/signed>>,                    % throttle
-                 <<0:16/signed>>,                    % error: NONE (top level)
-                 <<0:32/signed>>,                    % session id: sessionless
-                 kafka_codec:array(fun(X) -> X end, Responses)]),
-    send_response(Corr, BodyOut, St).
+    Infos = lists:append([I || {_Bin, I} <- Evaluated]),
+    Bytes = lists:sum([maps:get(bytes, I) || I <- Infos]),
+    HasError = lists:any(fun(#{error := Code}) -> Code =/= 0 end, Infos),
+    Now = erlang:monotonic_time(millisecond),
+    Wait = max(0, min(MaxWait, ?FETCH_MAX_WAIT_MS)),
+    Deadline = case Deadline0 of
+                   undefined -> Now + Wait;
+                   _ -> Deadline0
+               end,
+    %% `min_bytes = 0' means "do not wait", exactly as Kafka reads it. An
+    %% error (unknown partition, OFFSET_OUT_OF_RANGE, ACL denial) is a
+    %% definitive answer and must not park either.
+    Ready = Force0 orelse Now >= Deadline orelse HasError
+            orelse MinBytes =< 0 orelse Bytes >= MinBytes,
+    case Ready of
+        true ->
+            BodyOut = iolist_to_binary(
+                        [<<0:32/signed>>,            % throttle
+                         <<0:16/signed>>,            % error: NONE (top level)
+                         <<0:32/signed>>,            % session id: sessionless
+                         kafka_codec:array(fun(X) -> X end,
+                                           [B || {B, _} <- Evaluated])]),
+            send_response(Corr, BodyOut, St);
+        false ->
+            park_fetch(Corr, Body, Deadline, Topics, St)
+    end.
+
+%% A parked Fetch: remember the request, arm the deadline, and make sure this
+%% connection is subscribed to every destination it is waiting on so a publish
+%% wakes it up before `max_wait' expires.
+park_fetch(Corr, Body, Deadline, Topics, St) ->
+    {ClientId, Watch} = ensure_fetch_watch(Topics, St),
+    Now = erlang:monotonic_time(millisecond),
+    Timer = erlang:send_after(max(0, Deadline - Now), self(),
+                              {fetch_timeout, ClientId}),
+    {parked,
+     St#st{fetch_watch = Watch,
+           pending_fetch = #{corr => Corr, body => Body, client_id => ClientId,
+                             deadline => Deadline, timer => Timer}}}.
+
+%% One wake-up subscription per connection, created on the first parked Fetch
+%% and kept until the connection ends: `broker_subscription:dispatch/2' sends
+%% `{broker_deliver, ClientId, ...}' to this process for a matching record.
+%% One filter per destination is added the first time that destination is
+%% fetched, so a consumer does not churn subscription entities on every idle
+%% poll.
+ensure_fetch_watch(Topics, #st{fetch_watch = Watch0, tenant = Tenant} = St) ->
+    Destinations = lists:usort([destination(Name) || {Name, _Parts} <- Topics]),
+    {ClientId, Filters} =
+        case Watch0 of
+            undefined ->
+                Id = <<"kafka-fetch-",
+                       (integer_to_binary(
+                          erlang:unique_integer([positive, monotonic])))/binary>>,
+                _ = try broker_subscription:attach(Id, self(), false)
+                    catch _:_ -> ok
+                    end,
+                {Id, []};
+            #{client_id := Id0, filters := Fs} ->
+                {Id0, Fs}
+        end,
+    New = [D || D <- Destinations, not lists:member(D, Filters)],
+    lists:foreach(
+      fun(D) ->
+              _ = try broker_subscription:subscribe(ClientId, D, 0, Tenant)
+                  catch _:_ -> ok
+                  end
+      end, New),
+    _ = St,
+    {ClientId, #{client_id => ClientId, filters => Filters ++ New}}.
+
+%% A record arrived or the deadline expired: answer the parked request (which
+%% may immediately park again with the same deadline) and then resume any
+%% request that was waiting behind it in the socket buffer.
+wake_fetch(#st{pending_fetch = Pending} = St) ->
+    #{corr := Corr, body := Body, deadline := Deadline, timer := Timer} =
+        Pending,
+    _ = erlang:cancel_timer(Timer),
+    St1 = St#st{pending_fetch = undefined},
+    case handle_fetch(Corr, Body, St1, Deadline, false) of
+        {parked, St2} -> {noreply, St2};
+        {noreply, St2} -> resume_input(St2)
+    end.
+
+resume_input(St) ->
+    case parse(St#st.buffer, St#st{buffer = <<>>}) of
+        {noreply, St1} -> rearm(St1);
+        {parked, St1} -> {noreply, St1};
+        Stop -> Stop
+    end.
+
+%% Drop the wake-up subscription and any armed deadline. Idempotent, and used
+%% by both a normal stop and `terminate/2'.
+release_fetch(#st{pending_fetch = Pending, fetch_watch = Watch}) ->
+    case Pending of
+        #{timer := Timer} -> _ = erlang:cancel_timer(Timer), ok;
+        _ -> ok
+    end,
+    case Watch of
+        undefined ->
+            ok;
+        #{client_id := ClientId, filters := Filters} ->
+            lists:foreach(
+              fun(Filter) ->
+                      _ = try broker_subscription:unsubscribe(ClientId, Filter)
+                          catch _:_ -> ok
+                          end
+              end, Filters),
+            _ = try broker_subscription:detach(ClientId, self())
+                catch _:_ -> ok
+                end,
+            ok
+    end.
 
 get_fetch_topic(Bin) ->
     {Name, R1} = kafka_codec:get_string(Bin),
@@ -902,6 +1058,10 @@ get_forgotten(Bin) ->
     {Parts, R2} = kafka_codec:get_array(fun kafka_codec:get_int32/1, R1),
     {{Name, Parts}, R2}.
 
+%% One partition of a Fetch response. Returns `{Encoded, Info}' where `Info'
+%% carries the facts `handle_fetch/5' needs to decide whether the request can
+%% be answered now: `bytes' (the record payload budget `take_entries/4' uses)
+%% and `error' (0 or a Kafka error code; an error answers immediately).
 fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
     case acl_consume_allowed(Topic, St) of
         false ->
@@ -931,14 +1091,17 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
                                        [] -> FetchOffset
                                    end,
                             Batch = kafka_codec:encode_record_batch(Base, Records),
-                            iolist_to_binary(
-                              [<<Partition:32/signed, 0:16/signed>>,
-                               <<Total:64/signed>>,              % shared high watermark B
-                               <<Total:64/signed>>,              % last stable offset
-                               <<0:64/signed>>,                  % log start offset
-                               kafka_codec:nullable_array(fun(X) -> X end, undefined),
-                               <<-1:32/signed>>,                 % preferred read replica
-                               kafka_codec:nullable_bytes(Batch)]);
+                            Bytes = lists:sum([byte_size(value_of_msg(Msg)) + 64
+                                               || {_K, _Abs, Msg} <- Selected]),
+                            {iolist_to_binary(
+                               [<<Partition:32/signed, 0:16/signed>>,
+                                <<Total:64/signed>>,          % shared high watermark B
+                                <<Total:64/signed>>,          % last stable offset
+                                <<0:64/signed>>,              % log start offset
+                                kafka_codec:nullable_array(fun(X) -> X end, undefined),
+                                <<-1:32/signed>>,             % preferred read replica
+                                kafka_codec:nullable_bytes(Batch)]),
+                             #{bytes => Bytes, error => 0}};
                         {error, _} ->
                             fetch_error(Partition, 1)
                     end
@@ -1047,12 +1210,13 @@ kafka_headers(Msg) ->
     maps:to_list(Msg#broker_message.headers).
 
 fetch_error(Partition, Code) ->
-    iolist_to_binary(
-      [<<Partition:32/signed, Code:16/signed>>, <<-1:64/signed>>,
-       <<-1:64/signed>>, <<-1:64/signed>>,
-       kafka_codec:nullable_array(fun(X) -> X end, undefined),
-       <<-1:32/signed>>,
-       kafka_codec:nullable_bytes(undefined)]).
+    {iolist_to_binary(
+       [<<Partition:32/signed, Code:16/signed>>, <<-1:64/signed>>,
+        <<-1:64/signed>>, <<-1:64/signed>>,
+        kafka_codec:nullable_array(fun(X) -> X end, undefined),
+        <<-1:32/signed>>,
+        kafka_codec:nullable_bytes(undefined)]),
+     #{bytes => 0, error => Code}}.
 
 %%%_* ListOffsets ---------------------------------------------------------
 

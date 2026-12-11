@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；**批次 B 进行中——K-05 已落地**，K-06 待 §6 第 4 条（持久化后端）决策、K-07 未开始；批次 C–D 未开始。四份遗留决策见 §6。
+**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09），实现与证伪用例见各项「落地」行；**批次 B 进行中——K-05（幂等去重）、K-07（Fetch 长轮询）已落地**，K-06 待 §6 第 4 条（持久化后端）决策；批次 C–D 未开始。四份遗留决策见 §6。
 
 ---
 
@@ -135,7 +135,7 @@
 - **验收**：新用例——提交 → 重启协调器 → `fetch_offsets` 返回同值；断电模拟（进程重启）不丢。
 - **工作量/依赖**：M / 无。
 
-### `[ ]` K-07　Fetch 长轮询 / 延迟操作
+### `[x]` K-07　Fetch 长轮询 / 延迟操作
 - **类型**：不全。
 - **证据**：`kafka_conn.erl:662-672` `handle_fetch` 读 `_MaxWait`/`_MinBytes` 后丢弃，空结果立即返回。
 - **文档判据**：`kafka_design.md` §3.1 请求处理 + `pegasus` §6.3 `DelayedFetch`（凑够 `min.bytes` 或到 `max.wait` 才返回）。
@@ -143,6 +143,7 @@
 - **修复方向**：延迟查询需在消息 append 时被唤醒——可挂接 `broker_subscription` 的投递信号或定期 tick；注意**不能**破坏同连接请求的 FIFO（历史教训见 `docs/todo.md` 2026-12-08 十一更新：异步化 JoinGroup 曾触发 `CorrelationIdMismatchException`）。
 - **验收**：新用例——空分区上 `MaxWait=500ms` 的 Fetch 在收到 Produce 后 ~立即返回，未收到时约 500ms 返回；`MinBytes`=1 行为正确。
 - **工作量/依赖**：M–L / 无。
+- **落地（2026-12-11，批次 B）**：`handle_fetch/5` 先按 `max_wait`/`min_bytes` 判 `Ready`（`min_bytes =< 0`、字节数已够、或有分区错误，均立即应答；`max_wait` 上限 `?FETCH_MAX_WAIT_MS = 30000`）。否则 `park_fetch/5` 挂起：① **不 rearm 套接字读取**（`on_data/2` 返回 `{parked, St}` 且不再 `{active, once}`），因此挂起期间不会派发后续请求，**响应顺序仍是请求顺序**——正是 Java `NetworkClient` 的 `inFlightRequests` 所依赖的 FIFO；代价是一条被挂起的连接在 `max_wait` 内被占用（生产者不 Fetch，消费者一次只取一组分区，可接受）。② 唤醒走**连接级一条** `broker_subscription` 客户端（`<<"kafka-fetch-", Unique>>`，`attach(..., Persist=false)`，每个取到的 destination 一个 filter），收到 `{broker_deliver, ClientId, ...}` 即重判；③ 截止用 `{fetch_timeout, ClientId}` 定时器，唤醒后原 `Deadline` 沿用（虚假唤醒不重置计时）；④ 唤醒时重判：仍不满足 `min_bytes` 则保持挂起（沿用同一 deadline），满足/到期则组装应答，并 `resume_input/1` 续解析套接字里已缓冲的尾部请求。批字节口径用 `take_entries/4` 已选记录的 `value` 大小 + 64 估算。回归用例：`kafka_conn_SUITE:fetch_wakes_when_a_record_arrives`（空日志挂起→另一连接 Produce→~0.17s 内返回该记录，远早于 30s）、`fetch_times_out_at_max_wait_when_min_bytes_unmet`（空日志 `min_bytes`=1MiB、`max_wait`=200ms→~200ms 后回空）、`fetch_min_bytes_gate_returns_immediately_when_met`（日志已有记录且满足 `min_bytes`→不挂起，立即返回）。把 `Ready` 临时改成恒真后前两例分别红在 `High`（0≠1）与 `Elapsed >= 150`（立即返回）。**边界**：无增量 Fetch 会话（`session_id` 恒 0，属 K-15）；`max_wait` 超过 30s 被钳到 30s。
 
 ### `[ ]` K-08　存储索引：Fetch 由 O(n) 全扫改索引定位；offset 稳定化
 - **类型**：不全（文档核心机制缺失），是 K-10/K-11 的前置。
@@ -224,7 +225,7 @@
 
 每个任务合入前须满足（与 `progress.md` 既有增量一致）：
 - 新增/更新的回归用例**能证伪**：先在坏实现上跑红、再在修复后跑绿（非空验证）。
-- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：K-05 合入后为 2911 passed；离线 Paho 外部套件 skip 性质不变）。
+- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：K-07 合入后为 2914 passed；离线 Paho 外部套件 skip 性质不变）。
 - `rebar3 dialyzer` 仅既有告警（当前为 `pulsar_conn.erl:255`），无新增。
 - `rebar3 xref` 无新增 undefined/unreachable；unused-export 维持基线。
 - `rebar3 as prod release` 装配成功。
