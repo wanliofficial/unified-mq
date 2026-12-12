@@ -37,7 +37,8 @@
 -include_lib("broker_core/include/broker_message.hrl").
 
 -export([start_link/0, start_link/1]).
--export([fetch/5, count/2, count_before/3, advance_base/2, stats/0, reset/0]).
+-export([fetch/5, count/2, count_before/3, advance_base/2, set_floor/3,
+         logical_start/2, log_base/1, stats/0, reset/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
@@ -68,7 +69,13 @@
 -define(CHECKPOINTS, kafka_topic_index_checkpoints).
 -define(BASE, kafka_topic_index_base).
 -define(BASE_PHYS, kafka_topic_index_base_phys).
+-define(FLOORS, kafka_topic_index_floors).
 -define(STATS, kafka_topic_index_stats).
+
+%% State file schema: `#{version => 1, partitions => #{P => Part}}' where
+%% `Part = #{base_phys, bases, floors}'. One small file for the whole node;
+%% written only by `advance_base/2' and `set_floor/3'.
+-define(STATE_VERSION, 1).
 
 -type reader() :: fun((partition_id(), offset(), pos_integer()) ->
                           {ok, [{offset(), #broker_message{}}], offset()}
@@ -76,19 +83,23 @@
 -type high() :: fun((partition_id()) ->
                         {ok, offset(), offset()} | {error, term()}).
 -type options() :: #{reader => reader(), high => high(),
-                     drain_chunk => pos_integer()}.
+                     drain_chunk => pos_integer(),
+                     state_path => file:filename_all() | undefined}.
 
 -record(st, {reader :: reader(), high :: high(),
              chunk = ?DRAIN_CHUNK :: pos_integer(),
+             state_path :: file:filename_all() | undefined,
              draining = #{} :: #{partition_id() => true}}).
 
 %%%_* API ----------------------------------------------------------------
 
+%% @doc Production entry point: the durable base/floor file lives under the
+%% broker's `data_dir', beside (but outside) the WAL that `wal_gc' scans.
 start_link() ->
-    start_link(#{}).
+    start_link(#{state_path => default_state_path()}).
 
-%% @doc `Options' lets the unit suite inject a log; production passes `#{}' and
-%% reads through `broker_queue'.
+%% @doc `Options' lets the unit suite inject a log and a state path. With no
+%% `state_path' the process is purely in-memory (the pre-K-10 behaviour).
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
 start_link(Options) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Options, []).
@@ -136,6 +147,34 @@ count_before(Partition, Destination, Physical) ->
 advance_base(Partition, Physical) ->
     gen_server:call(?MODULE, {advance_base, Partition, Physical}, ?CALL_TIMEOUT).
 
+%% @doc `DeleteRecords(21)' floor for one destination (K-10). The value is
+%% clamped to `[logical_start, high]' and persisted before ETS changes, so a
+%% restart still reports the same low watermark. It never deletes physical
+%% records: that is the retention driver's job, once every topic agrees.
+-spec set_floor(partition_id(), binary(), integer()) ->
+                   {ok, non_neg_integer()} | {warming, partition_id()}
+                       | {error, term()}.
+set_floor(Partition, Destination, Offset) ->
+    gen_server:call(?MODULE,
+                    {set_floor, Partition, Destination, Offset},
+                    ?CALL_TIMEOUT).
+
+%% @doc Effective logical start: `max(base count, DeleteRecords floor)'. No
+%% drain: this is the boundary the caller must compare a Fetch offset against,
+%% and the base/floor are already known (loaded from disk on restart).
+-spec logical_start(partition_id(), binary()) ->
+                       {ok, non_neg_integer()} | {error, term()}.
+logical_start(Partition, Destination) ->
+    gen_server:call(?MODULE, {logical_start, Partition, Destination},
+                    ?CALL_TIMEOUT).
+
+%% @doc The durable physical base for a partition, i.e. the first physical
+%% offset the index still accounts for. `wal_gc' uses it to decide whether a
+%% cut would actually move anything.
+-spec log_base(partition_id()) -> {ok, offset()} | {error, term()}.
+log_base(Partition) ->
+    gen_server:call(?MODULE, {log_base, Partition}, ?CALL_TIMEOUT).
+
 -spec stats() -> map().
 stats() ->
     gen_server:call(?MODULE, stats).
@@ -148,17 +187,27 @@ reset() ->
 
 init(Options) ->
     create_tables(),
-    {ok, #st{reader = maps:get(reader, Options, fun default_reader/3),
-             high = maps:get(high, Options, fun default_high/1),
-             chunk = maps:get(drain_chunk, Options, ?DRAIN_CHUNK)}}.
+    StatePath = maps:get(state_path, Options, undefined),
+    case load_state(StatePath) of
+        ok ->
+            {ok, #st{reader = maps:get(reader, Options, fun default_reader/3),
+                     high = maps:get(high, Options, fun default_high/1),
+                     chunk = maps:get(drain_chunk, Options, ?DRAIN_CHUNK),
+                     state_path = StatePath}};
+        {error, Reason} ->
+            %% Silently starting empty would renumber every surviving offset
+            %% (the file is the only record of what was already deleted).
+            {stop, {index_state_unreadable, StatePath, Reason}}
+    end.
 
 handle_call({fetch, P, D, Tenant, From, Limit}, _From, St) ->
     case drain(P, infinity, St#st.chunk, St) of
         ok ->
             Total = destination_count(P, D),
+            Start = logical_start_value(P, D),
             Reply =
-                case From < 0 orelse From > Total of
-                    true -> {ok, Total, []};
+                case From < Start orelse From > Total of
+                    true -> {error, offset_out_of_range};
                     false -> collect(P, D, Tenant, From, Total, Limit, St)
                 end,
             bump(lookups),
@@ -209,13 +258,30 @@ handle_call({advance_base, P, Physical}, _From, St) ->
         {error, _} = Error ->
             {reply, Error, St}
     end;
+handle_call({set_floor, P, D, Requested}, _From, St) ->
+    case drain(P, infinity, St#st.chunk, St) of
+        ok ->
+            {reply, do_set_floor(P, D, Requested, St), St};
+        {more, P} ->
+            {reply, {warming, P}, ensure_draining(P, St)};
+        {error, _} = Error ->
+            {reply, Error, St}
+    end;
+handle_call({logical_start, P, D}, _From, St) ->
+    {reply, {ok, logical_start_value(P, D)}, St};
+handle_call({log_base, P}, _From, St) ->
+    {reply, {ok, base_phys(P)}, St};
 handle_call(stats, _From, St) ->
     {reply, read_stats(), St};
 handle_call(reset, _From, St) ->
     lists:foreach(fun(T) -> ets:delete_all_objects(T) end,
                   [?CURSOR, ?COUNT, ?ANCHORS, ?CHECKPOINTS, ?BASE, ?BASE_PHYS,
-                   ?STATS]),
+                   ?FLOORS, ?STATS]),
     reset_stats(),
+    _ = case St#st.state_path of
+            undefined -> ok;
+            Path -> file:delete(Path)
+        end,
     {reply, ok, St#st{draining = #{}}};
 handle_call(_Req, _From, St) ->
     {reply, {error, unsupported}, St}.
@@ -482,6 +548,17 @@ base(P, D) ->
             end
     end.
 
+floor(P, D) ->
+    case ets:lookup(?FLOORS, {P, D}) of
+        [{_, F}] -> F;
+        [] -> 0
+    end.
+
+%% The low watermark Kafka reports and Fetch validates against.
+logical_start_value(P, D) ->
+    {BaseK, _Phys} = base(P, D),
+    erlang:max(BaseK, floor(P, D)).
+
 destination_count(P, D) ->
     case ets:lookup(?COUNT, {P, D}) of
         [{_, K}] -> K;
@@ -495,13 +572,64 @@ cursor(P) ->
     end.
 
 do_advance_base(P, Physical, St) ->
-    %% The caller has already drained to the high watermark, so the charts and
-    %% counts cover every surviving record. Pin every destination's count at
-    %% `Physical' *before* dropping the charts below it: the surviving records
-    %% then keep their offsets.
-    Dests = partition_destinations(P),
-    Bases = [{D, checkpoint_count_before(P, D, Physical, St)}
-             || D <- Dests, Physical > element(2, base(P, D))],
+    case Physical >= base_phys(P) of
+        false ->
+            {error, {base_regression, P, {base_phys(P), Physical}}};
+        true ->
+            %% The caller has already drained to the high watermark, so the
+            %% charts and counts cover every surviving record. Pin every
+            %% destination's count at `Physical' *before* dropping the charts
+            %% below it: the surviving records then keep their offsets.
+            Dests = known_destinations(P),
+            Bases = [{D, checkpoint_count_before(P, D, Physical, St)}
+                     || D <- Dests, Physical > element(2, base(P, D))],
+            Part = #{base_phys => Physical,
+                     bases => maps:from_list(
+                                [{D, K} || {D, K} <- Bases]),
+                     floors => partition_floors(P)},
+            Part1 = Part#{bases := maps:merge(maps:get(bases, Part),
+                                              base_counts(P))},
+            case persist_snapshot(St#st.state_path, P, Part1) of
+                ok ->
+                    commit_base(P, Physical, Bases),
+                    ok;
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+base_phys(P) ->
+    case ets:lookup(?BASE_PHYS, P) of
+        [{_, Phys}] -> Phys;
+        [] -> 0
+    end.
+
+%% Destinations seen in the log, plus any that only survive in the persisted
+%% base/floor charts (a topic that has no live records after a truncation).
+known_destinations(P) ->
+    lists:usort(partition_destinations(P) ++ base_destinations(P) ++
+                floor_destinations(P)).
+
+partition_destinations(P) ->
+    ets:foldl(fun({{P1, D}, _K}, Acc) when P1 =:= P -> [D | Acc];
+                 (_, Acc) -> Acc
+              end, [], ?COUNT).
+
+base_destinations(P) ->
+    [D || {{P1, D}, _} <- ets:tab2list(?BASE), P1 =:= P].
+
+floor_destinations(P) ->
+    [D || {{P1, D}, _} <- ets:tab2list(?FLOORS), P1 =:= P].
+
+base_counts(P) ->
+    maps:from_list([{D, K} || {{P1, D}, {K, _Phys}} <- ets:tab2list(?BASE),
+                              P1 =:= P]).
+
+partition_floors(P) ->
+    maps:from_list([{D, F} || {{P1, D}, F} <- ets:tab2list(?FLOORS),
+                              P1 =:= P]).
+
+commit_base(P, Physical, Bases) ->
     lists:foreach(fun({D, K}) ->
                           ets:insert(?BASE, {{P, D}, {K, Physical}})
                   end, Bases),
@@ -509,10 +637,28 @@ do_advance_base(P, Physical, St) ->
     drop_below(P, Physical),
     ok.
 
-partition_destinations(P) ->
-    ets:foldl(fun({{P1, D}, _K}, Acc) when P1 =:= P -> [D | Acc];
-                 (_, Acc) -> Acc
-              end, [], ?COUNT).
+%% DeleteRecords: clamp to [logical_start, high]. A request below the current
+%% start is a no-op that returns the start (Kafka's low watermark is already
+%% there); a request past the log end is clamped to the log end.
+do_set_floor(P, D, Requested, St) ->
+    Total = destination_count(P, D),
+    Start = logical_start_value(P, D),
+    New = erlang:min(erlang:max(Requested, Start), Total),
+    case New > floor(P, D) of
+        false ->
+            {ok, Start};
+        true ->
+            Part = #{base_phys => base_phys(P),
+                     bases => base_counts(P),
+                     floors => maps:merge(partition_floors(P), #{D => New})},
+            case persist_snapshot(St#st.state_path, P, Part) of
+                ok ->
+                    ets:insert(?FLOORS, {{P, D}, New}),
+                    {ok, erlang:max(New, element(1, base(P, D)))};
+                {error, _} = Error ->
+                    Error
+            end
+    end.
 
 drop_below(P, Physical) ->
     ets:select_delete(
@@ -525,11 +671,133 @@ drop_below(P, Physical) ->
 
 create_tables() ->
     [ets:new(T, [named_table, set, protected]) ||
-        T <- [?CURSOR, ?COUNT, ?BASE, ?BASE_PHYS, ?STATS]],
+        T <- [?CURSOR, ?COUNT, ?BASE, ?BASE_PHYS, ?FLOORS, ?STATS]],
     [ets:new(T, [named_table, ordered_set, protected]) ||
         T <- [?ANCHORS, ?CHECKPOINTS]],
     reset_stats(),
     ok.
+
+%%%_* Durable base / floor (K-10) -----------------------------------------
+
+%% One small term file for the whole node. `advance_base/2' and `set_floor/3'
+%% rewrite it atomically *before* touching ETS, because the file is the only
+%% record of what was already deleted: losing it renumbers every survivor.
+%% `wal_gc' never scans this directory (`<data_dir>/kafka_index'), the same
+%% separation `kafka_offset_store' relies on.
+default_state_path() ->
+    DataDir = application:get_env(broker_storage, data_dir, "data"),
+    filename:join([DataDir, "kafka_index", "state"]).
+
+load_state(undefined) ->
+    ok;
+load_state(Path) ->
+    case file:read_file(Path) of
+        {error, enoent} ->
+            ok;
+        {ok, Bin} ->
+            try
+                case binary_to_term(Bin, [safe]) of
+                    #{version := ?STATE_VERSION, partitions := Parts}
+                      when is_map(Parts) ->
+                        load_partitions(Parts);
+                    Other ->
+                        {error, {unexpected_state, Other}}
+                end
+            catch
+                Class:Reason ->
+                    {error, {Class, Reason}}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+load_partitions(Parts) ->
+    maps:foreach(fun(P, Part) -> load_partition(P, Part) end, Parts),
+    ok.
+
+load_partition(P, #{base_phys := Phys, bases := Bases, floors := Floors}) ->
+    true = ets:insert(?BASE_PHYS, {P, Phys}),
+    %% Restart resumes at the pinned physical base, not at 0: the records below
+    %% it are either deleted or logically gone, and `COUNT' starts at the base
+    %% count so the next record keeps its original logical offset.
+    true = ets:insert(?CURSOR, {P, Phys}),
+    maps:foreach(fun(D, K) ->
+                         true = ets:insert(?BASE, {{P, D}, {K, Phys}}),
+                         true = ets:insert(?COUNT, {{P, D}, K})
+                 end, Bases),
+    maps:foreach(fun(D, F) ->
+                         true = ets:insert(?FLOORS, {{P, D}, F})
+                 end, Floors),
+    ok;
+load_partition(_P, Other) ->
+    error({bad_partition_state, Other}).
+
+persist_snapshot(undefined, _P, _Part) ->
+    %% The unit suite injects a log with no durable path; keep it in memory.
+    ok;
+persist_snapshot(Path, P, Part) ->
+    Snapshot = #{version => ?STATE_VERSION,
+                 partitions => maps:merge(all_partition_snapshots(),
+                                           #{P => Part})},
+    atomic_write(Path, term_to_binary(Snapshot, [compressed])).
+
+all_partition_snapshots() ->
+    Ps = lists:usort([P || {P, _} <- ets:tab2list(?BASE_PHYS)] ++
+                          [P || {{P, _}, _} <- ets:tab2list(?BASE)] ++
+                          [P || {{P, _}, _} <- ets:tab2list(?FLOORS)]),
+    maps:from_list([{P, partition_snapshot(P)} || P <- Ps]).
+
+partition_snapshot(P) ->
+    #{base_phys => base_phys(P),
+      bases => base_counts(P),
+      floors => partition_floors(P)}.
+
+atomic_write(Path, Bin) ->
+    Tmp = Path ++ ".tmp",
+    case filelib:ensure_dir(Path) of
+        ok ->
+            case file:open(Tmp, [write, raw, binary]) of
+                {ok, Fd} ->
+                    Result = write_and_sync(Fd, Bin),
+                    _ = file:close(Fd),
+                    finish_write(Result, Tmp, Path);
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+write_and_sync(Fd, Bin) ->
+    case file:write(Fd, Bin) of
+        ok -> file:sync(Fd);
+        {error, _} = Error -> Error
+    end.
+
+finish_write(ok, Tmp, Path) ->
+    case file:rename(Tmp, Path) of
+        ok ->
+            sync_dir(filename:dirname(Path)),
+            ok;
+        {error, _} = Error ->
+            _ = file:delete(Tmp),
+            Error
+    end;
+finish_write({error, _} = Error, Tmp, _Path) ->
+    _ = file:delete(Tmp),
+    Error.
+
+%% A directory fsync is best effort: not every platform/filesystem allows it,
+%% but on the ones that do it is what makes the rename itself durable.
+sync_dir(Dir) ->
+    case file:open(Dir, [read, raw]) of
+        {ok, Fd} ->
+            _ = file:sync(Fd),
+            _ = file:close(Fd),
+            ok;
+        {error, _} ->
+            ok
+    end.
 
 reset_stats() ->
     ets:insert(?STATS, [{scanned, 0}, {lookups, 0}, {fetched, 0}]),

@@ -49,6 +49,8 @@ all() ->
      a_dead_subscriber_is_dropped_without_disturbing_appends,
      a_crashed_storage_writer_is_reattached_and_the_log_continues,
      advance_committed_reaches_the_watermark_and_refuses_to_run_ahead,
+     log_start_follows_the_truncate_boundary,
+     truncate_guards_the_committed_watermark_and_never_moves_backwards,
      an_unsupported_sync_mode_is_refused_without_consuming_an_offset,
      the_memory_backend_works_through_the_same_queue_api,
      a_router_forward_writes_no_local_copy_when_the_owner_is_unreachable,
@@ -441,6 +443,52 @@ advance_committed_reaches_the_watermark_and_refuses_to_run_ahead(_Config) ->
     {error, {unknown_partition, ?BAD_ID}} = broker_queue:advance_committed(?BAD_ID, 1),
     ok.
 
+%% K-10: the retention driver needs two read/act questions answered without
+%% reaching into a storage pid: "where does the served log start" and "cut the
+%% prefix here". Both are existing backend capabilities; this case pins that the
+%% queue layer surfaces them with the same stale-handle and routing shape as the
+%% rest of the data path.
+log_start_follows_the_truncate_boundary(_Config) ->
+    ok = start_with_partitions(),
+    {ok, 1} = broker_queue:append(0, msg(0, <<"a">>), fsync),
+    {ok, 2} = broker_queue:append(0, msg(0, <<"b">>), fsync),
+    {ok, 3} = broker_queue:append(0, msg(0, <<"c">>), fsync),
+    {ok, 1} = broker_queue:log_start(0),
+    {ok, [{1, _}, {2, _}, {3, _}], 4} = broker_queue:read_from(0, 0, 10),
+    %% The writer's guard is "never cross committed + 1", so the test must make
+    %% offset 1 durable before asking to start serving at 2.
+    ok = broker_queue:advance_committed(0, 1),
+    ok = broker_queue:truncate(0, 2),
+    {ok, 2} = broker_queue:log_start(0),
+    %% A request below the boundary is clamped, exactly as before K-10; the
+    %% records below it are this backend's business, not the caller's.
+    {ok, [{2, _}, {3, _}], 4} = broker_queue:read_from(0, 0, 10),
+    {error, {unknown_partition, ?BAD_ID}} = broker_queue:log_start(?BAD_ID),
+    {error, {unknown_partition, ?BAD_ID}} = broker_queue:truncate(?BAD_ID, 2),
+    ok.
+
+%% The truncate guard belongs to the writer, and K-10's driver must not be able
+%% to talk it out of ADR-014's invariant: no cut past `committed + 1', no
+%% backwards move (which could make already-deleted offsets readable again on a
+%% backend that keeps them logically).
+truncate_guards_the_committed_watermark_and_never_moves_backwards(_Config) ->
+    ok = start_with_partitions(),
+    {ok, 1} = broker_queue:append(0, msg(0, <<"a">>), fsync),
+    {ok, 2} = broker_queue:append(0, msg(0, <<"b">>), fsync),
+    {ok, 3} = broker_queue:append(0, msg(0, <<"c">>), fsync),
+    {ok, 4} = broker_queue:append(0, msg(0, <<"d">>), fsync),
+    {error, {invalid_truncate, 0, {1, 0, 2}}} = broker_queue:truncate(0, 2),
+    ok = broker_queue:advance_committed(0, 2),
+    ok = broker_queue:truncate(0, 3),
+    {ok, 3} = broker_queue:log_start(0),
+    {error, {invalid_truncate, 0, {3, 2, 2}}} = broker_queue:truncate(0, 2),
+    {error, {invalid_truncate, 0, {3, 2, 4}}} = broker_queue:truncate(0, 4),
+    ok = broker_queue:advance_committed(0, 3),
+    ok = broker_queue:truncate(0, 4),
+    {ok, 4} = broker_queue:log_start(0),
+    {ok, [{4, _}], 5} = broker_queue:read_from(0, 1, 10),
+    ok.
+
 %% S12-D (ADR-034 D2): `{forward, Node}' means the owner answers. With nobody
 %% listening on that node the honest failure is what shows up -- no offset
 %% consumed, nothing written locally, nothing queued. The hook is erased in the
@@ -508,6 +556,13 @@ the_memory_backend_works_through_the_same_queue_api(_Config) ->
     ok = broker_queue:subscribe(0, self()),
     {ok, 2} = broker_queue:append(0, msg(0, <<"c">>), os_buffer),
     receive {new_messages, 0, 2, 2} -> ok after 1000 -> ct:fail(no_notification) end,
+    %% K-10's primitives are backend-agnostic: the memory store keeps records
+    %% below the boundary but must stop serving them, exactly like the WAL.
+    {ok, 1} = broker_queue:log_start(0),
+    ok = broker_queue:advance_committed(0, 1),
+    ok = broker_queue:truncate(0, 2),
+    {ok, 2} = broker_queue:log_start(0),
+    {ok, [{2, _}], 3} = broker_queue:read_from(0, 0, 10),
     ok.
 
 %%%_* Helpers -------------------------------------------------------------

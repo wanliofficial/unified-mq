@@ -25,7 +25,16 @@ init([]) ->
               shutdown => 5000,
               type => worker,
               modules => [kafka_topic_index]},
-    Children = [Group, Index | [listener_spec(S) || S <- listeners()]],
+    %% K-10: log retention. It runs after the index so the pre-delete hook it
+    %% installs always has an index to move, and before the listeners so the
+    %% first Fetch already sees a bounded log.
+    Retention = #{id => kafka_retention,
+                  start => {kafka_retention, start_link, []},
+                  restart => permanent,
+                  shutdown => 5000,
+                  type => worker,
+                  modules => [kafka_retention]},
+    Children = [Group, Index, Retention | [listener_spec(S) || S <- listeners()]],
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10}, Children}}.
 
 listeners() ->

@@ -20,6 +20,10 @@
          fetch_reads_only_the_window_not_the_partition/1,
          tenant_filter_advances_offset_without_delivering/1,
          advance_base_keeps_offsets_after_a_simulated_truncation/1,
+         advance_base_survives_a_restart_without_renumbering/1,
+         a_failed_base_persist_leaves_the_live_index_untouched/1,
+         delete_records_floor_survives_a_restart_and_bounds_fetch/1,
+         advance_base_refuses_to_move_backwards/1,
          cold_drain_reports_warming_then_catches_up/1]).
 
 -define(PARTITION, 0).
@@ -36,6 +40,10 @@ all() ->
      fetch_reads_only_the_window_not_the_partition,
      tenant_filter_advances_offset_without_delivering,
      advance_base_keeps_offsets_after_a_simulated_truncation,
+     advance_base_survives_a_restart_without_renumbering,
+     a_failed_base_persist_leaves_the_live_index_untouched,
+     delete_records_floor_survives_a_restart_and_bounds_fetch,
+     advance_base_refuses_to_move_backwards,
      cold_drain_reports_warming_then_catches_up].
 
 end_per_suite(_Config) ->
@@ -65,7 +73,7 @@ init_per_testcase(Case, Config) ->
     {ok, _} = application:ensure_all_started(broker_queue),
     {ok, Pid} = kafka_topic_index:start_link(),
     unlink(Pid),
-    Config.
+    [{data_dir, DataDir} | Config].
 
 end_per_testcase(_Case, _Config) ->
     stop_all(),
@@ -181,6 +189,80 @@ advance_base_keeps_offsets_after_a_simulated_truncation(_Config) ->
     append(?A, ?T1, <<"7">>),
     {ok, 7, _} = kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 6, 1 bsl 20).
 
+%% K-10's load-bearing invariant: the base is on disk before the records are
+%% gone. The physical log is deliberately left intact here (no truncate), so the
+%% only way the restarted index can still start at 3 is by loading the file.
+advance_base_survives_a_restart_without_renumbering(Config) ->
+    Offsets = [append(?A, ?T1, integer_to_binary(I)) || I <- lists:seq(1, 6)],
+    Boundary = lists:nth(4, Offsets),
+    ok = kafka_topic_index:advance_base(?PARTITION, Boundary),
+    Path = state_path(Config),
+    ?assert(filelib:is_regular(Path)),
+    restart_index(#{state_path => Path}),
+    %% Nothing was physically deleted, yet the logical start is the pinned
+    %% base: the restart must not count records 1..3 again.
+    {ok, 1} = broker_queue:log_start(?PARTITION),
+    {ok, 3} = kafka_topic_index:logical_start(?PARTITION, ?A),
+    {ok, 6} = kafka_topic_index:count(?PARTITION, ?A),
+    {ok, 6, Tail} = kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 3, 1 bsl 20),
+    ?assertEqual([{3, <<"4">>}, {4, <<"5">>}, {5, <<"6">>}],
+                 [{K, payload(M)} || {K, M} <- Tail]),
+    append(?A, ?T1, <<"7">>),
+    {ok, 7, _} = kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 6, 1 bsl 20).
+
+%% Persist-before-commit: a state file that cannot be written must leave the
+%% live index exactly as it was. Otherwise a later crash would forget the base
+%% while the log had already moved on.
+a_failed_base_persist_leaves_the_live_index_untouched(Config) ->
+    Offsets = [append(?A, ?T1, integer_to_binary(I)) || I <- lists:seq(1, 6)],
+    Boundary = lists:nth(4, Offsets),
+    Path = filename:join([?config(priv_dir, Config), "blocked", "state"]),
+    ok = filelib:ensure_dir(Path),
+    restart_index(#{state_path => Path}),
+    %% A directory where the state file should be makes the final rename fail
+    %% (`eisdir'); the temp file itself is writable, so the failure is the
+    %% atomic commit step, not an earlier permission check.
+    ok = file:make_dir(Path),
+    {error, _} = kafka_topic_index:advance_base(?PARTITION, Boundary),
+    {ok, 0} = kafka_topic_index:logical_start(?PARTITION, ?A),
+    {ok, 6, Entries} = kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 0,
+                                               1 bsl 20),
+    ?assertEqual(6, length(Entries)).
+
+%% DeleteRecords(21) is a logical floor. It survives a restart, clamps to the
+%% live range, and makes a Fetch below it an out-of-range answer rather than an
+%% empty batch (which a consumer would spin on).
+delete_records_floor_survives_a_restart_and_bounds_fetch(Config) ->
+    [append(?A, ?T1, integer_to_binary(I)) || I <- lists:seq(1, 5)],
+    {ok, 5} = kafka_topic_index:count(?PARTITION, ?A),
+    {ok, 3} = kafka_topic_index:set_floor(?PARTITION, ?A, 3),
+    {ok, 3} = kafka_topic_index:logical_start(?PARTITION, ?A),
+    ?assertEqual({error, offset_out_of_range},
+                 kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 2, 1 bsl 20)),
+    {ok, 5, Tail} = kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 3, 1 bsl 20),
+    ?assertEqual([3, 4], [K || {K, _} <- Tail]),
+    %% A lower request cannot un-delete; a higher one stops at the log end.
+    {ok, 3} = kafka_topic_index:set_floor(?PARTITION, ?A, 1),
+    {ok, 5} = kafka_topic_index:set_floor(?PARTITION, ?A, 99),
+    {ok, 5} = kafka_topic_index:logical_start(?PARTITION, ?A),
+    Path = state_path(Config),
+    ?assert(filelib:is_regular(Path)),
+    restart_index(#{state_path => Path}),
+    {ok, 5} = kafka_topic_index:logical_start(?PARTITION, ?A),
+    ?assertEqual({error, offset_out_of_range},
+                 kafka_topic_index:fetch(?PARTITION, ?A, ?T1, 4, 1 bsl 20)).
+
+%% The physical base is monotonic: moving it back would make deleted offsets
+%% visible again on a backend that still has the records.
+advance_base_refuses_to_move_backwards(_Config) ->
+    Offsets = [append(?A, ?T1, integer_to_binary(I)) || I <- lists:seq(1, 6)],
+    Boundary = lists:nth(4, Offsets),
+    Earlier = lists:nth(2, Offsets),
+    ok = kafka_topic_index:advance_base(?PARTITION, Boundary),
+    {error, {base_regression, ?PARTITION, {Boundary, Earlier}}} =
+        kafka_topic_index:advance_base(?PARTITION, Earlier),
+    {ok, 3} = kafka_topic_index:logical_start(?PARTITION, ?A).
+
 %% A cold index on a large log must not block one call for the whole drain.
 %% With a small `drain_chunk' the first query answers `{warming, P}' instead of
 %% the full result; the index then catches up (queries + background chain) and
@@ -263,6 +345,9 @@ take([{_, Msg} = Entry | Rest], Limit, Acc, Bytes) ->
     end.
 
 %%%_* Helpers ------------------------------------------------------------
+
+state_path(Config) ->
+    filename:join([?config(data_dir, Config), "kafka_index", "state"]).
 
 append(Destination, Tenant, Payload) ->
     Msg = #broker_message{message_id = message_id(), tenant_id = Tenant,

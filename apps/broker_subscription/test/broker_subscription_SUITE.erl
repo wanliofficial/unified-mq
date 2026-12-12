@@ -44,6 +44,7 @@ all() ->
      acking_a_dead_subscription_is_idempotent_ok,
      reads_survive_a_suspended_worker,
      committed_is_min_cursor_minus_one_and_a_laggard_pins_it,
+     min_cursor_is_the_lowest_live_cursor_for_a_partition,
      flushed_cursors_back_the_watermark_it_proves,
      the_zero_regress_tier_flushes_every_ack,
      the_default_tier_rewinds_to_the_last_flush_never_loser_acks,
@@ -404,6 +405,43 @@ committed_is_min_cursor_minus_one_and_a_laggard_pins_it(_Config) ->
     ok = broker_subscription:ack(A, 0, 2, <<"c1">>),
     ok = broker_subscription:ack(B, 0, 2, <<"c2">>),
     {ok, 2, _} = broker_queue:watermarks(0),
+    ok.
+
+%% K-10 asks a different question from the watermark: not "what may be
+%% committed" but "which physical offset does the slowest reader still need".
+%% It has to include offline persistent sessions (their rows stay in `?CURSORS')
+%% and be answerable while the worker is suspended, otherwise retention could
+%% wrongly conclude that nothing pins the log.
+min_cursor_is_the_lowest_live_cursor_for_a_partition(_Config) ->
+    ok = boot(),
+    %% Nothing has a cursor on any partition yet.
+    none = broker_subscription:min_cursor(0),
+    none = broker_subscription:min_cursor(1),
+    {ok, Fast} = broker_subscription:subscribe(<<"fast">>, <<"fast/#">>, 1),
+    {ok, Slow} = broker_subscription:subscribe(<<"slow">>, <<"slow/#">>, 1),
+    %% A subscription holds a cursor per broker partition, not only where its
+    %% filter matches: the physical log is shared, so every partition is pinned.
+    {ok, 1} = broker_subscription:min_cursor(0),
+    {ok, 1} = broker_subscription:min_cursor(1),
+    [_, _] = [element(2, append(0, <<"mixed/x">>)) || _ <- [1, 2]],
+    ok = broker_subscription:ack(Fast, 0, 1, <<"fast">>),
+    ok = broker_subscription:ack(Fast, 0, 2, <<"fast">>),
+    %% The fast reader is at 3; the slow one still needs offset 1.
+    {ok, 3} = broker_subscription:cursor(Fast, 0),
+    {ok, 1} = broker_subscription:min_cursor(0),
+    ok = broker_subscription:ack(Slow, 0, 1, <<"slow">>),
+    ok = broker_subscription:ack(Slow, 0, 2, <<"slow">>),
+    {ok, 3} = broker_subscription:min_cursor(0),
+    Worker = whereis(broker_subscription_worker),
+    ok = sys:suspend(Worker),
+    try
+        {ok, 3} = broker_subscription:min_cursor(0)
+    after
+        ok = sys:resume(Worker)
+    end,
+    ok = broker_subscription:unsubscribe(<<"fast">>, <<"fast/#">>),
+    ok = broker_subscription:unsubscribe(<<"slow">>, <<"slow/#">>),
+    none = broker_subscription:min_cursor(0),
     ok.
 
 flushed_cursors_back_the_watermark_it_proves(_Config) ->

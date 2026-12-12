@@ -47,7 +47,8 @@
          purge_ready/2, ready_count/2,
          ack/4, ack/5, claim/4, claim/5, claim/6, release/4, release/5, retry/4,
          inflight/2, attach/3, detach/2, dispatch/2, dispatch_qos0/1]).
--export([subscriptions/1, cursor/2, session/1, role/2, generation/1]).
+-export([subscriptions/1, cursor/2, min_cursor/1, session/1, role/2,
+         generation/1]).
 
 -export_type([sub_ref/0, sub_kind/0, cursors/0, subscription/0]).
 
@@ -376,6 +377,31 @@ cursor(SubRef, PartitionId) ->
                 [{_, Row}] -> {ok, broker_cursor:next_read(Row)};
                 [] -> {error, {no_cursor_for_partition, SubRef, PartitionId}}
             end
+    end.
+
+%% @doc The lowest cursor any subscription still needs in `PartitionId', across
+%% every client and kind (`none' when no cursor exists for it).
+%%
+%% This is the read-side question K-10's retention driver asks before it
+%% proposes a truncation point. It is deliberately answered from `?CURSORS' in
+%% the caller's process, like `cursor/2': a suspended worker must not make
+%% retention believe nothing is pinning the log. Offline persistent sessions
+%% keep their rows, so they pin here exactly as they pin the committed
+%% watermark (ADR-014 §14.3).
+%%
+%% `{error, not_running}' is distinct from `none': "the table is gone" is not
+%% evidence that nobody holds a cursor, so the retention driver skips the
+%% partition rather than guessing.
+-spec min_cursor(partition_id()) -> {ok, offset()} | none | {error, term()}.
+min_cursor(PartitionId) ->
+    try ets:match_object(?CURSORS, {{'_', PartitionId}, '_'}) of
+        [] ->
+            none;
+        Rows ->
+            {ok, lists:min([broker_cursor:next_read(Row) || {_, Row} <- Rows])}
+    catch
+        error:badarg ->
+            {error, not_running}
     end.
 
 %% @doc This client's role in a subscription (ADR-019 §19.4). Exclusive and

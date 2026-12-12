@@ -24,6 +24,7 @@ all() ->
      status_reports_the_oldest_segment_and_deletable_bytes,
      lag_bytes_counts_segments_pinned_by_committed,
      retention_lag_reports_pinned_bytes,
+     before_truncate_can_veto_and_sees_the_cut,
      scan_reads_the_partition_layout_from_disk].
 
 init_per_suite(Config) ->
@@ -156,6 +157,51 @@ retention_lag_reports_pinned_bytes(Config) ->
     true = Lag > 0,
     ok.
 
+%% K-10: a segment may only disappear after every adapter with derived state
+%% has moved that state out of the way. The hook is the single choke point: a
+%% veto must leave the files alone even though the policy already said "delete",
+%% and the hook must see the exact cut the writer would use.
+before_truncate_can_veto_and_sees_the_cut(Config) ->
+    Dir = ?config(data_dir, Config),
+    ConfigMap = #{data_dir => Dir,
+                  wal => #{require_durable_fs => false,
+                           segment_max_records => 3}},
+    {ok, Hd} = broker_storage_wal:create(90, ConfigMap),
+    {ok, _Offsets} =
+        broker_storage_wal:append(Hd, [msg(N) || N <- lists:seq(1, 6)],
+                                  os_buffer),
+    ok = broker_storage_wal:advance_committed(Hd, 3),
+    Parent = self(),
+    ok = application:set_env(broker_storage, retention,
+                             #{max_bytes => 1, max_age_ms => 0,
+                               check_interval_ms => 0}),
+    persistent_term:put({broker_storage, before_truncate},
+                        fun(90, Before) -> Parent ! {hook, Before},
+                                            {error, veto}
+                        end),
+    try
+        ok = wal_gc:run(),
+        receive {hook, 4} -> ok
+        after 1000 -> ct:fail(no_before_truncate_call)
+        end,
+        #{truncate_before := 1} = wal_writer:state(writer(90)),
+        [{90, 1, _, _}] = [Row || {90, _, _, _} = Row <- wal_gc:status()],
+        %% Lifting the veto lets the same sweep finish; the cut is unchanged.
+        persistent_term:put({broker_storage, before_truncate},
+                            fun(90, Before) -> Parent ! {hook, Before}, ok end),
+        ok = wal_gc:run(),
+        receive {hook, 4} -> ok
+        after 1000 -> ct:fail(no_second_hook)
+        end,
+        #{truncate_before := 4} = wal_writer:state(writer(90)),
+        [{90, 4, _, _}] = [Row || {90, _, _, _} = Row <- wal_gc:status()]
+    after
+        _ = persistent_term:erase({broker_storage, before_truncate}),
+        ok = application:set_env(broker_storage, retention,
+                                 #{max_bytes => 0, max_age_ms => 0,
+                                   check_interval_ms => 0})
+    end.
+
 %% `scan/1' is the only place GC reads the filesystem: every decision in
 %% `plan/3' is made from the map it builds.  The existing cases hand-craft that
 %% map, so the scanner itself was never executed -- a wrong partition id, a
@@ -228,6 +274,12 @@ status_reports_the_oldest_segment_and_deletable_bytes(Config) ->
     ok.
 
 %%%_* Helpers ------------------------------------------------------------
+
+writer(PartitionId) ->
+    {_Id, Pid, _Type, _Modules} =
+        lists:keyfind({wal_writer, PartitionId}, 1,
+                      supervisor:which_children(broker_storage_wal_sup)),
+    Pid.
 
 %% `application:load/1' reports already_loaded on every run after the first in
 %% the same node; both outcomes are fine, the point is only that the `.app'

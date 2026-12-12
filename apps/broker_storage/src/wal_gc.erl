@@ -132,6 +132,31 @@ retention_config() ->
         _ -> #{}
     end.
 
+%% @doc Optional pre-delete hook, installed by an adapter that has its own
+%% derived state to move before a segment disappears (Kafka's logical-offset
+%% index is the first user). `Fun(PartitionId, BeforeOffset)' must be
+%% idempotent and return `ok' only after that state is durable; `{error, _}'
+%% makes the sweep skip this partition. No hook means the pre-K-10 behaviour.
+before_truncate(Partition, Before) ->
+    case persistent_term:get({broker_storage, before_truncate}, undefined) of
+        undefined ->
+            ok;
+        Fun when is_function(Fun, 2) ->
+            try Fun(Partition, Before) of
+                ok ->
+                    ok;
+                {error, _} = Error ->
+                    Error;
+                Other ->
+                    {error, {bad_before_truncate, Other}}
+            catch
+                Class:Reason ->
+                    {error, {before_truncate_crashed, {Class, Reason}}}
+            end;
+        Other ->
+            {error, {bad_before_truncate_hook, Other}}
+    end.
+
 %%%_* gen_server ---------------------------------------------------------
 
 init([]) ->
@@ -140,9 +165,12 @@ init([]) ->
                         ?DEFAULT_CHECK_INTERVAL_MS),
     {ok, schedule(State, Interval)}.
 
-handle_call(run, _From, State) ->
-    ok = sweep(State),
-    {reply, ok, State};
+handle_call(run, _From, _State) ->
+    %% The retention map is read per run rather than at init: `run/0' is called
+    %% from a test after rewriting the env, and an operator changing limits
+    %% should not have to bounce the collector.
+    ok = sweep(#{data_dir => data_dir(), retention => retention_config()}),
+    {reply, ok, _State};
 handle_call(_Request, _From, State) ->
     {reply, {error, unsupported}, State}.
 
@@ -150,8 +178,9 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info(tick, State) ->
-    ok = sweep(State),
-    Interval = maps:get(check_interval_ms, maps:get(retention, State),
+    Retention1 = retention_config(),
+    ok = sweep(#{data_dir => data_dir(), retention => Retention1}),
+    Interval = maps:get(check_interval_ms, Retention1,
                         ?DEFAULT_CHECK_INTERVAL_MS),
     {noreply, schedule(State, Interval)};
 handle_info(_Info, State) ->
@@ -197,8 +226,10 @@ collect(#{partition := PartitionId} = Scan, Retention) ->
                     maybe_count_blocked(Decision),
                     Lag = lag_bytes(Scan, Info),
                     case maps:get(deletes, Decision) of
-                        [] -> ok;
-                        _ -> _ = wal_writer:truncate(Pid, maps:get(cut, Decision)), ok
+                        [] ->
+                            ok;
+                        _ ->
+                            apply_deletes(PartitionId, Pid, Decision)
                     end,
                     {ok, Lag}
             catch
@@ -213,6 +244,22 @@ maybe_count_blocked(#{blocked_reason := slow_consumer}) ->
     broker_metrics:inc(retention_blocked_by_slow_consumer);
 maybe_count_blocked(_) ->
     ok.
+
+%% A veto means "my derived state is not ready"; the writer is left untouched
+%% and the next tick retries. The counter is separate from the slow-consumer
+%% one because the causes are different (a consumer pin vs. an adapter).
+apply_deletes(PartitionId, Pid, Decision) ->
+    Cut = maps:get(cut, Decision),
+    case before_truncate(PartitionId, Cut) of
+        ok ->
+            _ = wal_writer:truncate(Pid, Cut),
+            ok;
+        {error, Reason} ->
+            broker_metrics:inc(retention_blocked_by_index),
+            logger:warning("retention skipped partition ~p cut ~p: ~p",
+                           [PartitionId, Cut, Reason]),
+            ok
+    end.
 
 schedule(State, Interval) when is_integer(Interval), Interval > 0 ->
     State#{timer => erlang:send_after(Interval, self(), tick)};

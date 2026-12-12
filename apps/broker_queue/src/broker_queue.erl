@@ -25,7 +25,8 @@
 
 -export([partition_ids/0, create_partition/1, storage_config/0]).
 -export([append/3, append_batch/3, append_replica/3, reliability/0, read_from/3,
-         advance_committed/2, capability/1, watermarks/1]).
+         advance_committed/2, truncate/2, log_start/1, capability/1,
+         watermarks/1]).
 -export([subscribe/2, unsubscribe/2]).
 %% S12-D (ADR-034): the single remote entry point for a node that owns the
 %% partition. It is reached only through the `router' hook's `{forward, Node}'
@@ -371,6 +372,51 @@ advance_committed_local(PartitionId, Offset) ->
                            end
                    end).
 
+%% @doc Delete the prefix below `BeforeOffset' (K-10). This is the queue-level
+%% entry point `wal_gc' already reaches through `wal_writer:truncate/2'; it
+%% exists so the Kafka retention driver can ask for a specific cut without
+%% depending on a storage-backend pid. The writer keeps the hard guards:
+%% the cut may not move backwards and may not cross `committed + 1'.
+-spec truncate(partition_id(), offset()) -> ok | {error, term()}.
+truncate(PartitionId, BeforeOffset) ->
+    case route(truncate, PartitionId, [BeforeOffset]) of
+        local -> truncate_local(PartitionId, BeforeOffset);
+        {forward, Node} -> forward(Node, truncate, PartitionId, [BeforeOffset]);
+        {error, _Reason} = Error -> Error
+    end.
+
+truncate_local(PartitionId, BeforeOffset) ->
+    with_partition(PartitionId,
+                   fun(#{backend := Backend, handle := Hd, worker := Worker}) ->
+                           try Backend:truncate(Hd, BeforeOffset) of
+                               ok -> ok;
+                               {error, _Reason} = Error -> Error
+                           catch
+                               Class:Reason ->
+                                   {error, stale(PartitionId, Worker, Class, Reason)}
+                           end
+                   end).
+
+%% @doc First offset the log still serves (K-10). `read_from(P, 0, 1)' already
+%% clamps to the backend's `truncate_before', so an empty page's `Next' is the
+%% boundary itself and a non-empty page's first offset is the oldest readable
+%% record. Keeping this a read through the same path means a stale handle is
+%% repaired exactly like a Fetch.
+-spec log_start(partition_id()) -> {ok, offset()} | {error, term()}.
+log_start(PartitionId) ->
+    case route(log_start, PartitionId, []) of
+        local -> log_start_local(PartitionId);
+        {forward, Node} -> forward(Node, log_start, PartitionId, []);
+        {error, _Reason} = Error -> Error
+    end.
+
+log_start_local(PartitionId) ->
+    case read_from_local(PartitionId, 0, 1) of
+        {ok, [{Offset, _Msg} | _Rest], _Next} -> {ok, Offset};
+        {ok, [], Next} -> {ok, Next};
+        {error, _Reason} = Error -> Error
+    end.
+
 %% Both S1 backends answer this from a constant, so a stale handle still gives
 %% the right capability -- which is what §5.1(a) wants, since conn_fsm caches it
 %% once at startup rather than per publish.
@@ -514,6 +560,8 @@ forwarded_op(advance_committed, P, [Candidate, Origin]) ->
     %% candidate into the committed floor (ADR-034 D6).
     put('$broker_queue_origin', Origin),
     advance_committed(P, Candidate);
+forwarded_op(truncate, P, [BeforeOffset]) -> truncate(P, BeforeOffset);
+forwarded_op(log_start, P, []) -> log_start(P);
 forwarded_op(capability, P, []) -> capability(P);
 forwarded_op(subscribe, P, [Pid]) -> subscribe(P, Pid);
 forwarded_op(unsubscribe, P, [Pid]) -> unsubscribe(P, Pid);
