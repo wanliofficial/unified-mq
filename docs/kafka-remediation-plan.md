@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 进行中**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；K-11（Admin 建删主题/分区）未开始。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 进行中**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；K-11 增量 1 已落地（只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`），增量 2（写类建删主题/分区/组、`AlterConfigs`）进行中。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -178,13 +178,14 @@
   - **降级**：`retention_enabled=false` 时只保留 `DeleteRecords` 的逻辑下限，不做时间扫描；钩子在索引运行时始终安装（任何删除路径的安全网）。
   - **增量 4（协议面，已落地）**：ListOffsets `-2` 返回 `logical_start`（索引答，禁用/宕机回退到物理起点计数）；Fetch 响应带 `log_start_offset`，`FetchOffset < logical_start` 返回 `OFFSET_OUT_OF_RANGE(1)`（错误应答也带有效起点）；`DeleteRecords(21, v2)` 处理——只推进该 topic 的 `DeleteFloor` 并返回钳制后的 low watermark，不删物理文件（D4）；`-1`=高水位、越界钳制、单调；需 admin 动作、未知分区 3、索引关闭/未追平 2（等待上限为请求 timeout 钳到 30 s）；`?SUPPORTED` 增 `{?DELETE_RECORDS, 2, 2}`。
 
-### `[ ]` K-11　Admin API
+### `[~]` K-11　Admin API
 - **文档判据**：参考 `kafka.md` 的 21 API（`DeleteRecords` 已随 K-10）；`pegasus` §4.1–§4.3（主题/分区/配置管理）。
-- **缺失**：`CreateTopics(19)`、`DeleteTopics(20)`、`DeleteGroups(42)`、`CreatePartitions(37)`、`DescribeConfigs(32)`、`AlterConfigs(33)`、`ListGroups(16)`、`DescribeGroups(15)`。
-- **现状**：`kafka_conn.erl:57-63` 的 `?SUPPORTED` 无这些 key，`kafka_conn_SUITE` 亦无。
-- **目标**：至少实现只读的 `ListGroups`/`DescribeGroups`/`DescribeConfigs`（内省价值高、改动小）；写类 Admin 随 K-08/K-10 一起做。
+- **缺失**：`CreateTopics(19)`、`DeleteTopics(20)`、`DeleteGroups(42)`、`CreatePartitions(37)`、`AlterConfigs(33)`（`DescribeConfigs(32)`、`ListGroups(16)`、`DescribeGroups(15)` 已于增量 1 落地）。
+- **现状（增量 1 落地后）**：`?SUPPORTED` 增 `{16,2,2}`、`{15,4,4}`、`{32,1,1}`；`kafka_group` 增 `list_groups/1`、`describe_groups/2`，`join/9` 带 `ClientInfo`（DescribeGroups 的 `client_id`/`client_host`）；`kafka_conn_SUITE` 增 5 个用例（组内省 3、配置 2）。写类 5 个 API 仍未实现。
+- **目标**：增量 1 做只读内省；增量 2 做写类 Admin（受 K-08/K-10 的存储边界约束，逐个如实降级）。
 - **工作量**：M–L / 依赖 K-08、K-10。
-- **设计（2026-12-13）**：[`docs/design/k11-kafka-admin.md`](design/k11-kafka-admin.md)（D1–D7），两个增量——**增量 1（只读内省）**：`ListGroups`/`DescribeGroups`/`DescribeConfigs`；**增量 2（写类）**：`CreateTopics`（目录注册，非存储分配）、`DeleteTopics`（不删物理数据）、`CreatePartitions`（扩 topic 视图）、`DeleteGroups`（含位移 tombstone）、`AlterConfigs`（topic 级 `retention_ms`）。存储层约束（分区集合为 broker 级配置、物理删除不可按 topic）决定了写类 Admin 的诚实降级语义。
+- **设计（2026-12-13）**：[`docs/design/k11-kafka-admin.md`](design/k11-kafka-admin.md)，两个增量——**增量 1（只读内省，已落地）**：`ListGroups`/`DescribeGroups`/`DescribeConfigs`；**增量 2（写类）**：`CreateTopics`（目录注册，非存储分配）、`DeleteTopics`（不删物理数据）、`CreatePartitions`（扩 topic 视图）、`DeleteGroups`（含位移 tombstone）、`AlterConfigs`（topic 级 `retention_ms`）。存储层约束（分区集合为 broker 级配置、物理删除不可按 topic）决定了写类 Admin 的诚实降级语义。
+- **增量 1 的诚实边界**：ListGroups 广播 v2（最后一个非 flexible 版本），**线上没有组状态字段**（v4 才有且已 flexible），状态须由 DescribeGroups 取；DescribeGroups 只有 `Empty`/`Stable` 两态、`authorized_operations=-1`；DescribeConfigs 全是静态 broker 配置（`config_source=4`），Broker(4)/BrokerLogger(8) 回 42；组类资源用组自己的 destination 命名空间做 ACL（`kafka/#` 主题授权不连带变成组授权），拒绝回 30。
 
 ### `[ ]` K-12　静态成员（`group_instance_id` 作身份）
 - **文档判据**：KIP-394 静态成员；`pegasus` §7.2 的成员模型。

@@ -120,6 +120,8 @@ S5 已用 `kafka-clients 3.7.1` 实测 12/12 用例，已实现：
 
 **已知限制（直接决定 §3.3 的取舍）**：无压缩、无事务、无幂等、无 Admin API。
 
+> 上述是 **S5 时点**的能力快照，作为 §3.3 取舍依据保留。此后批次 A/B/C 已追加 gzip 压缩、幂等去重、位移持久化、日志保留与只读 Admin（`ListGroups`/`DescribeGroups`/`DescribeConfigs`），当前口径以 [`docs/protocol-compatibility.md`](protocol-compatibility.md) §4.8 为准。
+
 ### 3.3 落地方案
 
 #### 3.3.1 BrokerHarness 适配器（Go 侧）
