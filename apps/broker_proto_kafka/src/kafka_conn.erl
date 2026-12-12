@@ -1073,26 +1073,24 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
                     fetch_error(Partition, 3);
                 true ->
                     Limit = max(1, min(MaxBytes, RequestMax div max(1, 8))),
-                    case topic_entries(Partition, destination(Topic), St#st.tenant) of
-                        {ok, _Entries, Total} when FetchOffset < 0;
-                                                   FetchOffset > Total ->
+                    case fetch_window(Partition, destination(Topic), St#st.tenant,
+                                      FetchOffset, Limit) of
+                        {ok, Total, _} when FetchOffset < 0;
+                                            FetchOffset > Total ->
                             %% The client asked for an offset outside the log.
                             %% Kafka answers OFFSET_OUT_OF_RANGE so the consumer
                             %% can reset per auto.offset.reset; returning an
                             %% empty batch with error 0 would spin forever.
                             fetch_error(Partition, 1);
-                        {ok, Entries, Total} ->
-                            Candidates = [E || {K, _Abs, _Msg} = E <- Entries,
-                                               K >= FetchOffset],
-                            Selected = take_entries(Candidates, Limit, [], 0),
-                            Records = [record_entry(K, Msg) || {K, _Abs, Msg} <- Selected],
+                        {ok, Total, Selected} ->
+                            Records = [record_entry(K, Msg) || {K, Msg} <- Selected],
                             Base = case Selected of
-                                       [{K0, _, _} | _] -> K0;
+                                       [{K0, _} | _] -> K0;
                                        [] -> FetchOffset
                                    end,
                             Batch = kafka_codec:encode_record_batch(Base, Records),
                             Bytes = lists:sum([byte_size(value_of_msg(Msg)) + 64
-                                               || {_K, _Abs, Msg} <- Selected]),
+                                               || {_K, Msg} <- Selected]),
                             {iolist_to_binary(
                                [<<Partition:32/signed, 0:16/signed>>,
                                 <<Total:64/signed>>,          % shared high watermark B
@@ -1107,6 +1105,32 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
                     end
             end
     end.
+
+%% K-08: the logical-offset index answers from a counter plus sparse anchors.
+%% When it is disabled, or the process is down (it restarts empty), fall back to
+%% the old full scan -- the answers are identical, only the cost changes.
+fetch_window(Partition, Destination, Tenant, FetchOffset, Limit) ->
+    index_call(fun() ->
+                       kafka_topic_index:fetch(Partition, Destination, Tenant,
+                                               FetchOffset, Limit)
+               end,
+               fun() ->
+                       fetch_window_scan(Partition, Destination, Tenant,
+                                         FetchOffset, Limit)
+               end).
+
+fetch_window_scan(Partition, Destination, Tenant, FetchOffset, Limit) ->
+    case topic_entries(Partition, Destination, Tenant) of
+        {ok, Entries, Total} ->
+            Candidates = [E || {K, _Abs, _Msg} = E <- Entries, K >= FetchOffset],
+            Selected = take_entries(Candidates, Limit, [], 0),
+            {ok, Total, [{K, Msg} || {K, _Abs, Msg} <- Selected]};
+        {error, _} = Error ->
+            Error
+    end.
+
+topic_index_enabled() ->
+    application:get_env(broker_proto_kafka, topic_index, true).
 
 %% Assign destination-wide logical B while scanning physical Abs. A foreign
 %% tenant's destination match consumes B but never enters the returned entries.
@@ -1168,15 +1192,58 @@ collect_page([{_Abs, Msg} | Rest], Destination, Tenant, Before, K, Acc) ->
     end.
 
 topic_count(Partition, Destination) ->
-    case topic_entries(Partition, Destination) of
-        {ok, _Entries, Total} -> Total;
+    case topic_index_count(Partition, Destination) of
+        {ok, Total} -> Total;
         {error, _} -> 0
     end.
 
 topic_count_before(Partition, Destination, Before) ->
-    case topic_entries_before(Partition, Destination, Before) of
-        {ok, _Entries, Total} -> Total;
+    case topic_index_count_before(Partition, Destination, Before) of
+        {ok, Total} -> Total;
         {error, _} -> 0
+    end.
+
+topic_index_count(Partition, Destination) ->
+    index_call(fun() -> kafka_topic_index:count(Partition, Destination) end,
+               fun() -> topic_count_scan(Partition, Destination) end).
+
+topic_index_count_before(Partition, Destination, Before) ->
+    index_call(fun() ->
+                       kafka_topic_index:count_before(Partition, Destination,
+                                                      Before)
+               end,
+               fun() ->
+                       topic_count_before_scan(Partition, Destination, Before)
+               end).
+
+%% Call the index, falling back to the scan when it is disabled, still warming a
+%% cold log (it answers `{warming, P}' rather than blocking), or down (a
+%% gen_server call to a missing process exits; a restart re-creates empty
+%% tables, which is the same "not there yet" case). Answers are identical, only
+%% the cost changes.
+index_call(Fun, Fallback) ->
+    case topic_index_enabled() of
+        true ->
+            try Fun() of
+                {warming, _} -> Fallback();
+                Result -> Result
+            catch
+                exit:_ -> Fallback()
+            end;
+        false ->
+            Fallback()
+    end.
+
+topic_count_scan(Partition, Destination) ->
+    case topic_entries(Partition, Destination) of
+        {ok, _Entries, Total} -> {ok, Total};
+        {error, _} = Error -> Error
+    end.
+
+topic_count_before_scan(Partition, Destination, Before) ->
+    case topic_entries_before(Partition, Destination, Before) of
+        {ok, _Entries, Total} -> {ok, Total};
+        {error, _} = Error -> Error
     end.
 
 %% At most `Limit' bytes, but always at least one record so a consumer that
@@ -1271,20 +1338,29 @@ offsets_partition(Topic, {Partition, Timestamp}, St) ->
     end.
 
 %% Kafka ListOffsets timestamps: -1 latest, -2 earliest, -3 max timestamp,
-%% >= 0 first record at or after the timestamp. There is no .timeindex here, so
-%% this is a linear scan over the same tenant-filtered view Fetch uses; the
-%% records already carry `created_at' (set from the produced timestamp).
+%% >= 0 first record at or after the timestamp. `-1'/`-2' answer from the K-08
+%% index (O(log n)); `-3'/positive timestamps keep the linear scan -- there is no
+%% .timeindex here, and they are not on the consumer poll path. The records
+%% already carry `created_at' (set from the produced timestamp).
 offset_for_timestamp(Timestamp, Partition, Destination, Tenant) ->
-    case topic_entries(Partition, Destination, Tenant) of
-        {error, _} ->
-            -1;
-        {ok, Entries, Total} ->
-            case Timestamp of
-                -2 -> 0;
-                -1 -> Total;
-                -3 -> max_timestamp_offset(Entries);
-                Ts when Ts >= 0 -> first_offset_at_or_after(Entries, Ts);
-                _ -> Total
+    case Timestamp of
+        -2 ->
+            0;
+        -1 ->
+            case topic_index_count(Partition, Destination) of
+                {ok, Total} -> Total;
+                {error, _} -> -1
+            end;
+        _ ->
+            case topic_entries(Partition, Destination, Tenant) of
+                {error, _} ->
+                    -1;
+                {ok, Entries, _Total} ->
+                    case Timestamp of
+                        -3 -> max_timestamp_offset(Entries);
+                        Ts when Ts >= 0 -> first_offset_at_or_after(Entries, Ts);
+                        _ -> -1
+                    end
             end
     end.
 

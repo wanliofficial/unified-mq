@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-11）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询），实现与证伪用例见各项「落地」行；批次 C–D 未开始。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-12）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已开始，K-08 已落地**（逻辑 offset 索引，见该项「落地」行）；K-10（保留删除）、K-11（Admin 建删主题/分区）未开始。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -146,7 +146,7 @@
 - **工作量/依赖**：M–L / 无。
 - **落地（2026-12-11，批次 B）**：`handle_fetch/5` 先按 `max_wait`/`min_bytes` 判 `Ready`（`min_bytes =< 0`、字节数已够、或有分区错误，均立即应答；`max_wait` 上限 `?FETCH_MAX_WAIT_MS = 30000`）。否则 `park_fetch/5` 挂起：① **不 rearm 套接字读取**（`on_data/2` 返回 `{parked, St}` 且不再 `{active, once}`），因此挂起期间不会派发后续请求，**响应顺序仍是请求顺序**——正是 Java `NetworkClient` 的 `inFlightRequests` 所依赖的 FIFO；代价是一条被挂起的连接在 `max_wait` 内被占用（生产者不 Fetch，消费者一次只取一组分区，可接受）。② 唤醒走**连接级一条** `broker_subscription` 客户端（`<<"kafka-fetch-", Unique>>`，`attach(..., Persist=false)`，每个取到的 destination 一个 filter），收到 `{broker_deliver, ClientId, ...}` 即重判；③ 截止用 `{fetch_timeout, ClientId}` 定时器，唤醒后原 `Deadline` 沿用（虚假唤醒不重置计时）；④ 唤醒时重判：仍不满足 `min_bytes` 则保持挂起（沿用同一 deadline），满足/到期则组装应答，并 `resume_input/1` 续解析套接字里已缓冲的尾部请求。批字节口径用 `take_entries/4` 已选记录的 `value` 大小 + 64 估算。回归用例：`kafka_conn_SUITE:fetch_wakes_when_a_record_arrives`（空日志挂起→另一连接 Produce→~0.17s 内返回该记录，远早于 30s）、`fetch_times_out_at_max_wait_when_min_bytes_unmet`（空日志 `min_bytes`=1MiB、`max_wait`=200ms→~200ms 后回空）、`fetch_min_bytes_gate_returns_immediately_when_met`（日志已有记录且满足 `min_bytes`→不挂起，立即返回）。把 `Ready` 临时改成恒真后前两例分别红在 `High`（0≠1）与 `Elapsed >= 150`（立即返回）。**边界**：无增量 Fetch 会话（`session_id` 恒 0，属 K-15）；`max_wait` 超过 30s 被钳到 30s。
 
-### `[ ]` K-08　存储索引：Fetch 由 O(n) 全扫改索引定位；offset 稳定化
+### `[x]` K-08　存储索引：Fetch 由 O(n) 全扫改索引定位；offset 稳定化
 - **类型**：不全（文档核心机制缺失），是 K-10/K-11 的前置。
 - **证据**：`kafka_conn.erl:743-798` `topic_entries→collect_entries` **每次从物理 0 翻页全扫**并现场累加逻辑 `K`；`append_batches:572-577` 用扫描重算 base offset。
 - **文档判据**：`kafka_design.md` §3.2.4（稀疏索引二分）、§3.2.6（Log-as-data vs WAL）；`pegasus` §5.3。
@@ -155,6 +155,11 @@
 - **修复方向**：在 `broker_queue`/适配器层增索引维护；`collect_entries` 改为「索引定位 + 顺序读」，不再从 0。改动面大，需单独设计稿。
 - **验收**：基准对比——大分区（如 100 万条）单次 Fetch 不再随总量线性劣化；offset 在删除/重构后仍指向同一消息。
 - **工作量/依赖**：L / 无（K-10 前置）。
+- **落地（2026-12-12，批次 C）**：按 [`docs/design/k08-kafka-offset-index.md`](design/k08-kafka-offset-index.md)（方案 A）实现 Kafka 本地的 `kafka_topic_index` gen_server（`broker_proto_kafka_sup` 静态子进程，位于 `kafka_group` 与 listener 之间；**不改** ADR-011 §11.1 冻结的 `broker_storage` behavior）。它按物理顺序经 `broker_queue:read_from/3` 每个分区只扫一次，维护 `{P,D}` 已扫匹配计数（下一个逻辑 offset）与两张稀疏表：锚点（每 256 条匹配记 `Logical→Physical`）与检查点（每 256 条物理记录记 `Physical→Count`）。`kafka_conn` 接入：`fetch_window/5` 用锚点定位、只读「新增 + 本次返回附近固定窗口」；`topic_count/2`（latest）与 `topic_count_before/3`（Produce base offset）查索引；ListOffsets `-1`/`-2` 走索引，`-3`/正时间戳保留 `topic_entries/3` 线性回退（无时间索引、非轮询路径）。`advance_base/2` 把 `{BaseLogical, BasePhysical}` 前移，供 K-10 截断后保持 offset 不回退（K-10 未实现前 base 恒 0）。降级：`broker_proto_kafka.topic_index=false` 或索引进程缺失/重启时空表 → `kafka_conn` 回退旧全扫，答案不变。
+
+  **冷启动有界（1M 基准实测触发的修正）**：单次 `gen_server` 调用最多 drain `?DRAIN_CHUNK = 4096` 条；未追上时回内部 `{warming, P}`，`kafka_conn` 把它当降级处理（本次全扫），后台用自消息按块继续追（每条链上限 `?DRAIN_CHAIN_MAX = 32`）。旧写法把整段 drain 放在一个 `handle_call` 里，100 万条时超过 30s 调用超时并阻塞共享索引上的所有连接。
+
+  **回归与证伪**：`kafka_topic_index_SUITE` 8 例——交错 topic 各自连续、`count_before` 对齐物理边界、预热后只扫新增（用索引 `scanned` 计数器断言）、随机 offset 与全扫逐条一致、异租户推进不投递、`advance_base` 截断后继续、冷启动 `{warming}` 后追赶完成（把预算改回无限时该例红：首查直接返回完整结果）、有界 Fetch 只读窗口（`fetched` 计数断言不重扫全分区）。`kafka_conn_SUITE:fetch_uses_the_topic_index` 断言 Fetch 后 `lookups` 增加而 `scanned` 不变；把 `topic_index_enabled()` 强制 `false` 时该例红。基准见 [`docs/benchmarks/2026-12-12-k08-topic-index.md`](benchmarks/2026-12-12-k08-topic-index.md)：10 万/100 万条上 `count_before`/`count` 从秒级降到微秒级，有界 Fetch 读同一物理记录数（与总量无关）、尾窗从秒级降到几十毫秒；从头读整段仍需 O(n)（必须读出全部记录）。
 
 ---
 

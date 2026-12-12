@@ -35,6 +35,7 @@ all() ->
      produce_offsets_are_topic_relative,
      batch_offsets_are_contiguous,
      produce_preserves_multiple_record_batches,
+     fetch_uses_the_topic_index,
      concurrent_produces_get_distinct_base_offsets,
      concurrent_produce_and_shared_queue_append_keep_offsets_distinct,
      failed_batch_does_not_append_a_prefix,
@@ -400,6 +401,33 @@ batch_offsets_are_contiguous(Config) ->
     ?assertEqual([0, 1, 2], [maps:get(offset, R) || R <- Got]),
     ?assertEqual([<<"v0">>, <<"v1">>, <<"v2">>],
                  [maps:get(value, R) || R <- Got]),
+    ok.
+
+%% K-08: Fetch must be served by the logical-offset index, not by scanning the
+%% partition from physical 0. The index's own counters prove it: after the
+%% produce path has warmed it, a Fetch increments `lookups' but scans no more
+%% records; a Fetch that fell back to `topic_entries' would leave `lookups'
+%% unchanged (that case is what the red run of this test pins).
+fetch_uses_the_topic_index(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.indexed-fetch">>,
+    N = 40,
+    [begin
+         {0, K} = produce_one(C, Topic, 0, undefined,
+                              <<"v", (integer_to_binary(K))/binary>>),
+         K
+     end || K <- lists:seq(0, N - 1)],
+    Destination = <<"kafka/", Topic/binary>>,
+    %% Warm the index for the destination the Fetch will read.
+    {ok, N} = kafka_topic_index:count(0, Destination),
+    #{lookups := L0, scanned := S0} = kafka_topic_index:stats(),
+    {N, Records} = fetch(C, Topic, 0, 0),
+    ?assertEqual(N, length(Records)),
+    ?assertEqual(0, maps:get(offset, hd(Records))),
+    ?assertEqual(N - 1, maps:get(offset, lists:last(Records))),
+    #{lookups := L1, scanned := S1} = kafka_topic_index:stats(),
+    ?assert(L1 > L0),
+    ?assertEqual(S0, S1),
     ok.
 
 produce_preserves_multiple_record_batches(Config) ->

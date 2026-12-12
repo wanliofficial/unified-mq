@@ -15,7 +15,17 @@ init([]) ->
               shutdown => 5000,
               type => worker,
               modules => [kafka_group]},
-    Children = [Group | [listener_spec(S) || S <- listeners()]],
+    %% K-08: the logical-offset index drains each partition once and serves
+    %% Fetch/Produce/latest-offset from a counter plus sparse anchors. It starts
+    %% before the listeners so the first Fetch finds it; if it is ever down,
+    %% `kafka_conn' catches the exit and falls back to the old full scan.
+    Index = #{id => kafka_topic_index,
+              start => {kafka_topic_index, start_link, []},
+              restart => permanent,
+              shutdown => 5000,
+              type => worker,
+              modules => [kafka_topic_index]},
+    Children = [Group, Index | [listener_spec(S) || S <- listeners()]],
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10}, Children}}.
 
 listeners() ->
