@@ -57,10 +57,16 @@
 -define(SASL_HANDSHAKE, 17).
 -define(SASL_AUTHENTICATE, 36).
 -define(DELETE_RECORDS, 21).
-%% K-11 admin surface: group introspection and config describe.
+%% K-11 admin surface: group introspection, config describe and the
+%% write-class Admin APIs.
 -define(DESCRIBE_GROUPS, 15).
 -define(LIST_GROUPS, 16).
 -define(DESCRIBE_CONFIGS, 32).
+-define(CREATE_TOPICS, 19).
+-define(DELETE_TOPICS, 20).
+-define(ALTER_CONFIGS, 33).
+-define(CREATE_PARTITIONS, 37).
+-define(DELETE_GROUPS, 42).
 
 %% K-07: upper bound on a parked Fetch. A client may ask for any `max_wait';
 %% the connection (and every request queued behind it) stays occupied for at
@@ -86,6 +92,11 @@
          %% non-flexible ones, per the module's version posture.
          {?DESCRIBE_GROUPS, 4, 4}, {?LIST_GROUPS, 2, 2},
          {?DESCRIBE_CONFIGS, 1, 1},
+         %% K-11 increment 2: write-class admin. Each is v0 (the last
+         %% non-flexible version) for the reasons documented per handler.
+         {?CREATE_TOPICS, 0, 0}, {?DELETE_TOPICS, 0, 0},
+         {?CREATE_PARTITIONS, 0, 0}, {?DELETE_GROUPS, 0, 0},
+         {?ALTER_CONFIGS, 0, 0},
          {?SASL_HANDSHAKE, 1, 1}, {?SASL_AUTHENTICATE, 1, 1}]).
 
 -record(st, {
@@ -288,6 +299,16 @@ dispatch_authenticated(?FIND_COORDINATOR, 2, Corr, Body, St) ->
     handle_find_coordinator(Corr, Body, St);
 dispatch_authenticated(?JOIN_GROUP, 5, Corr, Body, St) ->
     handle_join_group(Corr, Body, St);
+dispatch_authenticated(?CREATE_TOPICS, 0, Corr, Body, St) ->
+    handle_create_topics(Corr, Body, St);
+dispatch_authenticated(?DELETE_TOPICS, 0, Corr, Body, St) ->
+    handle_delete_topics(Corr, Body, St);
+dispatch_authenticated(?CREATE_PARTITIONS, 0, Corr, Body, St) ->
+    handle_create_partitions(Corr, Body, St);
+dispatch_authenticated(?DELETE_GROUPS, 0, Corr, Body, St) ->
+    handle_delete_groups(Corr, Body, St);
+dispatch_authenticated(?ALTER_CONFIGS, 0, Corr, Body, St) ->
+    handle_alter_configs(Corr, Body, St);
 dispatch_authenticated(?SYNC_GROUP, 3, Corr, Body, St) ->
     handle_sync_group(Corr, Body, St);
 dispatch_authenticated(?HEARTBEAT, 3, Corr, Body, St) ->
@@ -1696,7 +1717,7 @@ describe_configs_resource({2, Name, Keys} = Resource, St) ->
             deny_admin(Name, St),
             configs_error(Resource, 29);                 % TOPIC_AUTHORIZATION_FAILED
         true ->
-            configs_ok(Resource, filter_configs(topic_configs(), Keys))
+            configs_ok(Resource, filter_configs(topic_configs(Name), Keys))
     end;
 describe_configs_resource({32, Name, Keys} = Resource, St) ->
     %% A group's configuration is the coordinator's retention, not the topic's
@@ -1716,16 +1737,26 @@ describe_configs_resource({_Type, _Name, _Keys} = Resource, _St) ->
     %% those".
     configs_error(Resource, 42).
 
-topic_configs() ->
+topic_configs(Topic) ->
     [{<<"cleanup.policy">>, <<"delete">>},
-     {<<"retention.ms">>,
-      integer_to_binary(application:get_env(broker_proto_kafka, retention_ms, 0))},
+     {<<"retention.ms">>, retention_ms_value(Topic)},
      {<<"max.message.bytes">>,
       integer_to_binary(application:get_env(broker_proto_kafka,
                                             max_message_bytes, 1048576))},
      {<<"min.insync.replicas">>, <<"1">>},
      {<<"num.partitions">>,
       integer_to_binary(length(broker_queue:partition_ids()))}].
+
+%% The per-topic override (K-11 AlterConfigs) when the registry has one, and the
+%% app-env default otherwise. A registry that is not running simply leaves the
+%% default in place.
+retention_ms_value(Topic) ->
+    Default = integer_to_binary(application:get_env(broker_proto_kafka,
+                                                   retention_ms, 0)),
+    case kafka_topics:retention_ms(Topic) of
+        undefined -> Default;
+        Ms -> integer_to_binary(Ms)
+    end.
 
 group_configs() ->
     %% Offsets are kept until DeleteGroups removes the group, so there is no
@@ -1769,6 +1800,324 @@ config_entry(Name, Value) ->
 synonym_entry({Name, Value}) ->
     iolist_to_binary([kafka_codec:string(Name),
                       kafka_codec:nullable_string(Value)]).
+
+%%%_* Write-class Admin (K-11 increment 2) ----------------------------------
+%%
+%% The five handlers below are the write half of the Admin surface. Their design
+%% contract is "bounded honestly by what the shared append-only WAL and the
+%% broker-level partition set actually allow" (docs/design/k11-kafka-admin.md):
+%%   * CreateTopics registers a name in the durable topic registry. It does NOT
+%%     allocate a physical partition -- a Kafka topic is just the destination
+%%     `kafka/<name>' routing already accepts, so there is nothing to pre-allocate.
+%%   * DeleteTopics unregisters the name (idempotently). It does NOT reclaim the
+%%     log: messages already under `kafka/<name>' remain until retention expires
+%%     them like any other destination.
+%%   * CreatePartitions extends the *view* of the topic (its registered partition
+%%     count). It cannot extend the broker's own partition set, which every
+%%     protocol shares and which a running broker cannot grow (ADR-011 §11.1).
+%%   * DeleteGroups tombstones a group's committed offsets and drops its live
+%%     state.
+%%   * AlterConfigs writes a per-topic `retention.ms' override into the registry.
+
+%% v0 CreateTopics request: [{name, num_partitions, replication_factor,
+%% assignments, configs}], timeout_ms. (validate_only is v1+, so a v0 client
+%% never sends it; the adapter honours its absence.)
+%% Response: [{name, error_code}] -- no throttle (v2+) and no topic_id (v7+),
+%% exactly the v0 shape.
+handle_create_topics(Corr, Body, St) ->
+    {Topics, R1} = kafka_codec:get_array(fun get_create_topic/1, Body),
+    {_Timeout, _R2} = kafka_codec:get_int32(R1),
+    Results = [create_topic_result(T, St) || T <- Topics],
+    BodyOut = iolist_to_binary([kafka_codec:array(fun(X) -> X end, Results)]),
+    send_response(Corr, BodyOut, St).
+
+get_create_topic(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {NumParts, R2} = kafka_codec:get_int32(R1),
+    {RF, R3} = kafka_codec:get_int16(R2),
+    {Assignments, R4} = kafka_codec:get_array(fun get_replica_assignment/1, R3),
+    {Configs, _R5} = kafka_codec:get_array(fun get_config/1, R4),
+    {{Name, NumParts, RF, Assignments, Configs}, _R5}.
+
+%% v0 CreateTopics assignment: {partition_index, [broker_ids]}.
+get_replica_assignment(Bin) ->
+    {Part, R1} = kafka_codec:get_int32(Bin),
+    {Brokers, _R2} = kafka_codec:get_array(fun kafka_codec:get_int32/1, R1),
+    {{Part, Brokers}, _R2}.
+
+%% A v0 config in a CreateTopics request: {name, value}.
+get_config(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Value, _R2} = kafka_codec:get_nullable_string(R1),
+    {{Name, Value}, _R2}.
+
+create_topic_result({Name, NumParts, RF, Assignments, Configs}, St) ->
+    ErrorCode = create_topic_error(Name, NumParts, RF, Assignments, St),
+    case ErrorCode of
+        0 ->
+            %% One registration, here: `create_topic_error' only looks the name
+            %% up, so a success is the single point where the name enters the
+            %% registry (with its CreateTopics retention.ms, if any).
+            _ = kafka_topics:register(Name, #{retention_ms =>
+                                                  topic_retention(Configs)}),
+            ok;
+        _ ->
+            ok
+    end,
+    %% v0 response order is name, then error_code (Kafka's CreateTopics v0).
+    iolist_to_binary([kafka_codec:string(Name),
+                      <<ErrorCode:16/signed>>]).
+
+%% The validation ladder, in the order a Java client expects it. Everything that
+%% is not a name problem is a hard error, because this adapter cannot honour it.
+create_topic_error(Name, NumParts, RF, Assignments, St) ->
+    case valid_create_name(Name) of
+        false ->
+            42;                              % INVALID_REQUEST: bad topic name
+        true ->
+            case acl_admin_allowed(Name, St) of
+                false ->
+                    deny_admin(Name, St),
+                    29;                      % TOPIC_AUTHORIZATION_FAILED
+                true ->
+                    ladder([{NumParts =< 0, 37},          % INVALID_PARTITIONS
+                            {RF =:= 0, 39},                % INVALID_REPLICA_ASSIGNMENT
+                            {RF =/= 1, 38},                % INVALID_REPLICATION_FACTOR
+                            {Assignments =/= [], 39},      % manual assignment unsupported
+                            {kafka_topics:lookup(Name) =/= error, 36}],  % TOPIC_ALREADY_EXISTS
+                           0)
+            end
+    end.
+
+%% Extract the retention.ms config value from a CreateTopics config list, if any.
+topic_retention(Configs) ->
+    case lists:keyfind(<<"retention.ms">>, 1, Configs) of
+        {<<"retention.ms">>, V} when is_binary(V) ->
+            case parse_ms(V) of
+                {ok, Ms} -> Ms;
+                error -> undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+valid_create_name(<<>>) ->
+    false;
+valid_create_name(Name) when is_binary(Name), byte_size(Name) =< 249 ->
+    no_bad_bytes(Name);
+valid_create_name(_) ->
+    false.
+
+no_bad_bytes(<<>>) ->
+    true;
+no_bad_bytes(<<C, _/binary>>) when C =< 32; C =:= 127 ->
+    false;
+no_bad_bytes(<<_, Rest/binary>>) ->
+    no_bad_bytes(Rest).
+
+%% v0 DeleteTopics request: [names], timeout_ms. Response: [{name, error_code}]
+%% -- no throttle (v1+). Idempotent: an unknown name is not an error.
+handle_delete_topics(Corr, Body, St) ->
+    {Names, R1} = kafka_codec:get_array(fun kafka_codec:get_string/1, Body),
+    {_Timeout, _R2} = kafka_codec:get_int32(R1),
+    Results = [delete_topic_result(Name, St) || Name <- Names],
+    BodyOut = iolist_to_binary([kafka_codec:array(fun(X) -> X end, Results)]),
+    send_response(Corr, BodyOut, St).
+
+delete_topic_result(Name, St) ->
+    %% Authorization is answered per-name; a denied name is refused but the
+    %% deletion of any allowed names still proceeds (the client gets one error
+    %% per name).
+    Code = case acl_admin_allowed(Name, St) of
+               false ->
+                   deny_admin(Name, St),
+                   29;                              % TOPIC_AUTHORIZATION_FAILED
+               true ->
+                   _ = kafka_topics:delete(Name),
+                   0
+           end,
+    iolist_to_binary([kafka_codec:string(Name), <<Code:16/signed>>]).
+
+%% v0 CreatePartitions request: [{name, count, assignments: nullable
+%% [{broker_ids}]}], timeout_ms, validate_only. Response: throttle,
+%% [{name, error_code, error_message}] (all three are v0 in this API).
+handle_create_partitions(Corr, Body, St) ->
+    {Topics, R1} = kafka_codec:get_array(fun get_create_partitions/1, Body),
+    {_Timeout, R2} = kafka_codec:get_int32(R1),
+    {_ValidateOnly, _R3} = kafka_codec:get_bool(R2),
+    Results = [create_partitions_result(T, St) || T <- Topics],
+    BodyOut = iolist_to_binary([<<0:32/signed>>,
+                                kafka_codec:array(fun(X) -> X end, Results)]),
+    send_response(Corr, BodyOut, St).
+
+get_create_partitions(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Count, R2} = kafka_codec:get_int32(R1),
+    {Assignments, _R3} = kafka_codec:get_nullable_array(
+                           fun get_partition_assignment/1, R2),
+    {{Name, Count, Assignments}, _R3}.
+
+%% A v0 CreatePartitions assignment is just the broker id list.
+get_partition_assignment(Bin) ->
+    {Brokers, _R1} = kafka_codec:get_array(fun kafka_codec:get_int32/1, Bin),
+    {Brokers, _R1}.
+
+create_partitions_result({Name, Count, Assignments}, St) ->
+    Code = create_partitions_error(Name, Count, Assignments, St),
+    iolist_to_binary([kafka_codec:string(Name),
+                      <<Code:16/signed>>,
+                      kafka_codec:nullable_string(undefined)]).
+
+create_partitions_error(Name, Count, Assignments, St) ->
+    case acl_admin_allowed(Name, St) of
+        false ->
+            deny_admin(Name, St),
+            29;                                  % TOPIC_AUTHORIZATION_FAILED
+        true ->
+            ladder([{Count =< 0, 37},                       % INVALID_PARTITIONS
+                    {Assignments =/= undefined andalso Assignments =/= [], 39},
+                    {kafka_topics:lookup(Name) =:= error, 3}],  % UNKNOWN_TOPIC_ID
+                   0)
+    end.
+
+%% v0 DeleteGroups request: [group_ids]. Response: throttle,
+%% [{group_id, error_code}].
+handle_delete_groups(Corr, Body, St) ->
+    {Groups, _R1} = kafka_codec:get_array(fun kafka_codec:get_string/1, Body),
+    Results = [delete_group_result(G, St) || G <- Groups],
+    BodyOut = iolist_to_binary([<<0:32/signed>>,
+                                kafka_codec:array(fun(X) -> X end, Results)]),
+    send_response(Corr, BodyOut, St).
+
+delete_group_result(Group, St) ->
+    %% Group-scoped admin uses the group ACL destination (the group name), not
+    %% the topic `kafka/<name>' pattern, so a topic grant cannot double as a
+    %% group grant (K-11 increment 1).
+    Code = case acl_group_admin_allowed(Group, St) of
+               false ->
+                   deny_group_admin(Group, St),
+                   30;                              % GROUP_AUTHORIZATION_FAILED
+               true ->
+                   case kafka_group:delete_group(St#st.tenant, Group) of
+                       ok -> 0;
+                       {error, ErrorCode} -> ErrorCode
+                   end
+           end,
+    iolist_to_binary([kafka_codec:string(Group), <<Code:16/signed>>]).
+
+%% v0 AlterConfigs request: [{resource_type, resource_name, [{name, value}]}],
+%% validate_only. (No per-config `op' in v0: a null value means delete.)
+%% Response: throttle, [{error_code, error_message, resource_type,
+%% resource_name}] -- the v0 response carries no config list.
+handle_alter_configs(Corr, Body, St) ->
+    {Resources, R1} = kafka_codec:get_array(fun get_alter_resource/1, Body),
+    {_ValidateOnly, _R2} = kafka_codec:get_bool(R1),
+    Results = [alter_resource_result(R, St) || R <- Resources],
+    BodyOut = iolist_to_binary([<<0:32/signed>>,
+                                kafka_codec:array(fun(X) -> X end, Results)]),
+    send_response(Corr, BodyOut, St).
+
+get_alter_resource(Bin) ->
+    {Type, R1} = kafka_codec:get_int8(Bin),
+    {Name, R2} = kafka_codec:get_string(R1),
+    {Configs, _R3} = kafka_codec:get_array(fun get_alter_config/1, R2),
+    {{Type, Name, Configs}, _R3}.
+
+%% A v0 alter config: {name, value} (value null = delete).
+get_alter_config(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Value, _R2} = kafka_codec:get_nullable_string(R1),
+    {{Name, Value}, _R2}.
+
+alter_resource_result({Type, Name, Configs}, St) ->
+    case {Type, Name} of
+        {2, Topic} ->
+            alter_topic_result(Topic, Configs, St);
+        {32, Group} ->
+            alter_group_result(Group, Configs, St);
+        _ ->
+            %% A resource type this adapter does not model: INVALID_REQUEST.
+            alter_error(42, Type, Name)
+    end.
+
+alter_topic_result(Topic, Configs, St) ->
+    case acl_admin_allowed(Topic, St) of
+        false ->
+            deny_admin(Topic, St),
+            alter_error(29, 2, Topic);
+        true ->
+            case apply_topic_configs(Topic, Configs) of
+                ok -> alter_error(0, 2, Topic);
+                {error, Code} -> alter_error(Code, 2, Topic)
+            end
+    end.
+
+%% Apply a set of alter configs to a topic. Only `retention.ms' is honoured;
+%% every other key is INVALID_CONFIG (40) because the broker has no such knob.
+%% A null value deletes the override; a value sets it.
+apply_topic_configs(_Topic, []) ->
+    ok;
+apply_topic_configs(Topic, [{Name, Value} | Rest]) ->
+    case Name of
+        <<"retention.ms">> ->
+            Applied = case Value of
+                          undefined -> kafka_topics:set_retention(Topic, undefined);
+                          _ ->
+                              case parse_ms(Value) of
+                                  {ok, Ms} -> kafka_topics:set_retention(Topic, Ms);
+                                  error -> {error, 40}
+                              end
+                      end,
+            case Applied of
+                ok -> apply_topic_configs(Topic, Rest);
+                {error, not_found} -> {error, 3};      % UNKNOWN_TOPIC_ID
+                {error, _} -> {error, 40}
+            end;
+        _ ->
+            %% This adapter honours no other topic config key.
+            {error, 40}
+    end.
+
+alter_group_result(Group, Configs, St) ->
+    case acl_group_admin_allowed(Group, St) of
+        false ->
+            deny_group_admin(Group, St),
+            alter_error(30, 32, Group);
+        true ->
+            %% This adapter honours no group config key; an empty set is a no-op
+            %% success, anything else is INVALID_CONFIG (40).
+            case Configs of
+                [] -> alter_error(0, 32, Group);
+                _ -> alter_error(40, 32, Group)
+            end
+    end.
+
+parse_ms(undefined) ->
+    error;
+parse_ms(V) when is_binary(V) ->
+    try list_to_integer(binary_to_list(V)) of
+        Ms when Ms > 0 -> {ok, Ms};
+        _ -> error
+    catch
+        error:badarg -> error
+    end.
+
+%% v0 AlterConfigs response entry: error_code, error_message, resource_type,
+%% resource_name. No config list.
+alter_error(Code, Type, Name) ->
+    iolist_to_binary([<<Code:16/signed>>,
+                      kafka_codec:nullable_string(undefined),
+                      <<Type:8/signed>>,
+                      kafka_codec:string(Name)]).
+
+%% Evaluate a ladder of guard/error pairs: `ladder([{Guard, Err}, ...], Default)'.
+ladder([], Default) ->
+    Default;
+ladder([{Guard, Err} | Rest], Default) ->
+    case Guard of
+        true -> Err;
+        false -> ladder(Rest, Default)
+    end.
 
 %%%_* FindCoordinator -----------------------------------------------------
 

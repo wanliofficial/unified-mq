@@ -34,7 +34,18 @@ init([]) ->
                   shutdown => 5000,
                   type => worker,
                   modules => [kafka_retention]},
-    Children = [Group, Index, Retention | [listener_spec(S) || S <- listeners()]],
+    %% K-11: topic registry. CreateTopics registers a name here, DeleteTopics
+    %% unregisters it and AlterConfigs stores the per-topic retention override
+    %% that `kafka_retention' reads. It starts after the retention worker so the
+    %% override is visible on the first sweep.
+    Topics = #{id => kafka_topics,
+               start => {kafka_topics, start_link, [#{}]},
+               restart => permanent,
+               shutdown => 5000,
+               type => worker,
+               modules => [kafka_topics]},
+    Children = [Group, Index, Retention, Topics |
+                [listener_spec(S) || S <- listeners()]],
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10}, Children}}.
 
 listeners() ->

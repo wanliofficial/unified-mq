@@ -104,7 +104,7 @@ init([]) ->
     {ok, schedule(#st{interval = Interval, ms = Ms}, Interval)}.
 
 handle_call(sweep, _From, St) ->
-    {reply, do_sweep(St#st.ms), St};
+    {reply, do_sweep(), St};
 handle_call(_Req, _From, St) ->
     {reply, {error, unsupported}, St}.
 
@@ -112,7 +112,7 @@ handle_cast(_Msg, St) ->
     {noreply, St}.
 
 handle_info(tick, St) ->
-    ok = do_sweep(St#st.ms),
+    ok = do_sweep(),
     {noreply, schedule(St, St#st.interval)};
 handle_info(_Msg, St) ->
     {noreply, St}.
@@ -126,22 +126,34 @@ code_change(_OldVsn, St, _Extra) ->
 
 %%%_* Sweep --------------------------------------------------------------
 
-do_sweep(Ms) when Ms =< 0 ->
-    ok;
-do_sweep(Ms) ->
-    Now = erlang:system_time(millisecond),
-    lists:foreach(fun(P) -> sweep_partition(P, Now, Ms) end,
-                  broker_queue:partition_ids()),
-    ok.
+%% One sweep. The time policy is global (app env `retention_ms'), but a topic
+%% may carry a per-topic override (K-11 AlterConfigs). The override is applied
+%% per destination: each partition's records are filtered by their destination
+%% topic, and the effective retention for that topic is used.
+do_sweep() ->
+    Ms = application:get_env(broker_proto_kafka, retention_ms, 0),
+    case Ms =< 0 of
+        true ->
+            ok;
+        false ->
+            Now = erlang:system_time(millisecond),
+            lists:foreach(fun(P) -> sweep_partition(P, Now, Ms) end,
+                          broker_queue:partition_ids()),
+            ok
+    end.
 
-sweep_partition(P, Now, Ms) ->
+sweep_partition(P, Now, DefaultMs) ->
     case broker_queue:watermarks(P) of
         {ok, Committed, High} when High > 1 ->
             case safety_ceiling(P, Committed) of
                 skip ->
                     ok;
                 Ceiling ->
-                    TimeCut = time_cut(P, Now - Ms, High),
+                    %% The cutoff is per destination now: a Kafka topic may
+                    %% carry its own `retention.ms' (K-11 AlterConfigs), so each
+                    %% record is judged against its own topic's window. With no
+                    %% override this is exactly the old single-window sweep.
+                    TimeCut = time_cut(P, Now, DefaultMs, High),
                     Cut0 = lists:min([High, Ceiling, TimeCut]),
                     case Cut0 > max(base_phys(P), 1) of
                         false ->
@@ -215,42 +227,62 @@ base_phys(P) ->
     end.
 
 %% First physical offset of a record that is *not* expired for every Kafka
-%% destination in the partition. A destination with no surviving record (all
-%% expired) contributes nothing, so it cannot pull the cut backwards. When every
-%% destination is fully expired the whole partition is deletable (`High').
-time_cut(P, Cutoff, High) ->
-    case scan_destinations(P, 0, High, Cutoff, #{}) of
+%% destination in the partition. Each destination is judged against its own
+%% effective retention (the per-topic `retention.ms' override when present, the
+%% global default otherwise), so a topic that asked to keep data longer blocks
+%% the truncation from reaching its oldest record. A destination with no
+%% surviving record (all expired) contributes nothing, so it cannot pull the cut
+%% backwards. When every destination is fully expired the whole partition is
+%% deletable (`High').
+time_cut(P, Now, DefaultMs, High) ->
+    case scan_destinations(P, 0, High, Now, DefaultMs, #{}) of
         Map when map_size(Map) =:= 0 ->
             High;
         Map ->
             maps:fold(fun(_D, Phys, Acc) -> erlang:min(Phys, Acc) end, High, Map)
     end.
 
-scan_destinations(_P, From, High, _Cutoff, Acc) when From >= High ->
+scan_destinations(_P, From, High, _Now, _DefaultMs, Acc) when From >= High ->
     Acc;
-scan_destinations(P, From, High, Cutoff, Acc) ->
+scan_destinations(P, From, High, Now, DefaultMs, Acc) ->
     case broker_queue:read_from(P, From, ?PAGE) of
         {ok, [], _Next} ->
             Acc;
         {ok, Page, Next} ->
             Next1 = case Next > From of true -> Next; false -> From + ?PAGE end,
-            scan_destinations(P, Next1, High, Cutoff,
-                              first_fresh(Page, Cutoff, Acc));
+            scan_destinations(P, Next1, High, Now, DefaultMs,
+                              first_fresh(Page, Now, DefaultMs, Acc));
         {error, _} ->
             Acc
     end.
 
 %% Record the first physical position per destination whose `created_at' is at
-%% or after the cutoff. Foreign tenants count the same way: the cutoff is a
-%% physical property of the shared log, not of a topic.
-first_fresh([], _Cutoff, Acc) ->
+%% or after that destination's own cutoff. Foreign tenants count the same way:
+%% the cutoff is a physical property of the shared log, not of a topic.
+first_fresh([], _Now, _DefaultMs, Acc) ->
     Acc;
-first_fresh([{Abs, Msg} | Rest], Cutoff, Acc) ->
+first_fresh([{Abs, Msg} | Rest], Now, DefaultMs, Acc) ->
     D = Msg#broker_message.destination,
-    case maps:is_key(D, Acc) orelse Msg#broker_message.created_at < Cutoff of
-        true -> first_fresh(Rest, Cutoff, Acc);
-        false -> first_fresh(Rest, Cutoff, Acc#{D => Abs})
+    Ms = effective_ms(D, DefaultMs),
+    %% `Ms =< 0' means "retain forever" (Kafka's -1/0 semantics): such a record is
+    %% always fresh, so it pins the cut and nothing before it may be deleted.
+    Fresh = Ms =< 0 orelse Msg#broker_message.created_at >= Now - Ms,
+    case maps:is_key(D, Acc) orelse not Fresh of
+        true -> first_fresh(Rest, Now, DefaultMs, Acc);
+        false -> first_fresh(Rest, Now, DefaultMs, Acc#{D => Abs})
     end.
+
+%% The retention window for a destination: a Kafka topic's own override when the
+%% registry has one (K-11 AlterConfigs), the global default otherwise. Every
+%% non-Kafka destination (mqtt, coap, ...) shares the one physical log and has no
+%% per-topic notion, so it stays on the default.
+effective_ms(<<"kafka/", Topic/binary>>, DefaultMs) ->
+    case kafka_topics:retention_ms(Topic) of
+        undefined -> DefaultMs;
+        V -> V
+    end;
+effective_ms(_Other, DefaultMs) ->
+    DefaultMs.
 
 %%%_* Schedule -----------------------------------------------------------
 

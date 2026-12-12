@@ -22,6 +22,7 @@
 all() ->
     [time_retention_truncates_a_kafka_only_partition,
      a_subscription_cursor_pins_the_partition_and_releases_it,
+     per_topic_retention_override_pins_and_releases_the_cut,
      the_wal_gc_hook_moves_the_index_base_before_deletion,
      hook_install_and_uninstall_are_symmetric].
 
@@ -49,6 +50,10 @@ init_per_testcase(Case, Config) ->
                                segment_max_records => 4}),
     ok = application:set_env(broker_queue, partitions, 1),
     ok = application:set_env(broker_router, partitions, 1),
+    %% Subscription cursors persist under `broker_subscription's data dir, which
+    %% defaults to `./data' -- shared across cases, so a cursor acked by one case
+    %% would pin the partition in the next. Give each case its own dir.
+    ok = application:set_env(broker_subscription, data_dir, DataDir),
     ok = application:set_env(broker_proto_kafka, retention_ms, 60000),
     ok = application:set_env(broker_proto_kafka, retention_enabled, true),
     %% The worker reads these at startup; set them before the app boots so the
@@ -66,6 +71,12 @@ init_per_testcase(Case, Config) ->
     unlink(Index),
     {ok, Retention} = kafka_retention:start_link(),
     unlink(Retention),
+    %% K-11: the sweep consults per-topic retention overrides from the registry.
+    %% Start it with a temp state path so `per_topic_retention_override_...' can
+    %% set one; other cases see no overrides and fall back to the global policy.
+    {ok, Topics} = kafka_topics:start_link(
+                     #{state_path => filename:join([DataDir, "topics_state"])}),
+    unlink(Topics),
     ok = kafka_retention:install_hook(),
     [{data_dir, DataDir} | Config].
 
@@ -82,6 +93,10 @@ stop_all() ->
     case whereis(kafka_topic_index) of
         undefined -> ok;
         PidI -> unlink(PidI), exit(PidI, shutdown)
+    end,
+    case whereis(kafka_topics) of
+        undefined -> ok;
+        PidT -> try gen_server:stop(PidT) catch _:_ -> ok end, ok
     end,
     _ = application:stop(broker_subscription),
     _ = application:stop(broker_queue),
@@ -155,6 +170,30 @@ a_subscription_cursor_pins_the_partition_and_releases_it(_Config) ->
     {ok, 5} = broker_queue:log_start(?PARTITION),
     {ok, 4} = kafka_topic_index:logical_start(?PARTITION, ?TOPIC).
 
+%% K-11: a topic's own `retention.ms' (AlterConfigs) bounds the sweep for that
+%% topic. A long override keeps an old record alive and pins the cut; clearing it
+%% lets the same record expire. Destinations are `kafka/<topic>' so the sweep
+%% looks up the override by topic name.
+per_topic_retention_override_pins_and_releases_the_cut(_Config) ->
+    Now = erlang:system_time(millisecond),
+    B = <<"kafka/kb">>,
+    A = <<"kafka/ka">>,
+    %% The long-lived topic: one record 100 s old, still inside its 300 s window.
+    {ok, _} = kafka_topics:register(<<"kb">>, #{retention_ms => 300_000}),
+    %% Capture the physical offsets rather than assuming they start at 1: the WAL
+    %% base is whatever this case's fresh data dir recovers, and other cases in
+    %% the suite share the partition id.
+    {ok, PhysB} = append(B, Now - 100_000),
+    {ok, PhysA} = append(A, Now),
+    ok = kafka_retention:sweep(),
+    %% B's old record is fresh under its override, so it pins the cut at PhysB.
+    {ok, PhysB} = broker_queue:log_start(?PARTITION),
+    %% Clear the override: B falls back to the 60 s default, its record expires,
+    %% and the cut moves to the first fresh record (PhysA).
+    ok = kafka_topics:set_retention(<<"kb">>, undefined),
+    ok = kafka_retention:sweep(),
+    {ok, PhysA} = broker_queue:log_start(?PARTITION).
+
 %% The other half of the invariant: `wal_gc' is allowed to delete on its own
 %% schedule, but the hook moves the index base first, so the survivors never
 %% shift. This is the path that used to break the K-08 index.
@@ -222,8 +261,8 @@ append(Destination, CreatedAt) ->
                           persistence = durable, reliability = os_buffer,
                           created_at = CreatedAt, expires_at = undefined,
                           event = undefined},
-    {ok, _Offset} = broker_queue:append(?PARTITION, Msg, fsync),
-    ok.
+    {ok, Offset} = broker_queue:append(?PARTITION, Msg, fsync),
+    {ok, Offset}.
 
 message_id() ->
     integer_to_binary(erlang:unique_integer([positive, monotonic])).

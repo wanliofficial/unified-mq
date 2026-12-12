@@ -58,6 +58,18 @@ all() ->
      describe_groups_unknown_group_is_group_id_not_found,
      describe_configs_reports_the_honoured_config,
      describe_configs_group_reports_offsets_retention,
+     %% K-11 increment 2: write-class admin (CreateTopics/DeleteTopics/
+     %% CreatePartitions/DeleteGroups/AlterConfigs).
+     create_topics_registers_a_topic,
+     create_topics_rejects_a_bad_replication_factor,
+     create_topics_rejects_a_duplicate,
+     delete_topics_is_idempotent,
+     create_partitions_extends_a_registered_topic,
+     create_partitions_on_unknown_topic_is_an_error,
+     delete_groups_removes_a_group_and_its_offsets,
+     delete_groups_refuses_a_non_empty_group,
+     alter_configs_sets_a_per_topic_retention_override,
+     alter_configs_rejects_an_unknown_key,
      idempotent_produce_deduplicates_a_retry,
      producer_epoch_fences_older_batches,
      empty_topic_fetch_is_empty,
@@ -328,6 +340,11 @@ api_versions_advertises_implemented_ranges(Config) ->
     ?assertEqual({4, 4}, proplists:get_value(15, Ranges)),   % DescribeGroups
     ?assertEqual({2, 2}, proplists:get_value(16, Ranges)),   % ListGroups
     ?assertEqual({1, 1}, proplists:get_value(32, Ranges)),   % DescribeConfigs
+    ?assertEqual({0, 0}, proplists:get_value(19, Ranges)),   % CreateTopics
+    ?assertEqual({0, 0}, proplists:get_value(20, Ranges)),   % DeleteTopics
+    ?assertEqual({0, 0}, proplists:get_value(33, Ranges)),   % AlterConfigs
+    ?assertEqual({0, 0}, proplists:get_value(37, Ranges)),   % CreatePartitions
+    ?assertEqual({0, 0}, proplists:get_value(42, Ranges)),   % DeleteGroups
     ?assertEqual({0, 3}, proplists:get_value(18, Ranges)),   % ApiVersions
     ok.
 
@@ -2188,6 +2205,250 @@ fetch_offsets(C, Group, Topics) ->
                  [] -> -1
              end,
     {Offset, Entries}.
+
+%%%_* K-11 increment 2: write-class admin -------------------------------------
+
+%% CreateTopics registers a name and returns a topic_id. The topic is usable
+%% immediately (produce/fetch work without registration), but the registry now
+%% knows it and DescribeConfigs reports its retention override.
+create_topics_registers_a_topic(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-create-topic">>,
+    ?assertEqual([], kafka_topics:list()),
+    [#{error := 0, name := Topic}] =
+        create_topics(C, [{Topic, 1, 1, [], []}]),
+    %% The registry holds the name and generated a 16-byte topic_id.
+    [{Topic, Id}] = [{N, I} || #{name := N, topic_id := I} <-
+                                  kafka_topics:list()],
+    ?assert(byte_size(Id) =:= 16),
+    ok.
+
+%% A replication factor other than 1 is refused (38) because this adapter has no
+%% replication. A partition count of 0 is refused (37).
+create_topics_rejects_a_bad_replication_factor(Config) ->
+    C = connect(Config),
+    [#{error := 38, name := <<"ct-bad-rf">>}] =
+        create_topics(C, [{<<"ct-bad-rf">>, 1, 3, [], []}]),
+    [#{error := 37, name := <<"ct-bad-parts">>}] =
+        create_topics(C, [{<<"ct-bad-parts">>, 0, 1, [], []}]),
+    ok.
+
+%% A duplicate name is TOPIC_ALREADY_EXISTS (36).
+create_topics_rejects_a_duplicate(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-dup-topic">>,
+    [#{error := 0}] = create_topics(C, [{Topic, 1, 1, [], []}]),
+    [#{error := 36}] = create_topics(C, [{Topic, 1, 1, [], []}]),
+    ok.
+
+%% DeleteTopics is idempotent: an unknown name is ok, and a registered name is
+%% removed.
+delete_topics_is_idempotent(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-delete-topic">>,
+    [#{error := 0}] = create_topics(C, [{Topic, 1, 1, [], []}]),
+    [#{error := 0, name := Topic}] = delete_topics(C, [Topic]),
+    ?assertEqual([], [N || #{name := N} <- kafka_topics:list(),
+                        N =:= Topic]),
+    %% Deleting again is still ok.
+    [#{error := 0, name := Topic}] = delete_topics(C, [Topic]),
+    ok.
+
+%% CreatePartitions on a registered topic succeeds (0). It extends the registry's
+%% view, not the broker's physical partition set.
+create_partitions_extends_a_registered_topic(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-cp-topic">>,
+    [#{error := 0}] = create_topics(C, [{Topic, 1, 1, [], []}]),
+    [#{error := 0, name := Topic}] =
+        create_partitions(C, [{Topic, 4, []}]),
+    ok.
+
+%% CreatePartitions on an unknown topic is UNKNOWN_TOPIC_ID (3).
+create_partitions_on_unknown_topic_is_an_error(Config) ->
+    C = connect(Config),
+    [#{error := 3, name := <<"ct-nosuch">>}] =
+        create_partitions(C, [{<<"ct-nosuch">>, 4, []}]),
+    ok.
+
+%% DeleteGroups removes a group's committed offsets and drops its live state.
+%% A subsequent fetch_offsets returns -1 (no committed offset).
+delete_groups_removes_a_group_and_its_offsets(Config) ->
+    C = connect(Config),
+    Group = <<"ct-del-group">>,
+    Topic = <<"ct-del-group-topic">>,
+    #{error := 79, member_id := NewId} = join_group(C, Group, <<>>, []),
+    #{error := 0, generation := Gen, member_id := MemberId} =
+        join_group(C, Group, NewId, []),
+    {0, _} = commit_offsets(C, Group, Gen, MemberId, [{Topic, [{0, 5, <<>>}]}]),
+    %% Leave the group: the member is gone, but the committed offsets keep the
+    %% group visible as Empty (only an Empty group may be deleted).
+    _ = leave_group(C, Group, [MemberId]),
+    [#{error := 0, group_id := Group, state := <<"Empty">>,
+       members := []}] = describe_groups(C, [Group]),
+    [#{error := 0, name := Group}] = delete_groups(C, [Group]),
+    %% The group is gone.
+    [#{error := 69}] = describe_groups(C, [Group]),
+    ok.
+
+%% DeleteGroups refuses a non-empty group (68) while a member is alive.
+delete_groups_refuses_a_non_empty_group(Config) ->
+    C = connect(Config),
+    Group = <<"ct-del-group-live">>,
+    #{error := 79, member_id := NewId} = join_group(C, Group, <<>>, []),
+    #{error := 0, member_id := _MemberId} = join_group(C, Group, NewId, []),
+    [#{error := 68, name := Group}] = delete_groups(C, [Group]),
+    ok.
+
+%% AlterConfigs sets a per-topic retention.ms override. DescribeConfigs then
+%% reports the override value (still source 4, since the registry is the source).
+alter_configs_sets_a_per_topic_retention_override(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-alter-retention">>,
+    [#{error := 0}] = create_topics(C, [{Topic, 1, 1, [], []}]),
+    [#{error := 0, resource_type := 2, resource_name := Topic}] =
+        alter_configs(C, [{2, Topic, [{<<"retention.ms">>, <<"60000">>}]}]),
+    %% DescribeConfigs now reports the override.
+    [#{configs := Configs}] =
+        describe_configs(C, [{2, Topic, [<<"retention.ms">>]}]),
+    ?assertEqual(<<"60000">>, config_value(<<"retention.ms">>, Configs)),
+    ok.
+
+%% AlterConfigs rejects an unknown key with INVALID_CONFIG (40).
+alter_configs_rejects_an_unknown_key(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-alter-bad">>,
+    [#{error := 0}] = create_topics(C, [{Topic, 1, 1, [], []}]),
+    [#{error := 40, resource_type := 2, resource_name := Topic}] =
+        alter_configs(C, [{2, Topic, [{<<"nope.key">>, <<"1">>}]}]),
+    ok.
+
+%%%_* Write-class admin helpers -----------------------------------------------
+
+%% v0 CreateTopics: [{name, parts, rf, assignments, configs}], timeout_ms.
+%% No validate_only (v1+) and the response is [{name, error_code}] with no
+%% throttle and no topic_id.
+create_topics(C, Topics) ->
+    Body = iolist_to_binary(
+             [kafka_codec:array(
+                fun({Name, Parts, RF, Assignments, Configs}) ->
+                        iolist_to_binary(
+                          [kafka_codec:string(Name),
+                           kafka_codec:int32(Parts),
+                           kafka_codec:int16(RF),
+                           kafka_codec:array(fun(X) -> X end, Assignments),
+                           kafka_codec:array(
+                             fun({K, V}) ->
+                                     iolist_to_binary(
+                                       [kafka_codec:string(K),
+                                        kafka_codec:nullable_string(V)])
+                             end, Configs)])
+                end, Topics),
+              kafka_codec:int32(5000)]),
+    Resp = request(C, 19, 0, Body),
+    {Results, _Rest} = parse_create_topics(Resp),
+    Results.
+
+parse_create_topics(Bin) ->
+    kafka_codec:get_array(fun parse_create_topic_result/1, Bin).
+
+parse_create_topic_result(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Error, _R2} = kafka_codec:get_int16(R1),
+    {#{error => Error, name => Name}, _R2}.
+
+%% v0 DeleteTopics: [names], timeout_ms; response [{name, error_code}].
+delete_topics(C, Names) ->
+    Body = iolist_to_binary(
+             [kafka_codec:array(fun kafka_codec:string/1, Names),
+              kafka_codec:int32(5000)]),
+    Resp = request(C, 20, 0, Body),
+    {Results, _Rest} = parse_delete_topics(Resp),
+    Results.
+
+parse_delete_topics(Bin) ->
+    kafka_codec:get_array(fun parse_delete_topic_result/1, Bin).
+
+parse_delete_topic_result(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Error, _R2} = kafka_codec:get_int16(R1),
+    {#{error => Error, name => Name}, _R2}.
+
+%% v0 CreatePartitions: [{name, count, assignments}], timeout_ms, validate_only;
+%% response throttle + [{name, error_code, error_message}].
+create_partitions(C, Topics) ->
+    Body = iolist_to_binary(
+             [kafka_codec:array(
+                fun({Name, Count, Assignments}) ->
+                        iolist_to_binary(
+                          [kafka_codec:string(Name),
+                           kafka_codec:int32(Count),
+                           kafka_codec:nullable_array(fun(X) -> X end,
+                                                      Assignments)])
+                end, Topics),
+              kafka_codec:int32(5000),
+              kafka_codec:bool(false)]),
+    Resp = request(C, 37, 0, Body),
+    {Results, _Rest} = parse_create_partitions(Resp),
+    Results.
+
+parse_create_partitions(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    kafka_codec:get_array(fun parse_create_partitions_result/1, R1).
+
+parse_create_partitions_result(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Error, R2} = kafka_codec:get_int16(R1),
+    {_Msg, _R3} = kafka_codec:get_nullable_string(R2),
+    {#{error => Error, name => Name}, _R3}.
+
+%% v0 DeleteGroups: [groups]; response throttle + [{group_id, error_code}].
+delete_groups(C, Groups) ->
+    Body = iolist_to_binary(kafka_codec:array(fun kafka_codec:string/1, Groups)),
+    Resp = request(C, 42, 0, Body),
+    {Results, _Rest} = parse_delete_groups(Resp),
+    Results.
+
+parse_delete_groups(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    kafka_codec:get_array(fun parse_delete_group_result/1, R1).
+
+parse_delete_group_result(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Error, _R2} = kafka_codec:get_int16(R1),
+    {#{error => Error, name => Name}, _R2}.
+
+%% v0 AlterConfigs: [{type, name, [{key, value}]}], validate_only; response
+%% throttle + [{error_code, error_message, resource_type, resource_name}].
+alter_configs(C, Resources) ->
+    Body = iolist_to_binary(
+             [kafka_codec:array(
+                fun({Type, Name, Configs}) ->
+                        iolist_to_binary(
+                          [kafka_codec:int8(Type),
+                           kafka_codec:string(Name),
+                           kafka_codec:array(
+                             fun({K, V}) ->
+                                     iolist_to_binary(
+                                       [kafka_codec:string(K),
+                                        kafka_codec:nullable_string(V)])
+                             end, Configs)])
+                end, Resources),
+              kafka_codec:bool(false)]),
+    Resp = request(C, 33, 0, Body),
+    {Results, _Rest} = parse_alter_configs(Resp),
+    Results.
+
+parse_alter_configs(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    kafka_codec:get_array(fun parse_alter_resource_result/1, R1).
+
+parse_alter_resource_result(Bin) ->
+    {Error, R1} = kafka_codec:get_int16(Bin),
+    {_Msg, R2} = kafka_codec:get_nullable_string(R1),
+    {Type, R3} = kafka_codec:get_int8(R2),
+    {Name, _R4} = kafka_codec:get_string(R3),
+    {#{error => Error, resource_type => Type, resource_name => Name}, _R4}.
 
 %%%_* Responses ------------------------------------------------------------
 

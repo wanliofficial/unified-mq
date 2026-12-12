@@ -28,7 +28,7 @@
 
 -include_lib("broker_core/include/broker_message.hrl").
 
--export([open/0, close/1, append/2, replay/1]).
+-export([open/0, close/1, append/2, delete_group/2, replay/1]).
 
 -export_type([store/0]).
 
@@ -108,7 +108,7 @@ append(_Store, []) ->
 append(disabled, _Entries) ->
     ok;
 append(#{backend := Backend, handle := Handle}, Entries) ->
-    Msgs = [to_message(Entry) || Entry <- Entries],
+    Msgs = [commit_message(Entry) || Entry <- Entries],
     case Backend:append(Handle, Msgs, fsync) of
         {ok, _Offsets} -> ok;
         {error, Reason} -> {error, Reason}
@@ -116,6 +116,8 @@ append(#{backend := Backend, handle := Handle}, Entries) ->
 
 %% @doc Rebuild `#{{Tenant, Group}, Topic, Partition} => {Offset, Meta}' by
 %% replaying the log. Later records for the same key overwrite earlier ones.
+%% A `{delete, {Tenant, Group}}' tombstone (K-11 DeleteGroups) removes every key
+%% of that group, so a deleted group does not come back on the next boot.
 -spec replay(store()) -> map().
 replay(disabled) ->
     #{};
@@ -140,18 +142,23 @@ replay(Backend, Handle, From, Acc) ->
 
 apply_record(#broker_message{payload = Payload}, Acc) ->
     case binary_to_term(Payload) of
+        {delete, {Tenant, Group}} ->
+            maps:filter(fun({{T, G}, _Topic, _Partition}, _V) ->
+                                not (T =:= Tenant andalso G =:= Group)
+                        end, Acc);
         {Key, Offset, Meta} ->
             Acc#{Key => {Offset, Meta}}
     end.
 
-to_message({Group, Topic, Partition, Offset, Meta}) ->
-    {Tenant, _GroupId} = Group,
-    Key = {Group, Topic, Partition},
+commit_message({{Tenant, _Group} = Group, Topic, Partition, Offset, Meta}) ->
+    to_message(Tenant, term_to_binary({{Group, Topic, Partition}, Offset, Meta})).
+
+to_message(Tenant, Payload) ->
     #broker_message{message_id = integer_to_binary(erlang:unique_integer([positive])),
                     tenant_id = Tenant,
                     destination = ?DESTINATION,
                     partition_id = 0,
-                    payload = term_to_binary({Key, Offset, Meta}),
+                    payload = Payload,
                     payload_encoding = binary,
                     headers = #{},
                     proto_meta = #{},
@@ -160,6 +167,23 @@ to_message({Group, Topic, Partition, Offset, Meta}) ->
                     created_at = erlang:system_time(millisecond),
                     expires_at = undefined,
                     event = undefined}.
+
+%% @doc Tombstone a whole group's committed offsets (K-11 DeleteGroups). The log
+%% is append-only and shared by every group, so a per-group delete cannot unlink
+%% records; appending `{delete, {Tenant, Group}}' and dropping the group's keys
+%% at replay is the same last-write-wins merge the commit path already uses. It
+%% is fsync'd like a commit: after an acknowledged DeleteGroups a restart must
+%% not bring the offsets back.
+-spec delete_group(store(), {Tenant :: binary(), Group :: binary()}) ->
+          ok | {error, term()}.
+delete_group(disabled, _Group) ->
+    ok;
+delete_group(#{backend := Backend, handle := Handle}, {Tenant, Group}) ->
+    Msg = to_message(Tenant, term_to_binary({delete, {Tenant, Group}})),
+    case Backend:append(Handle, [Msg], fsync) of
+        {ok, _Offsets} -> ok;
+        {error, Reason} -> {error, Reason}
+    end.
 
 backend() ->
     application:get_env(broker_storage, backend, broker_storage_wal).

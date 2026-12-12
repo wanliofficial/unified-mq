@@ -31,7 +31,7 @@
 -export([start_link/0,
          join/9, sync/5, heartbeat/4, leave/3, close_member/3,
          commit/5, fetch_offsets/3,
-         list_groups/1, describe_groups/2]).
+         list_groups/1, describe_groups/2, delete_group/2]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
@@ -51,6 +51,7 @@
 %% K-11: DescribeGroups/DeleteGroups answer GROUP_ID_NOT_FOUND (69) for a group
 %% this coordinator has never heard of (NON_EMPTY_GROUP is 68).
 -define(GROUP_ID_NOT_FOUND, 69).
+-define(NON_EMPTY_GROUP, 68).
 
 %%%_* API ----------------------------------------------------------------
 
@@ -98,13 +99,24 @@ fetch_offsets(Tenant, Group, Topics) ->
 %% @doc Every group of this tenant, as `#{id, protocol_type, protocol, state,
 %% members}' (K-11 ListGroups/DescribeGroups). Scoped by tenant for the same
 %% reason offsets are (ADR-036): a group name is not unique across tenants.
+-spec list_groups(Tenant) -> [map()] when Tenant :: binary().
 list_groups(Tenant) ->
     gen_server:call(?MODULE, {list_groups, Tenant}).
 
 %% @doc One answer per requested name, `{ok, Group}' or `{error, 69}'. `Group'
 %% carries the same fields as `list_groups/1' plus per-member introspection.
+-spec describe_groups(Tenant :: binary(), [binary()]) ->
+          [{ok, map()} | {error, integer()}].
 describe_groups(Tenant, Names) ->
     gen_server:call(?MODULE, {describe_groups, Tenant, Names}).
+
+%% @doc Delete a group: drop its live state and tombstone its committed offsets
+%% (K-11 DeleteGroups). A re-join afterwards is a brand-new group with the
+%% generation reset, which is Kafka's own semantics.
+-spec delete_group(Tenant :: binary(), Group :: binary()) ->
+          ok | {error, integer()}.
+delete_group(Tenant, Group) ->
+    gen_server:call(?MODULE, {delete_group, Tenant, Group}).
 
 %%%_* gen_server ---------------------------------------------------------
 
@@ -193,6 +205,9 @@ handle_call({describe_groups, Tenant, Names}, _From, State) ->
                      end
              end || Name <- Names],
     {reply, Reply, State};
+handle_call({delete_group, Tenant, Group}, _From, State) ->
+    {Reply, State1} = do_delete_group({Tenant, Group}, State),
+    {reply, Reply, State1};
 handle_call({fetch_offsets, Group, Topics}, _From, State) ->
     Persisted = maps:get(offsets, State),
     Reply =
@@ -569,6 +584,40 @@ member_alive(M, Now) ->
 
 rebalance_timeout(Grp) ->
     maps:get(rebalance_timeout, Grp, ?DEFAULT_REBALANCE_MS).
+
+%%%_* DeleteGroups (K-11) ------------------------------------------------
+
+%% Delete is refused with NON_EMPTY_GROUP (68) while any member is alive: Kafka
+%% will not throw away a group someone is still heartbeating into. The offsets
+%% are tombstoned *before* the live state is dropped, so a crash between the two
+%% leaves the group deleted-but-still-listed (a harmless extra Empty entry)
+%% rather than alive-without-its-history.
+do_delete_group(GroupKey = {Tenant, Group}, State) ->
+    case group_alive(State, GroupKey) of
+        true ->
+            {{error, ?NON_EMPTY_GROUP}, State};
+        false ->
+            Store = maps:get(store, State),
+            case kafka_offset_store:delete_group(Store, {Tenant, Group}) of
+                ok ->
+                    {ok, drop_group(GroupKey, State)};
+                {error, Reason} ->
+                    logger:error("offset delete append failed: ~p", [Reason]),
+                    {{error, ?UNKNOWN_SERVER_ERROR}, State}
+            end
+    end.
+
+group_alive(State, GroupKey) ->
+    maps:is_key(GroupKey, maps:get(groups, State)).
+
+%% The coordinator keeps `groups' for live members and `offsets' for committed
+%% history; deletion removes both keys for this group.
+drop_group(GroupKey, State) ->
+    State#{groups => maps:remove(GroupKey, maps:get(groups, State)),
+           offsets =>
+               maps:filter(fun({{T, G}, _Topic, _Partition}, _V) ->
+                                   {T, G} =/= GroupKey
+                           end, maps:get(offsets, State))}.
 
 %%%_* Introspection (K-11) ------------------------------------------------
 

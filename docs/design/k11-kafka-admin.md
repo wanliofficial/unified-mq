@@ -1,8 +1,10 @@
 # K-11 Kafka Admin API 设计（`docs/design/k11-kafka-admin.md`）
 
-状态：2026-12-13 起草；**增量 1（ListGroups/DescribeGroups/DescribeConfigs）同日落地**，增量 2（写类）待实现。对应 [`docs/kafka-remediation-plan.md`](../kafka-remediation-plan.md) 的 **K-11**（批次 C 后续）。K-10 已落地（五阶段，见 [`docs/design/k10-kafka-retention.md`](k10-kafka-retention.md)），本设计复用其 `DeleteRecords` 的语义模式。
+状态：2026-12-13 起草；**增量 1（ListGroups/DescribeGroups/DescribeConfigs）与增量 2（写类）同日落地**。对应 [`docs/kafka-remediation-plan.md`](../kafka-remediation-plan.md) 的 **K-11**（批次 C 后续）。K-10 已落地（五阶段，见 [`docs/design/k10-kafka-retention.md`](k10-kafka-retention.md)），本设计复用其 `DeleteRecords` 的语义模式。
 
 > 落地勘误（增量 1）：起草时按记忆写的错误码与部分线上字段有误。§2.1/§2.2/§2.3/§2.6 与 §4 已按**实测**的协议版本与错误码修正（组类 30/68/69，分区类 37/38/39），正文即实现契约。
+>
+> 落地勘误（增量 2）：起草时 §2.4/§2.5/§2.7/§2.8/§2.9 按「较新版本」写了线上字段，实现时以 **Apache Kafka 3.7 message JSON 为准**核对为 **v0**（本模块整体停在非 flexible 版本）。关键更正：**CreateTopics v0 无 `validate_only`（v1+）、无 `throttle`、无 `topic_id`（v7+）**；**DeleteTopics v0 无 `throttle`（v1+）**；**AlterConfigs v0 无逐配置 `op`（null 值即删除）、应答无 configs 列表**；**DeleteGroups v0 有 `throttle`**；**CreatePartitions v0 应答含 `error_message`**。以下 §2 正文即实现契约。
 
 ## 1. 背景与范围
 
@@ -65,33 +67,30 @@ Kafka 管理面共 9 个 Admin API（K-11 清单）：`CreateTopics(19)`、`Dele
 4. `synonyms` 恒空数组、`is_sensitive=false`、`read_only=false`、`config_source=4`（`STATIC_BROKER_CONFIG`）。本实现没有 dynamic config 子系统，所有值都来自应用 env，source=4 说的**就是**这件事——不是「topic 覆盖」。增量 2 的 `AlterConfigs` 若落地 topic 级覆盖，则被覆盖的键改报 source=1（dynamic topic config）。
 5. 逐资源 ACL：topic 资源需 admin 动作（复用 `acl_admin_allowed`），拒绝 `TOPIC_AUTHORIZATION_FAILED(29)`；group 资源用组命名空间的判定，拒绝 `GROUP_AUTHORIZATION_FAILED(30)`。
 
-### 2.4 CreateTopics(19) v0（增量 2）
+### 2.4 CreateTopics(19) v0（增量 2，已落地）
 
-请求：`{topics: [{name, num_partitions, replication_factor, assignments, configs}], timeout, validate_only}`。
+请求：`{topics: [{name, num_partitions, replication_factor, assignments: [{partition_index, broker_ids: [int32]}], configs: [{name, value}]}], timeout_ms}`。**v0 没有 `validate_only`**（v1+ 才加，且 v1 起才有逐 topic 错误消息）。
+
+应答：`{topics: [{name, error_code}]}`。**v0 没有 `throttle_ms`**（v2+），**没有 `topic_id`**（v7+），**没有错误消息**（v1+）。
 
 **边界（核心，§3）**：Kafka 分区集合 `0..N-1` 由 `broker_queue` 的应用 env 决定（`partition_ids/0`，`create_partition/1` 明确拒绝 env 之外的 id——"a partition that looks created and serves nothing"）。主题只是**同一份物理日志上的命名视图**（K-08 索引按 `{物理分区, destination}` 计数），没有独立的物理存储。
 
 因此本实现的 `CreateTopics` 语义是 **topic 目录注册**，不是存储分配：
 
-- 应答逐 topic `{error_code, topic_name, topic_id}`。
-- `replication_factor != 1` → `INVALID_REPLICATION_FACTOR(38)`；0 → `INVALID_REPLICA_ASSIGNMENT(39)`。
-- `assignments` 非空 → 同样拒绝（无法把分区手工钉到不存在的节点上），逐 topic `INVALID_REPLICA_ASSIGNMENT(39)`。
-- `validate_only=true` → 只做参数校验（上述），注册目录但不写。
-- 注册：把 topic 名写入 `kafka_topics` 注册表（新 ETS，持久化到 `<broker_storage data_dir>/kafka_topics`，原子 tmp+rename+fsync，照 `kafka_topic_index` 的先例）。已存在的 topic → `TOPIC_ALREADY_EXISTS(36)`。topic 名校验（与 `destination/1` 相同字符集）。
+- 逐 topic 校验顺序（Java 客户端期望的顺序）：topic 名非法 → `INVALID_REQUEST(42)`；ACL 拒绝 → `TOPIC_AUTHORIZATION_FAILED(29)`；`num_partitions <= 0` → `INVALID_PARTITIONS(37)`；`replication_factor = 0` → `INVALID_REPLICA_ASSIGNMENT(39)`；`replication_factor != 1` → `INVALID_REPLICATION_FACTOR(38)`；`assignments` 非空 → `INVALID_REPLICA_ASSIGNMENT(39)`（无法把分区手工钉到不存在的节点上）；已存在 → `TOPIC_ALREADY_EXISTS(36)`；否则 `0`。
+- 注册：成功时把 topic 名写入 `kafka_topics` 注册表（`<broker_storage data_dir>/kafka_topics/state`，原子 tmp+fsync+rename+目录 fsync，**先落盘再改 ETS**，照 `kafka_topic_index` 的先例）。`configs` 里的 `retention.ms` 作为该 topic 的保留覆盖写入（见 §2.9）。
 - 注册后该 topic 立即可用于 Metadata/Produce/消费——因为 destination 本来就允许任意字符串 topic 名，注册表只影响「Admin 视角的完整性与 DeleteTopics 的语义」。
-- topic_id：注册时生成 uuid 风格 16 字节随机（Kafka 返回 topic_id 用于协议版本协商；本实现没有版本协商机制，回随机稳定值即可）。
+- 本实现无 `validate_only`（v0 协议里没有），故「只校验不写盘」这一分支不存在于线上。
 
-**待确认点（实现时定）**：`validate_only` 对「未注册但合法」的新 topic 是否也算成功。计划：算（只校验，不写盘）。
+### 2.5 DeleteTopics(20) v0（增量 2，已落地）
 
-### 2.5 DeleteTopics(20) v1（增量 2）
+请求：`{topics: [name], timeout_ms}`。
 
-请求：`{topics: [{name}], timeout}`。
+应答：`{topics: [{name, error_code}]}`。**v0 没有 `throttle_ms`**（v1+）。
 
-应答逐 topic `{error_code, topic_name}`。
-
-- 未知 topic → `UNKNOWN_TOPIC_OR_PARTITION(3)`。
-- 已注册 topic → 从目录移除。物理数据**不删**：K-10 的设计 D2/D3 决定了物理删除只能按物理分区安全边界进行，而 Kafka 视角的 topic 与物理分区是多对一（同物理分区的其他 topic 还引用着这段日志）。这**就是** Kafka 语义的诚实版本——`DeleteTopics` 在真 Kafka 也只是标记删除、由后台线程回收；这里连「标记」都不需要，因为数据本来就是共享的。目录移除后，Metadata 不再广播该 topic，新 Produce 到该 topic 返回未知 topic（与未注册时一致，因为消费/生产路径本来就按 destination 字符串工作）。
-- 待确认点：若 topic 未注册（从未 CreateTopics 过）但客户端照常 Produce/消费过，DeleteTopics 怎么应答？计划：**也删成功（幂等）——视为已注册**，因为对该客户端来说它与注册过的 topic 没有区别。未知 = 物理不存在该名字。
+- 未知 topic → 幂等成功（`0`）。DeleteTopics 对「从未注册过」的名字与「注册过」的名字不可区分，删一个不存在的名字不是错误。
+- 已注册 topic → 从目录移除。物理数据**不删**：K-10 的设计 D2/D3 决定了物理删除只能按物理分区安全边界进行，而 Kafka 视角的 topic 与物理分区是多对一（同物理分区的其他 topic 还引用着这段日志）。这**就是** Kafka 语义的诚实版本——`DeleteTopics` 在真 Kafka 也只是标记删除、由后台线程回收；这里连「标记」都不需要，因为数据本来就是共享的。目录移除后，Metadata 不再广播该 topic，新 Produce 到该 topic 的行为与未注册时一致（生产/消费路径本来就按 destination 字符串工作）。
+- ACL：逐 name 判定（topic 类资源走 `kafka/<name>`），拒绝 `TOPIC_AUTHORIZATION_FAILED(29)`；被拒的名字不删，其余名字仍在同一次请求里处理。
 
 ### 2.6 组状态与成员映射
 
@@ -114,36 +113,42 @@ Kafka 管理面共 9 个 Admin API（K-11 清单）：`CreateTopics(19)`、`Dele
 
 **已知限制**：Kafka 的 group_state 还有 `Dead`/`Offline`（删除中），本实现无此路径；`prepare_rebalance` 的中间态也没有，因为不存在「成员已入组但尚未分配」的持久状态。
 
-### 2.7 DeleteGroups(42) v1（增量 2）
+### 2.7 DeleteGroups(42) v0（增量 2，已落地）
 
-请求：`{groups: [string], timeout}`。
+请求：`{groups: [name]}`。**v0 没有 `timeout`**（该 API 的 v0 请求就只有组名列表）。
 
-应答逐组 `{error_code, group_id}`。
+应答：`{throttle_ms, groups: [{group_id, error_code}]}`（v0 就有 `throttle_ms`）。
 
 - 未知组 → `GROUP_ID_NOT_FOUND(69)`（Kafka 语义，不是未知 topic 的 3）。
 - 有活跃成员 → `NON_EMPTY_GROUP(68)`。
-- 否则：删 `kafka_group` 的内存组状态（成员、generation、protocol）**并**截断其位移记录。`kafka_offset_store` 是只追加日志，没有逐组删除原语（K-06 已知限制「位移日志只追加、无快照/compaction」）。计划：新增 `delete_group/1`（`kafka_offset_store`），追加一条 tombstone 记录 `{delete, Group}`，replay 时对同组旧记录 last-write-wins 丢弃该组全部提交——与现有 replay 的合并语义一致，不改文件格式。
+- 否则：删 `kafka_group` 的内存组状态（成员、generation、protocol）**并**截断其位移记录。`kafka_offset_store` 是只追加日志，没有逐组删除原语（K-06 已知限制「位移日志只追加、无快照/compaction」）。实现：新增 `delete_group/2`（`kafka_offset_store`），追加一条 tombstone 记录 `{delete, {Tenant, Group}}`，replay 时对同组旧记录 last-write-wins 丢弃该组全部提交——与现有 replay 的合并语义一致，不改文件格式。
 - 删除后该组重新 JoinGroup 是全新组（generation 归零）——这正是 Kafka 的 DeleteGroups 语义。
+- ACL：组类资源用**组自己的 destination**（`Destination = Group`），拒绝 `GROUP_AUTHORIZATION_FAILED(30)`。
 
-### 2.8 CreatePartitions(37) v0（增量 2）
+### 2.8 CreatePartitions(37) v0（增量 2，已落地）
 
-请求：`{topics: [{name, count, assignments, timeout}], validate_only, timeout}`。
+请求：`{topics: [{name, count, assignments: nullable [{broker_ids: [int32]}]}], timeout_ms, validate_only}`（v0 就有 `validate_only`）。
+
+应答：`{throttle_ms, topics: [{name, error_code, error_message: nullable_string}]}`（v0 就有 `error_message`）。
 
 **边界（核心）**：分区集合是 broker 级 env 配置，`CreatePartitions` 增加的是 **topic 的分区视图**，物理存储不变（同 §2.4）。因此：
 
 - topic 未注册 → `UNKNOWN_TOPIC_OR_PARTITION(3)`（Kafka 对未知 topic 也回 3）。
-- `count <= 当前已知分区数`（broker 级 `broker_queue:partition_ids/0` 长度）→ `INVALID_PARTITIONS(37)`。
-- `assignments` 非空 → `INVALID_REPLICA_ASSIGNMENT(39)`（同 §2.4）。
+- `count <= 0` → `INVALID_PARTITIONS(37)`。
+- `assignments` 非空（`undefined` 与 `[]` 都算「未指定」；非空列表）→ `INVALID_REPLICA_ASSIGNMENT(39)`（同 §2.4）。
 - 成功：该 topic 的可用分区视图从 0..count-1（此前只到 broker 级 N-1 或更窄），Metadata 应答按此广播。物理上仍是 broker 级分区数——**如实文档化**：Kafka 客户端看到的新分区在物理上不存在独立日志，它们与旧分区共享 broker_queue 的物理分区，只是 K-08 索引按 destination 计数时给出独立 offset 空间。这是本架构（共享 append-only WAL）的必然形态，与 D1/D2 一致。
 
-### 2.9 AlterConfigs(33) v0（增量 2）
+### 2.9 AlterConfigs(33) v0（增量 2，已落地）
 
-请求：`{validate_only, resources: [{resource_type, name, configs: [{op, name, value}]}]}`，`op ∈ {set, delete, alter}`（Kafka v0 只有 set/delete）。
+请求：`{resources: [{resource_type: int8, name, configs: [{name, value}]}], validate_only}`。**v0 没有逐配置 `op`**（那是 v1+ 的 AlterConfigs 才有的 `ConfigEntry`），**`value = null` 表示删除该覆盖**。
 
-- Topic 配置：支持改 `retention_ms`（覆盖该 topic 的保留策略，供 K-10 的 `kafka_retention` 消费——需 `kafka_retention` 增加读 topic 级配置）。未知键 → `INVALID_CONFIG(40)`，逐资源独立。
-- Group 配置：只读（§2.3），`set` → `INVALID_CONFIG(40)`。
-- 应答逐资源 `{error_code, resource_type, resource_name, configs: [{name, value, is_default}]}`。
-- 待确认点：`retention_ms` 的 topic 级覆盖是否值得做。计划：**做最小实现**——`kafka_topics` 注册表条目里带可选 `retention_ms`，`kafka_retention` 读取时优先 topic 级。
+应答：`{throttle_ms, resources: [{error_code, error_message: nullable_string, resource_type: int8, resource_name}]}`。**v0 应答不带 configs 列表**（那是 DescribeConfigs 的事）。
+
+- Topic 配置：只支持改 `retention.ms`（覆盖该 topic 的保留策略，供 K-10 的 `kafka_retention` 消费——见下）。`null` 值 = 删除覆盖（回落到全局 `retention_ms`）；非null 正整数 = 设置覆盖；非法值或未知键 → `INVALID_CONFIG(40)`，逐资源独立。
+- 消费：`kafka_retention` 的 sweep 现在按 destination 逐条判定——`kafka/<topic>` 的去向取该 topic 的 `retention_ms` 覆盖（`kafka_topics:retention_ms/1`），无覆盖则取全局默认。`Ms =< 0`（含 -1/0）表示「永不过期」。无覆盖时与旧的单窗口 sweep 完全等价；有更长保留的 topic 时，它最旧的记录会把截断点钉住（`time_cut/4`、`scan_destinations/6`、`first_fresh/4` 都带 `Now` 与默认窗口）。全局 `retention_ms =< 0` 时 `do_sweep/0` 直接返回，不扫描。
+- Group 配置：本实现没有组配置可写；空配置集是 no-op 成功，任何键 → `INVALID_CONFIG(40)`。
+- 未知资源类型 → `INVALID_REQUEST(42)`。
+- ACL：topic 走 `kafka/<name>`，拒绝 `TOPIC_AUTHORIZATION_FAILED(29)`；group 走组命名空间，拒绝 `GROUP_AUTHORIZATION_FAILED(30)`。
 
 ## 3. 存储层约束（为什么写类 Admin 受限）
 
@@ -191,33 +196,36 @@ Kafka 管理面共 9 个 Admin API（K-11 清单）：`CreateTopics(19)`、`Dele
 - `describe_configs_group_reports_offsets_retention`：资源类型 32 → `offsets.retention.minutes=-1`，且走组命名空间的 ACL 判定。
 - 用例在 `init_per_testcase` 里显式钉住 `retention_ms`（CT 节点被多个 suite 共用，不钉就会读到上一个 suite 留下的 env）——这是实测踩到的顺序依赖，已固化。
 
-**CreateTopics/DeleteTopics/CreatePartitions（增量 2）**：
+**CreateTopics/DeleteTopics/CreatePartitions（增量 2，已落地，`kafka_conn_SUITE`）**：
 
-- `create_topics_registers_topic`：注册后 Metadata 广播、Produce 到该 topic 有独立 offset 空间（与同名 topic 不冲突——同 destination 就是同 topic，断言「注册前后行为一致」）。
-- `create_topics_rejects_replication_factor`：rf=0/2 各得 38/37。
-- `create_topics_validate_only_does_not_persist`。
-- `delete_topics_removes_from_catalog`：删除后 Metadata 不再广播（Produce 仍可用——同 §2.5 边界，如实断言）。
-- `delete_topics_unknown_returns_error`。
-- `create_partitions_extends_view`：count=5 成功；count<=当前 → `INVALID_PARTITIONS`；未知 topic → 3；assignments → 37。
-- 持久化：注册/删除后重启 `kafka_topics` 恢复。
+- `create_topics_registers_a_topic`：注册后 `kafka_topics` 里有该名与 16 字节 topic_id。
+- `create_topics_rejects_a_bad_replication_factor`：rf=3 → 38，num_partitions=0 → 37。
+- `create_topics_rejects_a_duplicate`：同名二次注册 → 36。
+- `delete_topics_is_idempotent`：删已注册名 → 0 且从目录移除；再删同一个名字仍 0。
+- `create_partitions_extends_a_registered_topic`：已注册 topic 扩展 → 0。
+- `create_partitions_on_unknown_topic_is_an_error`：未注册 → 3。
+- 持久化：`kafka_topics_SUITE` 的 `register_survives_a_restart` / `delete_survives_a_restart` 覆盖注册/删除的落盘与重启恢复（**红先**发现 `load_state` 里 `true = lists:foreach(...)` 的 `badmatch` bug——`lists:foreach` 返回 `ok` 不是 `true`）。
 
-**DeleteGroups**：
+**DeleteGroups（增量 2，已落地，`kafka_conn_SUITE`）**：
 
-- `delete_groups_removes_group_and_offsets`：commit 后 DeleteGroups → 新 JoinGroup 是全新组（generation 归零）、OffsetFetch 回 -1。
-- `delete_groups_non_empty_error`：有成员 → 39。
-- `delete_groups_unknown_error`：25。
-- tombstone 追加后 replay 不复活该组位移。
+- `delete_groups_removes_a_group_and_its_offsets`：leave 成 `Empty` 后 DeleteGroups → 0，随后 DescribeGroups 回 69。
+- `delete_groups_refuses_a_non_empty_group`：有活跃成员 → 68。
+- tombstone 追加后 replay 不复活该组位移（`kafka_offset_store` 的 `delete_group/2`）。
 
-**AlterConfigs**：
+**AlterConfigs（增量 2，已落地，`kafka_conn_SUITE` + `kafka_retention_SUITE`）**：
 
-- `alter_configs_sets_topic_retention`：set 后 DescribeConfigs 与 `kafka_retention` 行为一致。
-- `alter_configs_rejects_group_writes`：组配置 set → 40。
-- `alter_configs_validate_only`。
+- `alter_configs_sets_a_per_topic_retention_override`：set `retention.ms=60000` → DescribeConfigs 回该覆盖值。
+- `alter_configs_rejects_an_unknown_key`：未知键 → 40。
+- `per_topic_retention_override_pins_and_releases_the_cut`（`kafka_retention_SUITE`）：长保留 topic 的旧记录钉住截断点，清掉覆盖后同一记录过期、截断点前移。
+
+**注册表单测（`kafka_topics_SUITE`）**：`register_then_lookup_and_list`、`register_rejects_a_duplicate`、`register_rejects_an_invalid_name`（空/空格/控制字符/249 vs 250 字节）、`delete_is_idempotent`、`set_retention_roundtrips_and_clears`、`set_retention_on_unknown_topic_is_not_found`、`register_survives_a_restart`、`delete_survives_a_restart`。
+
+**ApiVersions**：`api_versions_advertises_implemented_ranges` 断言 15/16/19/20/32/33/37/42 的广播区间等于实现版本（`{15,4,4}`、`{16,2,2}`、`{19,0,0}`、`{20,0,0}`、`{32,1,1}`、`{33,0,0}`、`{37,0,0}`、`{42,0,0}`）。
 
 ## 6. 落地顺序
 
 1. **增量 1（只读，已落地）**：`kafka_group` 增加内省（`list_groups/1`、`describe_groups/2`、`join/9` 带 `ClientInfo`）→ ListGroups → DescribeGroups → DescribeConfigs → ApiVersions 广播 → 测试 → 门禁与文档。原计划先建 `kafka_topics` 注册表，实测只读面不需要它（没有写路径要落盘），故推迟到增量 2 与 CreateTopics 一起做，避免先落一个没有写入方的持久化表。
-2. **增量 2（写类）**：`kafka_topics` 注册表（ETS + 持久化）→ CreateTopics（含 topic_id 生成、validate_only）→ DeleteTopics → DeleteGroups（含 offset_store tombstone）→ AlterConfigs（topic 级 retention_ms）→ CreatePartitions → 测试 → 门禁与文档。
+2. **增量 2（写类，已落地）**：`kafka_topics` 注册表（ETS + 持久化）→ CreateTopics → DeleteTopics → CreatePartitions → DeleteGroups（含 `kafka_offset_store` tombstone）→ AlterConfigs（topic 级 `retention_ms`，并接入 `kafka_retention` 的逐 destination sweep）→ 测试 → 门禁与文档。
 
 每个增量按仓库惯例两提交：代码 + 测试一提交，`docs(progress)` + 相关文档一提交。
 
@@ -225,9 +233,10 @@ Kafka 管理面共 9 个 Admin API（K-11 清单）：`CreateTopics(19)`、`Dele
 
 - **ListGroups v2 线上没有组状态字段**（v4 才有且已 flexible）：状态要靠 DescribeGroups 取；客户端只发 ListGroups 时拿不到 `Stable`/`Empty`。
 - DescribeGroups 只有 `Empty`/`Stable` 两态，无再平衡中间态；`authorized_operations` 恒 -1。
-- DescribeConfigs 全是**静态 broker 配置**（`config_source=4`），没有 dynamic config 子系统；Broker(4)/BrokerLogger(8) 等资源类型回 42；组配置只读。
-- `CreateTopics` 是**目录注册**，不是存储分配；topic 与物理分区多对一。
+- DescribeConfigs 全是**静态 broker 配置**（`config_source=4`），没有 dynamic config 子系统；Broker(4)/BrokerLogger(8) 等资源类型回 42；组配置只读。AlterConfigs 落地 topic 级 `retention.ms` 覆盖后，被覆盖的 topic 的 `retention.ms` 仍报 `config_source=4`（注册表本身就是静态文件，不是 Kafka 的 dynamic config）。
+- `CreateTopics` 是**目录注册**，不是存储分配；topic 与物理分区多对一。v0 无 `validate_only`、无 `topic_id`（那是 v7+），注册表内部仍生成 16 字节 id 仅供内省。
 - `CreatePartitions` 扩展的是 topic 视图，不增加物理分区。
 - `DeleteTopics` 不删物理数据（共享 WAL，物理删除只能按物理分区安全边界）。
 - `DeleteGroups` 追加 tombstone 而不回收位移日志空间（与 K-06 的只追加限制同源）。
+- **每 topic 保留覆盖**：只有全局 `retention_ms > 0` 时逐 topic 覆盖才生效（`do_sweep/0` 全局 `=< 0` 直接返回）；`Ms =< 0` 视为永不过期。
 - 无事务/多副本相关 admin（InitProducerID 已有，事务回 48）。
