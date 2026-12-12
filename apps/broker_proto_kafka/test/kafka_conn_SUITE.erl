@@ -89,6 +89,9 @@ all() ->
      committed_offsets_survive_a_coordinator_restart,
      offset_commit_response_uses_the_authorization_that_allowed_the_mutation,
      leave_group_removes_member,
+     %% K-12 (KIP-394): static membership over the wire.
+     static_membership_rejoin_keeps_assignment_without_rebalance,
+     static_membership_fences_a_parked_sync_with_73,
      correlation_id_is_echoed,
      sasl_plain_authenticates_against_the_shared_table,
      sasl_plain_with_a_wrong_password_is_refused,
@@ -1220,6 +1223,54 @@ leave_group_removes_member(Config) ->
     ?assertEqual(25, heartbeat(C, Group, 1, MemberId)),
     ok.
 
+%% K-12 (KIP-394) over the wire: JoinGroup v5 already carries
+%% `group.instance.id', so a static member's rejoin keeps the generation and its
+%% assignment, and a restart (new member id, same instance) is adopted in place.
+static_membership_rejoin_keeps_assignment_without_rebalance(Config) ->
+    C = connect(Config),
+    Group = <<"ct-static-rejoin">>,
+    Inst = <<"inst-rejoin">>,
+    #{error := 79, member_id := Id} = join_group_inst(C, Group, <<>>, Inst, []),
+    #{error := 0, generation := Gen, member_id := Id} =
+        join_group_inst(C, Group, Id, Inst, []),
+    ?assertEqual(1, Gen),
+    Assignment = <<"static-assignment">>,
+    {0, Assignment} = sync_group_inst(C, Group, Gen, Id, Inst,
+                                      [{Id, Assignment}]),
+    %% Same id, same instance: refresh in place, no rebalance.
+    #{error := 0, generation := Gen, member_id := Id} =
+        join_group_inst(C, Group, Id, Inst, []),
+    ?assertEqual(0, heartbeat(C, Group, Gen, Id)),
+    %% Restart: fresh member id, same instance -> adopted, still generation 1.
+    #{error := 79, member_id := Id2} = join_group_inst(C, Group, <<>>, Inst, []),
+    #{error := 0, generation := Gen, member_id := Id2} =
+        join_group_inst(C, Group, Id2, Inst, []),
+    ?assertEqual({0, Assignment},
+                 sync_group_inst(C, Group, Gen, Id2, Inst, [])),
+    %% The old id no longer owns the instance.
+    ?assertEqual(25, heartbeat(C, Group, Gen, Id)),
+    ok.
+
+%% K-12: a newer member id that takes over an instance fences the old member's
+%% parked SyncGroup with FENCED_INSTANCE_ID (73) rather than leaving it to act
+%% on a group it no longer owns.
+static_membership_fences_a_parked_sync_with_73(Config) ->
+    C = connect(Config),
+    Group = <<"ct-static-fence">>,
+    Inst = <<"inst-fence">>,
+    #{error := 79, member_id := Id} = join_group_inst(C, Group, <<>>, Inst, []),
+    #{error := 0, generation := Gen} = join_group_inst(C, Group, Id, Inst, []),
+    %% No assignment has been published, so this SyncGroup parks.
+    SyncCorr = send_request(C, 14, 3,
+                            sync_group_body_inst(Group, Gen, Id, Inst, [])),
+    ok = wait_group_state(<<"t0">>, Group, sync_waiters, Id),
+    #{error := 79, member_id := Id2} = join_group_inst(C, Group, <<>>, Inst, []),
+    #{error := 0, generation := Gen} =
+        join_group_inst(C, Group, Id2, Inst, []),
+    {SyncCorr, SyncResp} = recv_response(C#c.s, SyncCorr),
+    {ok, #{error := 73, assignment := <<>>}} = parse_sync_group(SyncResp),
+    ok.
+
 correlation_id_is_echoed(Config) ->
     C = connect(Config),
     Corr = 424242,
@@ -2114,13 +2165,25 @@ join_group(C, Group, MemberId, Protocols) ->
     #{error => Error, generation => Gen, member_id => NewId,
       leader => Leader, members => Members}.
 
+%% K-12: a JoinGroup carrying a non-null `group.instance.id'.
+join_group_inst(C, Group, MemberId, InstanceId, Protocols) ->
+    Resp = request(C, 11, 5,
+                   join_group_body_inst(Group, MemberId, InstanceId, Protocols)),
+    {ok, #{error := Error, generation := Gen, member_id := NewId,
+           leader := Leader, members := Members}} = parse_join_group(Resp),
+    #{error => Error, generation => Gen, member_id => NewId,
+      leader => Leader, members => Members}.
+
 join_group_body(Group, MemberId, Protocols) ->
+    join_group_body_inst(Group, MemberId, undefined, Protocols).
+
+join_group_body_inst(Group, MemberId, InstanceId, Protocols) ->
     iolist_to_binary(
       [kafka_codec:string(Group),
        kafka_codec:int32(6000),
        kafka_codec:int32(10000),
        kafka_codec:string(MemberId),
-       kafka_codec:nullable_string(undefined),
+       kafka_codec:nullable_string(InstanceId),
        kafka_codec:string(<<"consumer">>),
        kafka_codec:array(
          fun({Name, Meta}) ->
@@ -2133,12 +2196,22 @@ sync_group(C, Group, Gen, MemberId, Assignments) ->
     {ok, #{error := Error, assignment := Assignment}} = parse_sync_group(Resp),
     {Error, Assignment}.
 
+sync_group_inst(C, Group, Gen, MemberId, InstanceId, Assignments) ->
+    Resp = request(C, 14, 3,
+                   sync_group_body_inst(Group, Gen, MemberId, InstanceId,
+                                        Assignments)),
+    {ok, #{error := Error, assignment := Assignment}} = parse_sync_group(Resp),
+    {Error, Assignment}.
+
 sync_group_body(Group, Gen, MemberId, Assignments) ->
+    sync_group_body_inst(Group, Gen, MemberId, undefined, Assignments).
+
+sync_group_body_inst(Group, Gen, MemberId, InstanceId, Assignments) ->
     iolist_to_binary(
       [kafka_codec:string(Group),
        kafka_codec:int32(Gen),
        kafka_codec:string(MemberId),
-       kafka_codec:nullable_string(undefined),
+       kafka_codec:nullable_string(InstanceId),
        kafka_codec:array(
          fun({Id, Data}) ->
                  iolist_to_binary([kafka_codec:string(Id),

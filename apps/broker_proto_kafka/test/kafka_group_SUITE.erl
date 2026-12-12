@@ -44,7 +44,13 @@
          protocol_is_supported_by_every_member/1,
          no_common_assignor_is_inconsistent_group_protocol/1,
          same_group_name_scopes_members_generation_and_assignments_by_tenant/1,
-         same_group_name_scopes_committed_offsets_by_tenant/1]).
+         same_group_name_scopes_committed_offsets_by_tenant/1,
+         static_member_rejoin_keeps_generation_and_assignment/1,
+         static_member_restart_with_new_member_id_keeps_generation/1,
+         static_member_survives_session_timeout/1,
+         fenced_static_member_parked_sync_gets_73/1,
+         static_member_close_keeps_it_but_leave_removes_it/1,
+         static_member_leave_still_triggers_a_rebalance/1]).
 
 -define(GROUP, <<"g1">>).
 -define(TENANT, <<"t1">>).
@@ -67,7 +73,13 @@ all() ->
      protocol_is_supported_by_every_member,
      no_common_assignor_is_inconsistent_group_protocol,
      same_group_name_scopes_members_generation_and_assignments_by_tenant,
-     same_group_name_scopes_committed_offsets_by_tenant].
+     same_group_name_scopes_committed_offsets_by_tenant,
+     static_member_rejoin_keeps_generation_and_assignment,
+     static_member_restart_with_new_member_id_keeps_generation,
+     static_member_survives_session_timeout,
+     fenced_static_member_parked_sync_gets_73,
+     static_member_close_keeps_it_but_leave_removes_it,
+     static_member_leave_still_triggers_a_rebalance].
 
 init_per_testcase(_Case, Config) ->
     %% This suite starts the coordinator directly, without `broker_storage',
@@ -512,6 +524,137 @@ same_group_name_scopes_committed_offsets_by_tenant(_Config) ->
     ?assertEqual([{Topic, 0, 19, <<"two">>}],
                  kafka_group:fetch_offsets(OtherTenant, ?GROUP, all)).
 
+%% K-12 (KIP-394): a static member's identity is its `group.instance.id'. A
+%% reconnect with the same member id refreshes it in place: the generation does
+%% not move, no rebalance opens, and the assignment it already had still answers
+%% a SyncGroup.
+static_member_rejoin_keeps_generation_and_assignment(_Config) ->
+    {ok, J1} = join_static(?GROUP, <<"m1">>, <<"inst-1">>),
+    Gen = maps:get(generation, J1),
+    ?assertEqual(1, Gen),
+    Assignment = <<1:16/big, 0:32/big, 7:32/big>>,
+    {ok, Assignment} = kafka_group:sync(?TENANT, ?GROUP, Gen, <<"m1">>,
+                                        [{<<"m1">>, Assignment}]),
+    {ok, J2} = join_static(?GROUP, <<"m1">>, <<"inst-1">>),
+    ?assertEqual(Gen, maps:get(generation, J2)),
+    ?assertEqual(<<"m1">>, maps:get(member_id, J2)),
+    %% Stable at the same generation: a heartbeat is accepted, not
+    %% REBALANCE_IN_PROGRESS, and the stored assignment is still served.
+    ?assertEqual({ok, undefined},
+                 kafka_group:heartbeat(?TENANT, ?GROUP, Gen, <<"m1">>)),
+    ?assertEqual({ok, Assignment},
+                 kafka_group:sync(?TENANT, ?GROUP, Gen, <<"m1">>, [])),
+    ok.
+
+%% The headline KIP-394 case: a restarted client keeps the instance id but has a
+%% brand-new member id (it does not persist the coordinator's id). The instance
+%% is adopted under the new id, the generation and assignment survive, and the
+%% old id is gone.
+static_member_restart_with_new_member_id_keeps_generation(_Config) ->
+    {ok, J1} = join_static(?GROUP, <<"m1">>, <<"inst-1">>),
+    Gen = maps:get(generation, J1),
+    Assignment = <<2:16/big, 0:32/big, 9:32/big>>,
+    {ok, Assignment} = kafka_group:sync(?TENANT, ?GROUP, Gen, <<"m1">>,
+                                        [{<<"m1">>, Assignment}]),
+    {ok, J2} = join_static(?GROUP, <<"m1-restarted">>, <<"inst-1">>),
+    ?assertEqual(Gen, maps:get(generation, J2)),
+    ?assertEqual(<<"m1-restarted">>, maps:get(member_id, J2)),
+    ?assertEqual({ok, Assignment},
+                 kafka_group:sync(?TENANT, ?GROUP, Gen, <<"m1-restarted">>, [])),
+    ?assertEqual({error, 25},
+                 kafka_group:heartbeat(?TENANT, ?GROUP, Gen, <<"m1">>)),
+    ok.
+
+%% A static member never times out, which is the documented KIP-394 tradeoff:
+%% its assignment is pinned until a newer join fences it or LeaveGroup removes
+%% it. A dynamic member with the same short session would have been swept.
+static_member_survives_session_timeout(_Config) ->
+    {ok, J} = join_static(?GROUP, <<"m1">>, <<"inst-1">>, 100),
+    Gen = maps:get(generation, J),
+    Assignment = <<3:16/big, 0:32/big, 1:32/big>>,
+    {ok, Assignment} = kafka_group:sync(?TENANT, ?GROUP, Gen, <<"m1">>,
+                                        [{<<"m1">>, Assignment}]),
+    %% Longer than the 100ms session and more than one 1s sweep.
+    timer:sleep(1600),
+    ?assertEqual({ok, undefined},
+                 kafka_group:heartbeat(?TENANT, ?GROUP, Gen, <<"m1">>)),
+    [{ok, Described}] = kafka_group:describe_groups(?TENANT, [?GROUP]),
+    ?assertMatch(#{state := <<"Stable">>}, Described),
+    ?assertEqual([<<"m1">>],
+                 [maps:get(id, M) || M <- maps:get(members, Described)]),
+    ok.
+
+%% When a newer member id takes over an instance while the old id has a parked
+%% SyncGroup, the old one is fenced with FENCED_INSTANCE_ID (73) instead of
+%% being left to act on a group it no longer belongs to.
+fenced_static_member_parked_sync_gets_73(_Config) ->
+    Self = self(),
+    {ok, J} = join_static(?GROUP, <<"m1">>, <<"inst-1">>),
+    Gen = maps:get(generation, J),
+    %% No assignment has been published yet, so this SyncGroup parks.
+    Waiter = spawn(fun() ->
+        {wait, _} = kafka_group:sync(?TENANT, ?GROUP, Gen, <<"m1">>, []),
+        receive Msg -> Self ! {waiter, Msg} end
+    end),
+    ?assert(is_pid(Waiter)),
+    ok = wait_for(fun() ->
+        Grp = maps:get({?TENANT, ?GROUP},
+                       maps:get(groups, sys:get_state(kafka_group)), #{}),
+        maps:is_key(<<"m1">>, maps:get(sync_waiters, Grp, #{}))
+    end, 2000),
+    {ok, J2} = join_static(?GROUP, <<"m1b">>, <<"inst-1">>),
+    ?assertEqual(Gen, maps:get(generation, J2)),
+    ?assertEqual({kafka_sync_result, {?TENANT, ?GROUP}, Gen, <<"m1">>,
+                  {error, 73}},
+                 wait_msg(waiter, 2000)),
+    ok.
+
+%% A dropped connection is not a leave for a static member (so a brief
+%% reconnect does not churn the group), but an explicit LeaveGroup does remove
+%% it.
+static_member_close_keeps_it_but_leave_removes_it(_Config) ->
+    {ok, J} = join_static(?GROUP, <<"m1">>, <<"inst-1">>),
+    Gen = maps:get(generation, J),
+    ok = kafka_group:close_member(?TENANT, ?GROUP, <<"m1">>),
+    [{ok, Alive}] = kafka_group:describe_groups(?TENANT, [?GROUP]),
+    ?assertMatch(#{state := <<"Stable">>}, Alive),
+    ?assertEqual([<<"m1">>],
+                 [maps:get(id, M) || M <- maps:get(members, Alive)]),
+    %% No rebalance opened: same generation, not rebalancing.
+    Grp = maps:get({?TENANT, ?GROUP},
+                   maps:get(groups, sys:get_state(kafka_group))),
+    ?assertEqual(Gen, maps:get(generation, Grp)),
+    ?assertEqual(false, maps:get(rebalancing, Grp)),
+    %% An explicit leave does remove it (last member -> group dropped).
+    ok = kafka_group:leave(?TENANT, ?GROUP, <<"m1">>),
+    ?assertEqual([{error, 69}], kafka_group:describe_groups(?TENANT, [?GROUP])),
+    ok.
+
+%% An explicit LeaveGroup of a static member still opens a rebalance for the
+%% survivors, exactly as for a dynamic member.
+static_member_leave_still_triggers_a_rebalance(_Config) ->
+    Self = self(),
+    M1 = spawn(fun() ->
+        {ok, _} = join_blocking_inst(?GROUP, <<"m1">>, <<"inst-1">>),
+        timer:sleep(100),
+        {ok, J} = join_blocking_inst(?GROUP, <<"m1">>, <<"inst-1">>),
+        Self ! {gen, maps:get(generation, J)}
+    end),
+    M2 = spawn(fun() ->
+        timer:sleep(50),
+        {ok, J} = join_blocking_inst(?GROUP, <<"m2">>, <<"inst-2">>),
+        Self ! {gen, maps:get(generation, J)}
+    end),
+    Gen = wait_msg(gen, 2000),
+    ?assertEqual(Gen, wait_msg(gen, 2000)),
+    ok = kafka_group:leave(?TENANT, ?GROUP, <<"m2">>),
+    %% m1's generation is stale now: either ILLEGAL_GENERATION or
+    %% REBALANCE_IN_PROGRESS tells it to rejoin.
+    ?assertMatch({error, _},
+                 kafka_group:heartbeat(?TENANT, ?GROUP, Gen, <<"m1">>)),
+    M1 ! stop,
+    M2 ! stop.
+
 %%%_* Helpers ---------------------------------------------------------------
 
 %% Join a member and return its reply. For a single-member group the first
@@ -525,6 +668,28 @@ join_blocking(Group, MemberId) ->
     Self = self(),
     _Pid = spawn(fun() ->
         R = kafka_group:join(?TENANT,Group, MemberId, undefined, <<"consumer">>,
+                             [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
+        Self ! {join_reply, R}
+    end),
+    receive
+        {join_reply, R} -> R
+    after 2000 ->
+        ct:fail(no_join_reply)
+    end.
+
+%% K-12: join as a static member (non-null instance id). The session timeout is
+%% explicit so the "survives the sweep" case can use a short one.
+join_static(Group, MemberId, InstanceId) ->
+    join_static(Group, MemberId, InstanceId, 10000).
+
+join_static(Group, MemberId, InstanceId, SessionMs) ->
+    kafka_group:join(?TENANT, Group, MemberId, InstanceId, <<"consumer">>,
+                     [{<<"roundrobin">>, <<>>}], SessionMs, 5000, #{}).
+
+join_blocking_inst(Group, MemberId, InstanceId) ->
+    Self = self(),
+    _Pid = spawn(fun() ->
+        R = kafka_group:join(?TENANT, Group, MemberId, InstanceId, <<"consumer">>,
                              [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
         Self ! {join_reply, R}
     end),

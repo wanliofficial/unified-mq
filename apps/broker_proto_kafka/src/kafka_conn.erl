@@ -186,14 +186,12 @@ handle_info({tcp_error, Socket, Reason}, #st{socket = Socket} = St) ->
     {stop, {socket_error, Reason}, St};
 handle_info({ssl_error, Socket, Reason}, #st{socket = Socket} = St) ->
     {stop, {socket_error, Reason}, St};
-handle_info({kafka_sync_result, {Tenant, Group}, Generation, MemberId, Assignment},
+handle_info({kafka_sync_result, {Tenant, Group}, Generation, MemberId, Result},
             #st{tenant = Tenant, pending_sync = Pending} = St) ->
     Key = {Tenant, Group, MemberId, Generation},
     case maps:take(Key, Pending) of
         {Corr, Rest} ->
-            Body = <<0:32/signed, 0:16/signed,
-                     (kafka_codec:bytes(Assignment))/binary>>,
-            {noreply, St1} = send_response(Corr, Body, St),
+            {noreply, St1} = send_response(Corr, sync_result_body(Result), St),
             {noreply, St1#st{pending_sync = Rest}};
         error ->
             {noreply, St}
@@ -2245,6 +2243,16 @@ clear_pending_sync(Group, MemberId, #st{tenant = Tenant,
                                G =:= Group andalso M =:= MemberId)
                   end, Pending),
     St#st{pending_sync = Remaining}.
+
+%% Success carries the member's assignment bytes. K-12: a fenced static member
+%% carries `{error, Code}' and gets the empty-assignment error shape, exactly
+%% like the synchronous `{error, _}' path in `handle_sync_group/3'.
+sync_result_body({error, Code}) ->
+    iolist_to_binary([<<0:32/signed>>, <<Code:16/signed>>,
+                      kafka_codec:bytes(<<>>)]);
+sync_result_body(Assignment) when is_binary(Assignment) ->
+    iolist_to_binary([<<0:32/signed>>, <<0:16/signed>>,
+                      kafka_codec:bytes(Assignment)]).
 
 get_assignment(Bin) ->
     {MemberId, R1} = kafka_codec:get_string(Bin),

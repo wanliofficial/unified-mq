@@ -52,6 +52,9 @@
 %% this coordinator has never heard of (NON_EMPTY_GROUP is 68).
 -define(GROUP_ID_NOT_FOUND, 69).
 -define(NON_EMPTY_GROUP, 68).
+%% K-12 (KIP-394): a member id that no longer owns its `group.instance.id' is
+%% fenced with this code so the stale connection stops acting on the group.
+-define(FENCED_INSTANCE_ID, 73).
 
 %%%_* API ----------------------------------------------------------------
 
@@ -153,9 +156,13 @@ handle_call({heartbeat, Group, Generation, MemberId}, _From, State) ->
     {Reply, State1} = do_heartbeat(Group, Generation, MemberId, State),
     {reply, Reply, State1};
 handle_call({leave, Group, MemberId}, _From, State) ->
-    {reply, ok, remove_member(Group, MemberId, State)};
+    %% An explicit LeaveGroup removes the member even when it is static: the
+    %% client is deliberately giving up its instance.
+    {reply, ok, remove_member(Group, MemberId, permanent, State)};
 handle_call({close_member, Group, MemberId}, _From, State) ->
-    {reply, ok, remove_member(Group, MemberId, State)};
+    %% K-12: a dropped connection is not a leave for a static member -- it keeps
+    %% its slot so a reconnect resumes it without a rebalance (KIP-394).
+    {reply, ok, remove_member(Group, MemberId, transient, State)};
 handle_call({commit, Group, Generation, MemberId, Offsets}, _From, State) ->
     case commit_error(Group, Generation, MemberId, State) of
         ok ->
@@ -262,8 +269,37 @@ code_change(_OldVsn, State, _Extra) ->
 
 %% Returns `{reply, Reply, State}' when this caller can be answered inline, or
 %% `{deferred, State}' when its JoinGroup is parked until the barrier completes.
+%%
+%% K-12 (KIP-394): a join carrying a non-null `group.instance.id' that is
+%% already held by a member is a *static rejoin*, not a new member. It is routed
+%% away from the barrier so a brief disconnect does not churn the group.
 do_join(Group, MemberId, InstanceId, ProtocolType, Protocols, Sess, Rebal, From,
         ClientInfo, State) ->
+    Grp0 = maps:get(Group, maps:get(groups, State), new_group()),
+    case static_owner(InstanceId, Grp0) of
+        none ->
+            do_rebalance_join(Group, MemberId, InstanceId, ProtocolType, Protocols,
+                              Sess, Rebal, From, ClientInfo, State);
+        OwnerId ->
+            static_rejoin(Group, MemberId, OwnerId, InstanceId, ProtocolType,
+                          Protocols, Sess, Rebal, From, ClientInfo, State)
+    end.
+
+%% The member id currently holding `InstanceId', or `none'. Only a non-null
+%% instance id participates; a dynamic member (null) never matches.
+static_owner(undefined, _Grp) ->
+    none;
+static_owner(InstanceId, Grp) ->
+    case [Id || {Id, M} <- maps:to_list(maps:get(members, Grp)),
+                maps:get(instance_id, M, undefined) =:= InstanceId] of
+        [Id | _] -> Id;
+        [] -> none
+    end.
+
+%% The classic barrier join: starts (or joins) a rebalance and parks the caller
+%% until every known member has rejoined.
+do_rebalance_join(Group, MemberId, InstanceId, ProtocolType, Protocols, Sess,
+                  Rebal, From, ClientInfo, State) ->
     Groups = maps:get(groups, State),
     Grp0 = maps:get(Group, Groups, new_group()),
     %% Start the rebalance *before* adding this member: begin_rebalance marks
@@ -307,6 +343,110 @@ do_join(Group, MemberId, InstanceId, ProtocolType, Protocols, Sess, Rebal, From,
             {deferred,
              State#{groups := (maps:get(groups, State))#{Group => Grp3}}}
     end.
+
+%% A static member is rejoining (its instance id is already known). On a stable
+%% group this is the whole point of KIP-394: refresh it in place and hand back
+%% the current generation and assignment, without opening a rebalance. If a
+%% rebalance is already open the member simply takes part in it -- but a stale
+%% member id (the same instance under its previous id) is fenced first so the
+%% instance is not counted twice.
+static_rejoin(Group, MemberId, OwnerId, InstanceId, ProtocolType, Protocols,
+              Sess, Rebal, From, ClientInfo, State) ->
+    Grp = maps:get(Group, maps:get(groups, State)),
+    case maps:get(rebalancing, Grp, false) of
+        true ->
+            State1 = maybe_fence(Group, MemberId, OwnerId, State),
+            do_rebalance_join(Group, MemberId, InstanceId, ProtocolType, Protocols,
+                              Sess, Rebal, From, ClientInfo, State1);
+        false ->
+            Grp1 = adopt_static(Grp, MemberId, OwnerId, InstanceId, ProtocolType,
+                                Protocols, Sess, Rebal, ClientInfo),
+            State1 = put_group(Group, Grp1, State),
+            State2 = maybe_fence_waiters(Group, MemberId, OwnerId, State1),
+            Reply = {ok, join_reply(MemberId, maps:get(leader, Grp1),
+                                    maps:get(protocol, Grp1, <<"range">>), Grp1,
+                                    maps:get(members, Grp1))},
+            {reply, Reply, State2}
+    end.
+
+%% Move the instance to `MemberId' (which may equal the old owner), keeping the
+%% generation, the assignment and the leadership. A member id change transfers
+%% the stored assignment and the leader role to the new id.
+adopt_static(Grp, MemberId, OwnerId, InstanceId, ProtocolType, Protocols, Sess,
+             Rebal, ClientInfo) ->
+    Members0 = maps:get(members, Grp),
+    Old = maps:get(OwnerId, Members0),
+    Member = maps:merge(Old, ClientInfo#{instance_id => InstanceId,
+                                         protocols => Protocols,
+                                         session_timeout => Sess,
+                                         last_seen => now_ms(),
+                                         joined => true}),
+    Members = (maps:remove(OwnerId, Members0))#{MemberId => Member},
+    Assignments0 = maps:get(assignments, Grp),
+    Assignments = case maps:take(OwnerId, Assignments0) of
+                      {Assignment, Rest} -> Rest#{MemberId => Assignment};
+                      error -> Assignments0
+                  end,
+    Leader = case maps:get(leader, Grp) of
+                 OwnerId -> MemberId;
+                 L -> L
+             end,
+    Grp#{members := Members,
+         assignments := Assignments,
+         leader := Leader,
+         protocol_type := ProtocolType,
+         rebalance_timeout := Rebal}.
+
+maybe_fence(_Group, MemberId, MemberId, State) ->
+    State;
+maybe_fence(Group, _MemberId, OwnerId, State) ->
+    fence_member(Group, OwnerId, State).
+
+maybe_fence_waiters(_Group, MemberId, MemberId, State) ->
+    State;
+maybe_fence_waiters(Group, _MemberId, OwnerId, State) ->
+    fence_waiters(Group, OwnerId, State).
+
+%% Remove a superseded static member id: the instance now belongs to a newer id,
+%% so the old one must not act on the group any more.
+fence_member(Group, OwnerId, State) ->
+    Grp = maps:get(Group, maps:get(groups, State)),
+    Grp1 = Grp#{members := maps:remove(OwnerId, maps:get(members, Grp)),
+                assignments := maps:remove(OwnerId,
+                                           maps:get(assignments, Grp)),
+                leader := case maps:get(leader, Grp) of
+                              OwnerId -> undefined;
+                              L -> L
+                          end},
+    fence_waiters(Group, OwnerId, put_group(Group, Grp1, State)).
+
+%% Answer a fenced member's parked JoinGroup/SyncGroup with FENCED_INSTANCE_ID,
+%% so its (stale) connection learns it no longer owns the instance.
+fence_waiters(Group, OwnerId, State) ->
+    Grp = maps:get(Group, maps:get(groups, State)),
+    Generation = maps:get(generation, Grp),
+    {JoinWaiters, SyncWaiters} =
+        case maps:take(OwnerId, maps:get(join_waiters, Grp)) of
+            {From, Rest} ->
+                gen_server:reply(From, {error, ?FENCED_INSTANCE_ID}),
+                {Rest, maps:get(sync_waiters, Grp)};
+            error ->
+                {maps:get(join_waiters, Grp), maps:get(sync_waiters, Grp)}
+        end,
+    SyncWaiters1 =
+        case maps:take(OwnerId, SyncWaiters) of
+            {{Pid, _}, Rest2} ->
+                Pid ! {kafka_sync_result, Group, Generation, OwnerId,
+                       {error, ?FENCED_INSTANCE_ID}},
+                Rest2;
+            error ->
+                SyncWaiters
+        end,
+    put_group(Group, Grp#{join_waiters := JoinWaiters,
+                          sync_waiters := SyncWaiters1}, State).
+
+put_group(Group, Grp, State) ->
+    State#{groups := (maps:get(groups, State))#{Group => Grp}}.
 
 begin_rebalance(Grp) ->
     Generation = maps:get(generation, Grp) + 1,
@@ -535,30 +675,46 @@ do_heartbeat(Group, Generation, MemberId, State) ->
             end
     end.
 
-remove_member(Group, MemberId, State) ->
+%% `Mode' is `permanent' for an explicit LeaveGroup and `transient' for a
+%% connection closing. KIP-394: a static member's session is not ended by a
+%% dropped connection -- it stays a member (and keeps its assignment) so a
+%% reconnect resumes it without a rebalance. Only an explicit leave removes it.
+remove_member(Group, MemberId, Mode, State) ->
     case maps:find(Group, maps:get(groups, State)) of
         error ->
             State;
         {ok, Grp} ->
-            Members = maps:remove(MemberId, maps:get(members, Grp)),
-            Grp1 = Grp#{members := Members,
-                        assignments := maps:remove(MemberId,
-                                                   maps:get(assignments, Grp)),
-                        leader := case maps:get(leader, Grp) of
-                                      MemberId -> undefined;
-                                      L -> L
-                                  end},
-            case map_size(Members) of
-                0 ->
-                    %% Last member gone: keep committed offsets, drop the group.
-                    State#{groups := maps:remove(Group, maps:get(groups, State))};
-                _ ->
-                    Grp2 = begin_rebalance(Grp1),
-                    Generation = maps:get(generation, Grp2),
-                    _ = erlang:send_after(rebalance_timeout(Grp2), self(),
-                                          {rebalance_timeout, Group, Generation}),
-                    State#{groups := (maps:get(groups, State))#{Group => Grp2}}
+            case Mode =:= transient andalso is_static_member(MemberId, Grp) of
+                true -> State;
+                false -> do_remove_member(Group, MemberId, Grp, State)
             end
+    end.
+
+is_static_member(MemberId, Grp) ->
+    case maps:find(MemberId, maps:get(members, Grp)) of
+        {ok, M} -> maps:get(instance_id, M, undefined) =/= undefined;
+        error -> false
+    end.
+
+do_remove_member(Group, MemberId, Grp, State) ->
+    Members = maps:remove(MemberId, maps:get(members, Grp)),
+    Grp1 = Grp#{members := Members,
+                assignments := maps:remove(MemberId,
+                                           maps:get(assignments, Grp)),
+                leader := case maps:get(leader, Grp) of
+                              MemberId -> undefined;
+                              L -> L
+                          end},
+    case map_size(Members) of
+        0 ->
+            %% Last member gone: keep committed offsets, drop the group.
+            State#{groups := maps:remove(Group, maps:get(groups, State))};
+        _ ->
+            Grp2 = begin_rebalance(Grp1),
+            Generation = maps:get(generation, Grp2),
+            _ = erlang:send_after(rebalance_timeout(Grp2), self(),
+                                  {rebalance_timeout, Group, Generation}),
+            put_group(Group, Grp2, State)
     end.
 
 %% Drop members whose session lapsed. A change forces a rebalance so the
@@ -578,9 +734,18 @@ sweep_group(Grp, Now) ->
             begin_rebalance(Grp1)
     end.
 
+%% A static member never times out: its identity is the instance id, and Kafka
+%% leaves it to the application to fence or remove it. This is the documented
+%% KIP-394 tradeoff -- a dead static member pins its assignment until a newer
+%% join for the same instance fences it, or LeaveGroup removes it.
 member_alive(M, Now) ->
-    Timeout = maps:get(session_timeout, M, ?DEFAULT_SESSION_MS),
-    Now - maps:get(last_seen, M) =< Timeout.
+    case maps:get(instance_id, M, undefined) of
+        undefined ->
+            Timeout = maps:get(session_timeout, M, ?DEFAULT_SESSION_MS),
+            Now - maps:get(last_seen, M) =< Timeout;
+        _Instance ->
+            true
+    end.
 
 rebalance_timeout(Grp) ->
     maps:get(rebalance_timeout, Grp, ?DEFAULT_REBALANCE_MS).
