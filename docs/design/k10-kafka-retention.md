@@ -202,25 +202,25 @@ persistent_term:get({broker_storage, before_truncate}, undefined)
 
 默认关闭是刻意的：现有部署的磁盘行为不因升级而改变；开启后才有删除动作。
 
-## 6. 分阶段落地
+## 6. 分阶段落地（五阶段已全部落地，2026-12-12/13）
 
-1. **基础原语（本 increment）**
+1. **基础原语（已落地）**
    - `broker_subscription:min_cursor/1`：读 `?CURSORS`，返回该分区最小游标；
    - `broker_queue:log_start/1`：`read_from(P, 0, 1)` 的首条 offset，空页取 `Next`；
    - `broker_queue:truncate/2`：委托后端 `truncate/2`，补 `forwarded_op`；
    - 三个模块各自补回归用例；本阶段**不改变任何现有行为**。
-2. **索引基准持久化**：`kafka_topic_index` 原子状态文件、启动加载
+2. **索引基准持久化（已落地）**：`kafka_topic_index` 原子状态文件、启动加载
    `BasePhysical/BaseCount/DeleteFloor`、`logical_start/2`、`DeleteRecords` 下限；
    补重启与越界用例。
-3. **安全截断驱动**：`wal_gc` 的 `before_truncate` 钩子 + Kafka 保留 worker
+3. **安全截断驱动（已落地）**：`wal_gc` 的 `before_truncate` 钩子 + Kafka 保留 worker
    （时间边界、`SafetyCeiling`、第 4 节的顺序）；补「先红后绿」用例：
    - 钩子缺失时旧代码会在 Kafka 索引不知情下删段；
    - 钩子返回错误时一行都不删；
    - 纯 Kafka 分区 `committed = 0` 时能回收；
    - 有订阅游标时最多删到 `committed + 1`。
-4. **协议面**：ListOffsets `-2`、Fetch `log_start_offset`、越界错误 1、
+4. **协议面（已落地）**：ListOffsets `-2`、Fetch `log_start_offset`、越界错误 1、
    `DeleteRecords(21)` 编解码与处理。
-5. **门禁与文档**：全量 CT、dialyzer、xref、prod release；能力矩阵、兼容性表、
+5. **门禁与文档（已落地）**：全量 CT、dialyzer、xref、prod release；能力矩阵、兼容性表、
    `progress.md`、计划状态同步。
 
 ## 7. 测试计划（先红后绿）

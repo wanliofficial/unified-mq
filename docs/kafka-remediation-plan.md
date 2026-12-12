@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-12）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 进行中**：K-08 已落地（逻辑 offset 索引），K-10 增量 1–3 已落地（保留原语、索引基准持久化、`wal_gc` 钩子 + 保留驱动），增量 4（协议面：ListOffsets `-2`、Fetch `log_start_offset`、`DeleteRecords(21)`）待做；K-11（Admin 建删主题/分区）未开始。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 进行中**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；K-11（Admin 建删主题/分区）未开始。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -165,18 +165,18 @@
 
 ## 3. P2 —— 边界 / 长期项（「不全」或超出单节点范围）
 
-### `[ ]` K-10　日志保留删除 + 压缩（retention / compaction）
+### `[x]` K-10　日志保留删除（retention，物理删除；compaction 永久不做）
 - **文档判据**：`kafka_design.md` §3.2.5、`pegasus` §5.4。
 - **现状**：`prepare_records:602` `expires_at = undefined`，无 retention/compaction，日志无界增长；`DeleteRecords(21)` 也未实现。
-- **目标**：支持按时间/大小删除、按 key compaction（含 tombstone）；`log_start_offset` 相应推进。
+- **目标**：支持按时间/大小删除（按 key compaction 永久不做，见 D8）；`log_start_offset` 相应推进。
 - **依赖**：**必须 K-08 先完成**，否则删除会让派生 offset 错位。
 - **工作量**：L。
-- **落地（2026-12-12，批次 C，进行中）**：按 [`docs/design/k10-kafka-retention.md`](design/k10-kafka-retention.md)（D1–D8）分五阶段。**增量 1–3 已落地**：
+- **落地（2026-12-12/13，批次 C，已完成，五阶段）**：按 [`docs/design/k10-kafka-retention.md`](design/k10-kafka-retention.md)（D1–D8）实现；**增量 1–3 已落地**（见下）。**增量 4（协议面，`b0bba30`）已落地**：
   - **原语**：`broker_subscription:min_cursor/1`（读 `?CURSORS`，返回分区最小游标，`none`/`{error,not_running}` 区分「无人持有」与「表不在」）、`broker_queue:log_start/1`（`read_from(P,0,1)` 的首条 offset，空页取 `Next`）、`broker_queue:truncate/2`（委托后端 `truncate/2`，补齐 `forwarded_op` 路由；writer 守卫「不越过 `committed + 1`、不后退」）。
   - **索引基准持久化**：`kafka_topic_index` 把 `{BasePhysical, BaseCount, DeleteFloor}` 原子写到 `<broker_storage data_dir>/kafka_index/state`（临时文件 + `fsync` + `rename` + 目录 fsync），**先落盘再改 ETS**；启动 `load_state/1` 恢复基准与下限，文件不可读时启动失败而非静默归零。新增 `logical_start/2`（`max(BaseCount, DeleteFloor)`）、`log_base/1`、`set_floor/3`（`DeleteRecords` 下限，clamp 到 `[logical_start, high]`）。
   - **安全截断驱动**：`wal_gc` 增加通用 `before_truncate` 钩子（`persistent_term` `{broker_storage, before_truncate}`，返回错误则跳过该分区并计数）；`kafka_retention` worker（`broker_proto_kafka_sup` 静态子进程，位于索引之后、listener 之前）按 `Cut = min(RetentionCut, SafetyCeiling, High)` 计算安全切点，`SafetyCeiling` 用**已落盘的** `committed + 1`（不是内存游标，防崩溃回退），顺序为「索引追平 → 持久化基准 → 推进 committed → 物理截断」。时间保留按 topic 取交集（全过期则可删到 `High`）；大小保留复用 `broker_storage.retention.max_bytes` 的整段回收。配置：`retention_ms`（0 关闭）、`retention_check_interval_ms`（60000）、`retention_enabled`（false）。
   - **降级**：`retention_enabled=false` 时只保留 `DeleteRecords` 的逻辑下限，不做时间扫描；钩子在索引运行时始终安装（任何删除路径的安全网）。
-  - **待做（增量 4）**：ListOffsets `-2` 返回 `logical_start`、Fetch 响应 `log_start_offset` 与越界 `OFFSET_OUT_OF_RANGE(1)`、`DeleteRecords(21)` 编解码与处理。
+  - **增量 4（协议面，已落地）**：ListOffsets `-2` 返回 `logical_start`（索引答，禁用/宕机回退到物理起点计数）；Fetch 响应带 `log_start_offset`，`FetchOffset < logical_start` 返回 `OFFSET_OUT_OF_RANGE(1)`（错误应答也带有效起点）；`DeleteRecords(21, v2)` 处理——只推进该 topic 的 `DeleteFloor` 并返回钳制后的 low watermark，不删物理文件（D4）；`-1`=高水位、越界钳制、单调；需 admin 动作、未知分区 3、索引关闭/未追平 2（等待上限为请求 timeout 钳到 30 s）；`?SUPPORTED` 增 `{?DELETE_RECORDS, 2, 2}`。
 
 ### `[ ]` K-11　Admin API
 - **文档判据**：参考 `kafka.md` 的 21 API；`pegasus` §4.1–§4.3（主题/分区/配置管理）。
