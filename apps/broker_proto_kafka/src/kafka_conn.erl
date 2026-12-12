@@ -56,11 +56,15 @@
 -define(INIT_PRODUCER_ID, 22).
 -define(SASL_HANDSHAKE, 17).
 -define(SASL_AUTHENTICATE, 36).
+-define(DELETE_RECORDS, 21).
 
 %% K-07: upper bound on a parked Fetch. A client may ask for any `max_wait';
 %% the connection (and every request queued behind it) stays occupied for at
 %% most this long.
 -define(FETCH_MAX_WAIT_MS, 30000).
+
+%% K-10: same bound for the one admin call that may wait on a cold index.
+-define(ADMIN_MAX_WAIT_MS, 30000).
 
 %% Advertised versions: exactly what this module implements.
 %% Advertised `{ApiKey, MinVersion, MaxVersion}'. Every range is the honest set
@@ -73,6 +77,7 @@
          {?FIND_COORDINATOR, 2, 2}, {?JOIN_GROUP, 5, 5},
          {?HEARTBEAT, 3, 3}, {?LEAVE_GROUP, 2, 3}, {?SYNC_GROUP, 3, 3},
          {?INIT_PRODUCER_ID, 0, 0},
+         {?DELETE_RECORDS, 2, 2},
          {?SASL_HANDSHAKE, 1, 1}, {?SASL_AUTHENTICATE, 1, 1}]).
 
 -record(st, {
@@ -288,6 +293,8 @@ dispatch_authenticated(?OFFSET_FETCH, 5, Corr, Body, St) ->
     handle_offset_fetch(Corr, Body, St);
 dispatch_authenticated(?INIT_PRODUCER_ID, 0, Corr, Body, St) ->
     handle_init_producer_id(Corr, Body, St);
+dispatch_authenticated(?DELETE_RECORDS, 2, Corr, Body, St) ->
+    handle_delete_records(Corr, Body, St);
 dispatch_authenticated(ApiKey, _Version, _Corr, _Body, St) ->
     {stop, {unsupported_api, ApiKey}, St}.
 
@@ -611,6 +618,20 @@ acl_consume_allowed(Topic, #st{principal = Principal, tenant = Tenant}) ->
       Principal,
       #{action => subscribe, tenant_id => Tenant,
         destination => destination(Topic)}) =:= allow.
+
+%% K-10: DeleteRecords changes a topic's low watermark for every reader of the
+%% shared partition, so it is the admin action, not a read or a write.
+acl_admin_allowed(Topic, #st{principal = Principal, tenant = Tenant}) ->
+    broker_security:authorize(
+      Principal,
+      #{action => admin, tenant_id => Tenant,
+        destination => destination(Topic)}) =:= allow.
+
+deny_admin(Topic, St) ->
+    broker_metrics:inc(authz_failures),
+    logger:warning("kafka admin not authorized topic=~p principal=~p",
+                   [Topic, St#st.principal]),
+    ok.
 
 deny_consume(Topic, St) ->
     broker_metrics:inc(authz_failures),
@@ -1066,22 +1087,27 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
     case acl_consume_allowed(Topic, St) of
         false ->
             deny_consume(Topic, St),
-            fetch_error(Partition, 29);
+            fetch_error(Partition, 29, -1);
         true ->
             case Partition >= 0 andalso Partition < partition_count() of
                 false ->
-                    fetch_error(Partition, 3);
+                    fetch_error(Partition, 3, -1);
                 true ->
+                    %% K-10 D5: the lowest offset a consumer may ask for. A Fetch
+                    %% below it gets OFFSET_OUT_OF_RANGE (1) -- the client resets
+                    %% on it -- and every successful answer reports it as
+                    %% `log_start_offset' so the client can prune what is gone.
+                    LogStart = logical_start(Partition, destination(Topic)),
                     Limit = max(1, min(MaxBytes, RequestMax div max(1, 8))),
                     case fetch_window(Partition, destination(Topic), St#st.tenant,
                                       FetchOffset, Limit) of
-                        {ok, Total, _} when FetchOffset < 0;
-                                            FetchOffset > Total ->
+                        {ok, _Total, _} when FetchOffset < 0;
+                                             FetchOffset < LogStart ->
                             %% The client asked for an offset outside the log.
                             %% Kafka answers OFFSET_OUT_OF_RANGE so the consumer
                             %% can reset per auto.offset.reset; returning an
                             %% empty batch with error 0 would spin forever.
-                            fetch_error(Partition, 1);
+                            fetch_error(Partition, 1, LogStart);
                         {ok, Total, Selected} ->
                             Records = [record_entry(K, Msg) || {K, Msg} <- Selected],
                             Base = case Selected of
@@ -1095,13 +1121,13 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
                                [<<Partition:32/signed, 0:16/signed>>,
                                 <<Total:64/signed>>,          % shared high watermark B
                                 <<Total:64/signed>>,          % last stable offset
-                                <<0:64/signed>>,              % log start offset
+                                <<LogStart:64/signed>>,       % log start offset
                                 kafka_codec:nullable_array(fun(X) -> X end, undefined),
                                 <<-1:32/signed>>,             % preferred read replica
                                 kafka_codec:nullable_bytes(Batch)]),
                              #{bytes => Bytes, error => 0}};
                         {error, _} ->
-                            fetch_error(Partition, 1)
+                            fetch_error(Partition, 1, LogStart)
                     end
             end
     end.
@@ -1216,6 +1242,34 @@ topic_index_count_before(Partition, Destination, Before) ->
                        topic_count_before_scan(Partition, Destination, Before)
                end).
 
+%% K-10 D5: the effective logical start, `max(retention base count, floor)`. No
+%% log scan: the index records both numbers, and `DeleteRecords' is what raises
+%% the floor. With the index off (or down) the same boundary is the count of this
+%% destination's records below the physical log start -- the old way, same value.
+logical_start(Partition, Destination) ->
+    case topic_index_enabled() of
+        true ->
+            try kafka_topic_index:logical_start(Partition, Destination) of
+                {ok, Start} -> Start;
+                {error, _} -> logical_start_scan(Partition, Destination)
+            catch
+                exit:_ -> logical_start_scan(Partition, Destination)
+            end;
+        false ->
+            logical_start_scan(Partition, Destination)
+    end.
+
+logical_start_scan(Partition, Destination) ->
+    case broker_queue:log_start(Partition) of
+        {ok, Physical} ->
+            case topic_count_before_scan(Partition, Destination, Physical) of
+                {ok, Count} -> Count;
+                {error, _} -> 0
+            end;
+        {error, _} ->
+            0
+    end.
+
 %% Call the index, falling back to the scan when it is disabled, still warming a
 %% cold log (it answers `{warming, P}' rather than blocking), or down (a
 %% gen_server call to a missing process exits; a restart re-creates empty
@@ -1276,10 +1330,14 @@ kafka_key(Msg) ->
 kafka_headers(Msg) ->
     maps:to_list(Msg#broker_message.headers).
 
-fetch_error(Partition, Code) ->
+%% An error answer still carries `log_start_offset' (-1: not known/irrelevant) so
+%% the response shape matches the success case byte for byte.
+fetch_error(Partition, Code, LogStart) ->
     {iolist_to_binary(
-       [<<Partition:32/signed, Code:16/signed>>, <<-1:64/signed>>,
-        <<-1:64/signed>>, <<-1:64/signed>>,
+       [<<Partition:32/signed, Code:16/signed>>,
+        <<-1:64/signed>>,                 % high watermark
+        <<-1:64/signed>>,                 % last stable offset
+        <<LogStart:64/signed>>,
         kafka_codec:nullable_array(fun(X) -> X end, undefined),
         <<-1:32/signed>>,
         kafka_codec:nullable_bytes(undefined)]),
@@ -1345,7 +1403,10 @@ offsets_partition(Topic, {Partition, Timestamp}, St) ->
 offset_for_timestamp(Timestamp, Partition, Destination, Tenant) ->
     case Timestamp of
         -2 ->
-            0;
+            %% K-10: the lowest offset a consumer may ask for. Since the prefix
+            %% is gone this is no longer 0 -- it is the retention base plus the
+            %% `DeleteRecords' floor (design D5).
+            logical_start(Partition, Destination);
         -1 ->
             case topic_index_count(Partition, Destination) of
                 {ok, Total} -> Total;
@@ -1383,6 +1444,115 @@ max_timestamp_offset([{K0, _, M0} | Rest]) ->
                        end
                end, {K0, M0#broker_message.created_at}, Rest),
     K.
+
+%%%_* DeleteRecords -------------------------------------------------------
+
+%% @doc DeleteRecords (API 21, v2): advance one destination's logical start.
+%%
+%% Logical only (K-10 design D4). Nothing is unlinked here: the floor is
+%% persisted by `kafka_topic_index' so it survives a restart, and the retention
+%% driver is what eventually reclaims the physical prefix, once every topic in
+%% the shared partition agrees that the records are gone.
+%%
+%% `offset = -1' means "up to the high watermark"; a value past the end is
+%% clamped to it and a value below the current start is a no-op (the floor is
+%% monotone). The response carries the clamped result as the low watermark, the
+%% same number ListOffsets -2 and Fetch's `log_start_offset' report.
+handle_delete_records(Corr, Body, St) ->
+    {Timeout, R1} = kafka_codec:get_int32(Body),
+    {Topics, _R2} = kafka_codec:get_array(fun get_delete_records_topic/1, R1),
+    %% Kafka's request timeout bounds how long we may wait for a cold index to
+    %% finish counting; a shorter deadline just answers retriable-ly.
+    Deadline = erlang:monotonic_time(millisecond)
+               + max(0, min(Timeout, ?ADMIN_MAX_WAIT_MS)),
+    Responses =
+        [begin
+             {Name, Parts} = Topic,
+             Encoded = [delete_records_partition(Name, P, Offset, Deadline, St)
+                        || {P, Offset} <- Parts],
+             iolist_to_binary([kafka_codec:string(Name),
+                               kafka_codec:array(fun(X) -> X end, Encoded)])
+         end || Topic <- Topics],
+    BodyOut = iolist_to_binary([<<0:32/signed>>,
+                                kafka_codec:array(fun(X) -> X end, Responses)]),
+    send_response(Corr, BodyOut, St).
+
+get_delete_records_topic(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Parts, R2} = kafka_codec:get_array(fun get_delete_records_partition/1, R1),
+    {{Name, Parts}, R2}.
+
+get_delete_records_partition(Bin) ->
+    {Partition, R1} = kafka_codec:get_int32(Bin),
+    {Offset, R2} = kafka_codec:get_int64(R1),
+    {{Partition, Offset}, R2}.
+
+delete_records_partition(Topic, Partition, Offset, Deadline, St) ->
+    case delete_records_precheck(Topic, Partition, St) of
+        ok ->
+            Destination = destination(Topic),
+            case set_floor(Partition, Destination, delete_all(Offset), Deadline) of
+                {ok, LowWatermark} ->
+                    delete_records_entry(Partition, LowWatermark, 0);
+                {error, _Reason} ->
+                    %% UNKNOWN_SERVER_ERROR: the floor is not durable (or the
+                    %% index never caught up), so claiming a new low watermark
+                    %% would let a restart resurrect deleted offsets.
+                    delete_records_entry(Partition, -1, 2)
+            end;
+        {error, Code} ->
+            delete_records_entry(Partition, -1, Code)
+    end.
+
+%% -1 is "everything below the high watermark"; the index clamps it, so passing
+%% the int64 maximum is enough and avoids a second count round trip.
+delete_all(-1) -> 16#7FFFFFFFFFFFFFFF;
+delete_all(Offset) -> Offset.
+
+delete_records_precheck(Topic, Partition, St) ->
+    case acl_admin_allowed(Topic, St) of
+        false ->
+            deny_admin(Topic, St),
+            {error, 29};                                  % TOPIC_AUTHORIZATION_FAILED
+        true ->
+            case Partition >= 0 andalso Partition < partition_count() of
+                false ->
+                    {error, 3};                           % UNKNOWN_TOPIC_OR_PARTITION
+                true ->
+                    case topic_index_enabled() of
+                        true -> ok;
+                        false ->
+                            %% The floor lives in the index's durable state file;
+                            %% without the index there is nowhere to put it.
+                            {error, 2}                        % UNKNOWN_SERVER_ERROR
+                    end
+            end
+    end.
+
+%% A cold index answers `{warming, P}' after one drain chunk and keeps draining
+%% in the background. DeleteRecords is an admin call with a client-supplied
+%% timeout, so it is the one place where waiting (bounded) is the honest answer.
+set_floor(Partition, Destination, Offset, Deadline) ->
+    try kafka_topic_index:set_floor(Partition, Destination, Offset) of
+        {ok, Low} ->
+            {ok, Low};
+        {warming, _} ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true ->
+                    timer:sleep(50),
+                    set_floor(Partition, Destination, Offset, Deadline);
+                false ->
+                    {error, warming_up}
+            end;
+        {error, _} = Error ->
+            Error
+    catch
+        exit:_ -> {error, index_unavailable}
+    end.
+
+delete_records_entry(Partition, LowWatermark, Code) ->
+    iolist_to_binary([<<Partition:32/signed, LowWatermark:64/signed,
+                        Code:16/signed>>]).
 
 %%%_* FindCoordinator -----------------------------------------------------
 

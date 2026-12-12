@@ -47,6 +47,10 @@ all() ->
      transactional_produce_is_refused,
      fetch_out_of_range_is_reported,
      list_offsets_by_timestamp,
+     %% K-10 protocol surface: DeleteRecords moves the logical start, which
+     %% ListOffsets -2, Fetch's log_start_offset and OFFSET_OUT_OF_RANGE follow.
+     delete_records_advances_the_logical_start,
+     delete_records_clamps_offsets_to_the_log,
      idempotent_produce_deduplicates_a_retry,
      producer_epoch_fences_older_batches,
      empty_topic_fetch_is_empty,
@@ -309,6 +313,7 @@ api_versions_advertises_implemented_ranges(Config) ->
     ?assertEqual({5, 5}, proplists:get_value(11, Ranges)),   % JoinGroup
     ?assertEqual({2, 3}, proplists:get_value(13, Ranges)),   % LeaveGroup
     ?assertEqual({0, 0}, proplists:get_value(22, Ranges)),   % InitProducerID
+    ?assertEqual({2, 2}, proplists:get_value(21, Ranges)),   % DeleteRecords
     ?assertEqual({0, 3}, proplists:get_value(18, Ranges)),   % ApiVersions
     ok.
 
@@ -640,6 +645,46 @@ list_offsets_by_timestamp(Config) ->
     ?assertEqual(2, list_offset_at(C, Topic, 0, 2500)),
     ?assertEqual(2, list_offset_at(C, Topic, 0, 3000)),
     ?assertEqual(-1, list_offset_at(C, Topic, 0, 3001)),
+    ok.
+
+%% K-10: DeleteRecords is logical (design D4). It advances one destination's
+%% low watermark without unlinking anything, so ListOffsets -2 and the Fetch
+%% `log_start_offset' follow it, and a Fetch below it answers
+%% OFFSET_OUT_OF_RANGE (1) -- the signal a consumer resets on.
+delete_records_advances_the_logical_start(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.delete.logical">>,
+    [?assertMatch({0, _}, produce_one(C, Topic, 0, undefined, <<"x">>))
+     || _ <- [1, 2, 3, 4]],
+    ?assertEqual({0, 4}, list_offsets(C, Topic, 0)),
+    ?assertEqual({0, 2}, delete_records(C, Topic, 0, 2)),
+    %% Only the earliest moves; the log end is untouched.
+    ?assertEqual({2, 4}, list_offsets(C, Topic, 0)),
+    %% Below the start: error 1, and the response carries the valid start so a
+    %% client can reset without another round trip.
+    ?assertEqual({1, -1, 2, []}, fetch_reply(C, Topic, 0, 1)),
+    %% At the start: a normal batch of the two survivors, offsets unchanged.
+    {0, 4, 2, Records} = fetch_reply(C, Topic, 0, 2),
+    ?assertEqual([2, 3], [O || #{offset := O} <- Records]),
+    ok.
+
+%% `offset = -1' means "everything"; a value past the log end is clamped to it,
+%% and a later lower request is a no-op (the floor is monotone). Appends after
+%% the floor keep the offsets they were given: deleting never renumbers.
+delete_records_clamps_offsets_to_the_log(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.delete.clamp">>,
+    [?assertMatch({0, _}, produce_one(C, Topic, 0, undefined, <<"x">>))
+     || _ <- [1, 2]],
+    ?assertEqual({0, 2}, delete_records(C, Topic, 0, -1)),   % -1 = high watermark
+    ?assertEqual({0, 2}, delete_records(C, Topic, 0, 99)),   % past the end = end
+    ?assertEqual({0, 2}, delete_records(C, Topic, 0, 0)),    % below start = start
+    ?assertEqual({2, 2}, list_offsets(C, Topic, 0)),
+    ?assertEqual({0, 2}, produce_one(C, Topic, 0, undefined, <<"y">>)),
+    ?assertEqual({2, 3}, list_offsets(C, Topic, 0)),
+    ?assertEqual({1, -1, 2, []}, fetch_reply(C, Topic, 0, 0)),
+    {0, 3, 2, [Record]} = fetch_reply(C, Topic, 0, 2),
+    ?assertEqual(<<"y">>, maps:get(value, Record)),
     ok.
 
 %% K-05: an idempotent producer's retry must not duplicate. The batch header
@@ -1698,6 +1743,15 @@ fetch_raw(C, Topic, Partition, Offset) ->
                              records := Records}]}]} = parse_fetch(Resp),
     {Error, High, Records}.
 
+%% Fetch with the `log_start_offset' the response carries (K-10). A consumer
+%% reads it to learn the oldest offset it may ask for.
+fetch_reply(C, Topic, Partition, Offset) ->
+    Resp = request(C, 1, 11, fetch_body(Topic, Partition, Offset)),
+    {ok, [#{partitions := [#{error := Error, high := High,
+                             log_start := LogStart, records := Records}]}]} =
+        parse_fetch(Resp),
+    {Error, High, LogStart, Records}.
+
 fetch_body(Topic, Partition, Offset) ->
     fetch_body_opts(Topic, Partition, Offset, 100, 1).
 
@@ -1778,6 +1832,45 @@ list_offset_at(C, Topic, Partition, Timestamp) ->
     {ok, [#{partitions := [#{error := 0, offset := Offset}]}]} =
         parse_list_offsets(Resp),
     Offset.
+
+%% DeleteRecords (API 21, v2) advances one destination's low watermark and
+%% answers the new one. It never unlinks anything (K-10 design D4).
+delete_records(C, Topic, Partition, Offset) ->
+    Resp = request(C, 21, 2, delete_records_body(Topic, Partition, Offset)),
+    {[{Name, [{Part, Low, Error}]}], <<>>} = parse_delete_records(Resp),
+    ?assertEqual({Topic, Partition}, {Name, Part}),
+    {Error, Low}.
+
+delete_records_body(Topic, Partition, Offset) ->
+    iolist_to_binary(
+      [kafka_codec:int32(5000),                      % timeout ms
+       kafka_codec:array(
+         fun({T, P, O}) ->
+                 iolist_to_binary(
+                   [kafka_codec:string(T),
+                    kafka_codec:array(
+                      fun({Part, Off}) ->
+                              iolist_to_binary(
+                                [kafka_codec:int32(Part),
+                                 kafka_codec:int64(Off)])
+                      end, [{P, O}])])
+         end, [{Topic, Partition, Offset}])]).
+
+parse_delete_records(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    {Topics, R2} = kafka_codec:get_array(fun parse_delete_records_topic/1, R1),
+    {Topics, R2}.
+
+parse_delete_records_topic(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Parts, R2} = kafka_codec:get_array(fun parse_delete_records_partition/1, R1),
+    {{Name, Parts}, R2}.
+
+parse_delete_records_partition(Bin) ->
+    {Partition, R1} = kafka_codec:get_int32(Bin),
+    {Low, R2} = kafka_codec:get_int64(R1),
+    {Error, R3} = kafka_codec:get_int16(R2),
+    {{Partition, Low, Error}, R3}.
 
 join_group(C, Group, MemberId, Protocols) ->
     Resp = request(C, 11, 5, join_group_body(Group, MemberId, Protocols)),
@@ -2060,7 +2153,7 @@ parse_fetch_partition(Bin) ->
     {Error, R2} = kafka_codec:get_int16(R1),
     {High, R3} = kafka_codec:get_int64(R2),
     {_Lso, R4} = kafka_codec:get_int64(R3),
-    {_LogStart, R5} = kafka_codec:get_int64(R4),
+    {LogStart, R5} = kafka_codec:get_int64(R4),
     {_Aborted, R6} = kafka_codec:get_nullable_array(fun parse_aborted/1, R5),
     {_Preferred, R7} = kafka_codec:get_int32(R6),
     {BatchBytes, R8} = kafka_codec:get_nullable_bytes(R7),
@@ -2073,7 +2166,7 @@ parse_fetch_partition(Bin) ->
                       []
               end,
     {#{partition => Partition, error => Error, high => High,
-       records => Records}, R8}.
+       log_start => LogStart, records => Records}, R8}.
 
 parse_aborted(Bin) ->
     {ProducerId, R1} = kafka_codec:get_int64(Bin),
