@@ -29,8 +29,9 @@
 -behaviour(gen_server).
 
 -export([start_link/0,
-         join/8, sync/5, heartbeat/4, leave/3, close_member/3,
-         commit/5, fetch_offsets/3]).
+         join/9, sync/5, heartbeat/4, leave/3, close_member/3,
+         commit/5, fetch_offsets/3,
+         list_groups/1, describe_groups/2]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
@@ -47,6 +48,9 @@
 -define(REBALANCE_IN_PROGRESS, 27).
 -define(MEMBER_ID_REQUIRED, 79).
 -define(UNKNOWN_SERVER_ERROR, -1).
+%% K-11: DescribeGroups/DeleteGroups answer GROUP_ID_NOT_FOUND (69) for a group
+%% this coordinator has never heard of (NON_EMPTY_GROUP is 68).
+-define(GROUP_ID_NOT_FOUND, 69).
 
 %%%_* API ----------------------------------------------------------------
 
@@ -62,11 +66,14 @@ start_link() ->
 %% The coordinator's internal group key is `{Tenant, Group}'. The same Kafka
 %% group name in two tenants therefore has independent members, generations,
 %% assignments, waiters, rebalance timers and committed offsets (ADR-036).
+%% `ClientInfo' (`#{client_id, client_host}') is what DescribeGroups reports for
+%% the member. It is metadata for introspection only; a caller without it (the
+%% group tests) passes `#{}'.
 join(Tenant, Group, MemberId, InstanceId, ProtocolType, Protocols, SessionMs,
-     RebalanceMs) ->
+     RebalanceMs, ClientInfo) ->
     gen_server:call(?MODULE, {join, {Tenant, Group}, MemberId, InstanceId,
                               ProtocolType, Protocols, SessionMs, RebalanceMs,
-                              self()}, timer:seconds(40)).
+                              self(), ClientInfo}, timer:seconds(40)).
 
 %% @doc Register the leader's assignments (non-empty) or wait for one.
 sync(Tenant, Group, Generation, MemberId, Assignments) ->
@@ -88,6 +95,17 @@ commit(Tenant, Group, Generation, MemberId, Offsets) ->
 fetch_offsets(Tenant, Group, Topics) ->
     gen_server:call(?MODULE, {fetch_offsets, {Tenant, Group}, Topics}).
 
+%% @doc Every group of this tenant, as `#{id, protocol_type, protocol, state,
+%% members}' (K-11 ListGroups/DescribeGroups). Scoped by tenant for the same
+%% reason offsets are (ADR-036): a group name is not unique across tenants.
+list_groups(Tenant) ->
+    gen_server:call(?MODULE, {list_groups, Tenant}).
+
+%% @doc One answer per requested name, `{ok, Group}' or `{error, 69}'. `Group'
+%% carries the same fields as `list_groups/1' plus per-member introspection.
+describe_groups(Tenant, Names) ->
+    gen_server:call(?MODULE, {describe_groups, Tenant, Names}).
+
 %%%_* gen_server ---------------------------------------------------------
 
 init([]) ->
@@ -105,14 +123,14 @@ init([]) ->
     end.
 
 handle_call({join, _Group, <<>>, _InstanceId, _ProtocolType, _Protocols, _Sess,
-             _Rebal, _Pid}, _From, State) ->
+             _Rebal, _Pid, _ClientInfo}, _From, State) ->
     %% KIP-394: an empty member id gets a generated one and MEMBER_ID_REQUIRED.
     Id = new_member_id(),
     {reply, {error, ?MEMBER_ID_REQUIRED, Id}, State};
 handle_call({join, Group, MemberId, InstanceId, ProtocolType, Protocols, Sess,
-             Rebal, _Pid}, From, State) ->
+             Rebal, _Pid, ClientInfo}, From, State) ->
     case do_join(Group, MemberId, InstanceId, ProtocolType, Protocols, Sess,
-                 Rebal, From, State) of
+                 Rebal, From, ClientInfo, State) of
         {reply, Reply, State1} -> {reply, Reply, State1};
         {deferred, State1} -> {noreply, State1}
     end;
@@ -150,6 +168,31 @@ handle_call({commit, Group, Generation, MemberId, Offsets}, _From, State) ->
         {error, _Code} = Error ->
             {reply, Error, State}
     end;
+handle_call({list_groups, Tenant}, _From, State) ->
+    Groups = maps:get(groups, State),
+    Active = [{G, Grp} || {{T, G}, Grp} <- maps:to_list(Groups), T =:= Tenant],
+    %% A group with committed offsets but no live members still exists from a
+    %% client's point of view (Kafka reports it as Empty). The `groups' map only
+    %% holds live groups, so the offset log is what keeps these visible.
+    OffsetOnly = [G || {{{T, G}, _Topic, _Partition}, _} <- maps:to_list(
+                                                             maps:get(offsets, State)),
+                       T =:= Tenant,
+                       not lists:keymember(G, 1, Active)],
+    Reply = [group_summary(G, Grp) || {G, Grp} <- lists:sort(Active)] ++
+            [group_summary(G, new_group()) || G <- lists:usort(OffsetOnly)],
+    {reply, Reply, State};
+handle_call({describe_groups, Tenant, Names}, _From, State) ->
+    Groups = maps:get(groups, State),
+    Reply = [case maps:find({Tenant, Name}, Groups) of
+                 {ok, Grp} ->
+                     {ok, described_group(Name, Grp)};
+                 error ->
+                     case has_committed_offsets(Tenant, Name, State) of
+                         true -> {ok, described_group(Name, new_group())};
+                         false -> {error, ?GROUP_ID_NOT_FOUND}
+                     end
+             end || Name <- Names],
+    {reply, Reply, State};
 handle_call({fetch_offsets, Group, Topics}, _From, State) ->
     Persisted = maps:get(offsets, State),
     Reply =
@@ -205,7 +248,7 @@ code_change(_OldVsn, State, _Extra) ->
 %% Returns `{reply, Reply, State}' when this caller can be answered inline, or
 %% `{deferred, State}' when its JoinGroup is parked until the barrier completes.
 do_join(Group, MemberId, InstanceId, ProtocolType, Protocols, Sess, Rebal, From,
-        State) ->
+        ClientInfo, State) ->
     Groups = maps:get(groups, State),
     Grp0 = maps:get(Group, Groups, new_group()),
     %% Start the rebalance *before* adding this member: begin_rebalance marks
@@ -217,11 +260,11 @@ do_join(Group, MemberId, InstanceId, ProtocolType, Protocols, Sess, Rebal, From,
            end,
     Members0 = maps:get(members, Grp1),
     Member0 = maps:get(MemberId, Members0, #{}),
-    Member = maps:merge(Member0, #{instance_id => InstanceId,
-                                   protocols => Protocols,
-                                   session_timeout => Sess,
-                                   last_seen => now_ms(),
-                                   joined => true}),
+    Member = maps:merge(Member0, ClientInfo#{instance_id => InstanceId,
+                                             protocols => Protocols,
+                                             session_timeout => Sess,
+                                             last_seen => now_ms(),
+                                             joined => true}),
     Grp2 = Grp1#{members := Members0#{MemberId => Member},
                  protocol_type := ProtocolType,
                  rebalance_timeout := Rebal},
@@ -526,6 +569,48 @@ member_alive(M, Now) ->
 
 rebalance_timeout(Grp) ->
     maps:get(rebalance_timeout, Grp, ?DEFAULT_REBALANCE_MS).
+
+%%%_* Introspection (K-11) ------------------------------------------------
+
+has_committed_offsets(Tenant, Group, State) ->
+    lists:any(fun({{{T, G}, _Topic, _Partition}, _}) ->
+                      T =:= Tenant andalso G =:= Group
+              end, maps:to_list(maps:get(offsets, State))).
+
+%% ListGroups answers id + protocol type only (v2 has no state field), but the
+%% summary carries state anyway so DescribeGroups and the tests share one shape.
+group_summary(Group, Grp) ->
+    #{id => Group,
+      protocol_type => maps:get(protocol_type, Grp, <<"consumer">>),
+      protocol => maps:get(protocol, Grp, undefined),
+      state => group_state(Grp),
+      members => []}.
+
+described_group(Group, Grp) ->
+    Assignments = maps:get(assignments, Grp, #{}),
+    Protocol = maps:get(protocol, Grp, undefined),
+    Summary = group_summary(Group, Grp),
+    Members = [member_summary(Id, M, Protocol,
+                              maps:get(Id, Assignments, undefined))
+               || {Id, M} <- lists:sort(maps:to_list(maps:get(members, Grp)))],
+    Summary#{members := Members}.
+
+member_summary(MemberId, Member, Protocol, Assignment) ->
+    #{id => MemberId,
+      instance_id => maps:get(instance_id, Member, undefined),
+      client_id => maps:get(client_id, Member, <<>>),
+      client_host => maps:get(client_host, Member, <<>>),
+      metadata => metadata_for(Protocol, Member),
+      assignment => Assignment}.
+
+%% Kafka's group states are a richer machine (PreparingRebalance/Completing
+%% Rebalance/Dead); this coordinator's join is synchronous, so only the two
+%% terminal states it can honestly report are produced here.
+group_state(Grp) ->
+    case map_size(maps:get(members, Grp)) of
+        0 -> <<"Empty">>;
+        _ -> <<"Stable">>
+    end.
 
 %%%_* Helpers ------------------------------------------------------------
 

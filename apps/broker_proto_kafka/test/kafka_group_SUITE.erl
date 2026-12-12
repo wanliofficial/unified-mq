@@ -92,7 +92,7 @@ end_per_testcase(_Case, _Config) ->
 empty_member_id_handshake(_Config) ->
     {error, 79, Id} =
         kafka_group:join(?TENANT, ?GROUP, <<>>, undefined, <<"consumer">>,
-                         [{<<"roundrobin">>, <<>>}], 10000, 5000),
+                         [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
     ?assert(is_binary(Id)),
     ?assert(byte_size(Id) > 0).
 
@@ -102,7 +102,7 @@ first_join_starts_generation_and_parks(_Config) ->
     Self = self(),
     Helper = spawn(fun() ->
         R = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined, <<"consumer">>,
-                             [{<<"roundrobin">>, <<>>}], 10000, 5000),
+                             [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
         Self ! {joined, R}
     end),
     receive
@@ -122,19 +122,19 @@ second_join_completes_barrier(_Config) ->
     Self = self(),
     M1 = spawn(fun() ->
         R1 = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined, <<"consumer">>,
-                              [{<<"roundrobin">>, <<>>}], 10000, 5000),
+                              [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
         Self ! {m1, R1},
         %% Wait for m2 to join (and park), then re-join to complete the barrier.
         timer:sleep(200),
         R2 = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined, <<"consumer">>,
-                              [{<<"roundrobin">>, <<>>}], 10000, 5000),
+                              [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
         Self ! {m1again, R2}
     end),
     M2 = spawn(fun() ->
         %% Small delay so m1's first join completes first.
         timer:sleep(100),
         R = kafka_group:join(?TENANT, ?GROUP, <<"m2">>, undefined, <<"consumer">>,
-                             [{<<"roundrobin">>, <<>>}], 10000, 5000),
+                             [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
         Self ! {m2, R}
     end),
     %% m1's first join (gen 1) completes immediately.
@@ -331,7 +331,7 @@ commit_and_fetch_offsets(_Config) ->
 commit_fences_member_and_generation(_Config) ->
     {ok, Join} = kafka_group:join(?TENANT, ?GROUP, <<"m1">>, undefined,
                                   <<"consumer">>, [{<<"range">>, <<>>}],
-                                  10000, 5000),
+                                  10000, 5000, #{}),
     Generation = maps:get(generation, Join),
     Topic = <<"fenced-topic">>,
     Offsets = [{Topic, 0, 9, <<"meta">>}],
@@ -375,7 +375,7 @@ session_timeout_sweeps_dead_member(_Config) ->
     _M3 = spawn(fun() ->
         try kafka_group:join(?TENANT, ?GROUP, <<"m3">>, undefined,
                              <<"consumer">>,
-                             [{<<"roundrobin">>, <<>>}], 1000, 30000)
+                             [{<<"roundrobin">>, <<>>}], 1000, 30000, #{})
         catch _:_ -> ok
         end
     end),
@@ -471,9 +471,9 @@ same_group_name_scopes_members_generation_and_assignments_by_tenant(_Config) ->
     OtherTenant = <<"t2">>,
     Protocols = [{<<"range">>, <<>>}],
     {ok, J1} = kafka_group:join(?TENANT, ?GROUP, <<"same-member">>, undefined,
-                                <<"consumer">>, Protocols, 10000, 5000),
+                                <<"consumer">>, Protocols, 10000, 5000, #{}),
     {ok, J2} = kafka_group:join(OtherTenant, ?GROUP, <<"same-member">>, undefined,
-                                <<"consumer">>, Protocols, 10000, 5000),
+                                <<"consumer">>, Protocols, 10000, 5000, #{}),
     ?assertEqual(1, maps:get(generation, J1)),
     ?assertEqual(1, maps:get(generation, J2)),
     ?assertEqual([<<"same-member">>], member_ids(J1)),
@@ -525,7 +525,7 @@ join_blocking(Group, MemberId) ->
     Self = self(),
     _Pid = spawn(fun() ->
         R = kafka_group:join(?TENANT,Group, MemberId, undefined, <<"consumer">>,
-                             [{<<"roundrobin">>, <<>>}], 10000, 5000),
+                             [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
         Self ! {join_reply, R}
     end),
     receive
@@ -539,7 +539,7 @@ join_blocking(Group, MemberId) ->
 %% driven by spawning callers, as the roundrobin cases above do.
 join_as(Group, MemberId, Protocols) ->
     kafka_group:join(?TENANT, Group, MemberId, undefined, <<"consumer">>,
-                     Protocols, 10000, 5000).
+                     Protocols, 10000, 5000, #{}).
 
 wait_msg(Tag, Timeout) ->
     receive

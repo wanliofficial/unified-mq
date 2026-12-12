@@ -57,6 +57,10 @@
 -define(SASL_HANDSHAKE, 17).
 -define(SASL_AUTHENTICATE, 36).
 -define(DELETE_RECORDS, 21).
+%% K-11 admin surface: group introspection and config describe.
+-define(DESCRIBE_GROUPS, 15).
+-define(LIST_GROUPS, 16).
+-define(DESCRIBE_CONFIGS, 32).
 
 %% K-07: upper bound on a parked Fetch. A client may ask for any `max_wait';
 %% the connection (and every request queued behind it) stays occupied for at
@@ -78,6 +82,10 @@
          {?HEARTBEAT, 3, 3}, {?LEAVE_GROUP, 2, 3}, {?SYNC_GROUP, 3, 3},
          {?INIT_PRODUCER_ID, 0, 0},
          {?DELETE_RECORDS, 2, 2},
+         %% K-11 increment 1: read-only admin. The versions are the last
+         %% non-flexible ones, per the module's version posture.
+         {?DESCRIBE_GROUPS, 4, 4}, {?LIST_GROUPS, 2, 2},
+         {?DESCRIBE_CONFIGS, 1, 1},
          {?SASL_HANDSHAKE, 1, 1}, {?SASL_AUTHENTICATE, 1, 1}]).
 
 -record(st, {
@@ -295,6 +303,12 @@ dispatch_authenticated(?INIT_PRODUCER_ID, 0, Corr, Body, St) ->
     handle_init_producer_id(Corr, Body, St);
 dispatch_authenticated(?DELETE_RECORDS, 2, Corr, Body, St) ->
     handle_delete_records(Corr, Body, St);
+dispatch_authenticated(?LIST_GROUPS, 2, Corr, Body, St) ->
+    handle_list_groups(Corr, Body, St);
+dispatch_authenticated(?DESCRIBE_GROUPS, 4, Corr, Body, St) ->
+    handle_describe_groups(Corr, Body, St);
+dispatch_authenticated(?DESCRIBE_CONFIGS, 1, Corr, Body, St) ->
+    handle_describe_configs(Corr, Body, St);
 dispatch_authenticated(ApiKey, _Version, _Corr, _Body, St) ->
     {stop, {unsupported_api, ApiKey}, St}.
 
@@ -631,6 +645,21 @@ deny_admin(Topic, St) ->
     broker_metrics:inc(authz_failures),
     logger:warning("kafka admin not authorized topic=~p principal=~p",
                    [Topic, St#st.principal]),
+    ok.
+
+%% K-11: a consumer group is addressed by its own name, not by a topic
+%% destination, so group-scoped admin reads get their own check. Reusing the
+%% topic rule (`kafka/<group>`) would let a `kafka/#` topic grant double as a
+%% group grant, which is not what an operator wrote.
+acl_group_admin_allowed(Group, #st{principal = Principal, tenant = Tenant}) ->
+    broker_security:authorize(
+      Principal,
+      #{action => admin, tenant_id => Tenant, destination => Group}) =:= allow.
+
+deny_group_admin(Group, St) ->
+    broker_metrics:inc(authz_failures),
+    logger:warning("kafka group admin not authorized group=~p principal=~p",
+                   [Group, St#st.principal]),
     ok.
 
 deny_consume(Topic, St) ->
@@ -1554,6 +1583,193 @@ delete_records_entry(Partition, LowWatermark, Code) ->
     iolist_to_binary([<<Partition:32/signed, LowWatermark:64/signed,
                         Code:16/signed>>]).
 
+%%%_* Admin: group introspection (K-11 increment 1) ----------------------
+
+%% @doc ListGroups (API 16, v2): the groups this coordinator knows, for this
+%% connection's tenant.
+%%
+%% v2 has no request fields and no group-state field (v4 adds one), so the
+%% answer is the id and the protocol type; DescribeGroups reports the state.
+%% The tenant scoping is not visible in the wire format -- it is the same
+%% ADR-036 rule the rest of the group surface follows.
+handle_list_groups(Corr, _Body, St) ->
+    Groups = [G || G <- kafka_group:list_groups(St#st.tenant),
+                   acl_group_admin_allowed(maps:get(id, G), St)],
+    Entries = [iolist_to_binary([kafka_codec:string(maps:get(id, G)),
+                                 kafka_codec:string(maps:get(protocol_type, G))])
+               || G <- Groups],
+    send_response(Corr, iolist_to_binary(
+                          [<<0:32/signed>>,                    % throttle
+                           <<0:16/signed>>,                    % error
+                           kafka_codec:array(fun(X) -> X end, Entries)]), St).
+
+%% @doc DescribeGroups (API 15, v4): state, member list and member metadata.
+%%
+%% Members' `member_metadata' is the protocol metadata the member sent at join
+%% time, and `member_assignment' is what the leader registered in SyncGroup --
+%% both are opaque bytes on the wire and are passed through unchanged. Before
+%% SyncGroup completes there is no assignment yet, so the field is left empty
+%% rather than invented (Kafka only fills it in the Stable state).
+handle_describe_groups(Corr, Body, St) ->
+    {Names, R1} = kafka_codec:get_array(fun kafka_codec:get_string/1, Body),
+    {_IncludeAuthOps, _R2} = kafka_codec:get_bool(R1),
+    Replies = [case acl_group_admin_allowed(Name, St) of
+                   true -> kafka_group:describe_groups(St#st.tenant, [Name]);
+                   false ->
+                       deny_group_admin(Name, St),
+                       [{error, 30}]                  % GROUP_AUTHORIZATION_FAILED
+               end || Name <- Names],
+    Groups = [describe_group_entry(Name, hd(Reply))
+              || {Name, Reply} <- lists:zip(Names, Replies)],
+    BodyOut = iolist_to_binary([<<0:32/signed>>,
+                                kafka_codec:array(fun(X) -> X end, Groups)]),
+    send_response(Corr, BodyOut, St).
+
+describe_group_entry(Name, {error, Code}) ->
+    iolist_to_binary([<<Code:16/signed>>,
+                      kafka_codec:string(Name),
+                      kafka_codec:string(<<>>),
+                      kafka_codec:string(<<>>),
+                      kafka_codec:string(<<>>),
+                      kafka_codec:array(fun(X) -> X end, []),
+                      <<-2147483648:32/signed>>]);       % authorized ops: unknown
+describe_group_entry(_Name, {ok, Group}) ->
+    Members = [describe_member_entry(M)
+               || M <- maps:get(members, Group)],
+    iolist_to_binary([<<0:16/signed>>,
+                      kafka_codec:string(maps:get(id, Group)),
+                      kafka_codec:string(maps:get(state, Group)),
+                      kafka_codec:string(maps:get(protocol_type, Group)),
+                      kafka_codec:string(protocol_of(Group)),
+                      kafka_codec:array(fun(X) -> X end, Members),
+                      <<-2147483648:32/signed>>]).
+
+describe_member_entry(M) ->
+    iolist_to_binary([kafka_codec:string(maps:get(id, M)),
+                      kafka_codec:nullable_string(maps:get(instance_id, M)),
+                      kafka_codec:string(maps:get(client_id, M)),
+                      kafka_codec:string(maps:get(client_host, M)),
+                      kafka_codec:bytes(maps:get(metadata, M)),
+                      kafka_codec:bytes(assignment_of(M))]).
+
+protocol_of(Group) ->
+    case maps:get(protocol, Group, undefined) of
+        undefined -> <<>>;
+        Protocol -> Protocol
+    end.
+
+assignment_of(M) ->
+    case maps:get(assignment, M, undefined) of
+        undefined -> <<>>;
+        Assignment -> Assignment
+    end.
+
+%%%_* Admin: DescribeConfigs (K-11 increment 1) --------------------------
+
+%% @doc DescribeConfigs (API 32, v1): the topic/group configuration this
+%% adapter actually honours.
+%%
+%% There is no dynamic configuration subsystem here (no `AlterConfigs' yet), so
+%% every answer is a static broker-level value: `retention.ms' from the Kafka
+%% app env, `cleanup.policy=delete' (compaction is permanently out of scope,
+%% K-10 D8), `max.message.bytes', `min.insync.replicas=1' (single replica) and
+%% `offsets.retention.minutes' for groups. `config_source = 4' says exactly
+%% that: static broker config, not a per-topic override.
+handle_describe_configs(Corr, Body, St) ->
+    {Resources, _R1} = kafka_codec:get_array(
+                         fun get_config_resource/1, Body),
+    Results = [describe_configs_resource(Resource, St)
+               || Resource <- Resources],
+    BodyOut = iolist_to_binary([<<0:32/signed>>,
+                                kafka_codec:array(fun(X) -> X end, Results)]),
+    send_response(Corr, BodyOut, St).
+
+get_config_resource(Bin) ->
+    {Type, R1} = kafka_codec:get_int8(Bin),
+    {Name, R2} = kafka_codec:get_string(R1),
+    {Keys, R3} = kafka_codec:get_nullable_array(fun kafka_codec:get_string/1, R2),
+    {{Type, Name, Keys}, R3}.
+
+describe_configs_resource({2, Name, Keys} = Resource, St) ->
+    case acl_admin_allowed(Name, St) of
+        false ->
+            deny_admin(Name, St),
+            configs_error(Resource, 29);                 % TOPIC_AUTHORIZATION_FAILED
+        true ->
+            configs_ok(Resource, filter_configs(topic_configs(), Keys))
+    end;
+describe_configs_resource({32, Name, Keys} = Resource, St) ->
+    %% A group's configuration is the coordinator's retention, not the topic's
+    %% (Kafka resource type 32). Nothing is mutated, but describing a group is
+    %% still a group-scoped admin read, so it uses the group rule. Kafka answers
+    %% defaults for a group that does not exist, so no existence check here.
+    case acl_group_admin_allowed(Name, St) of
+        false ->
+            deny_group_admin(Name, St),
+            configs_error(Resource, 30);                 % GROUP_AUTHORIZATION_FAILED
+        true ->
+            configs_ok(Resource, filter_configs(group_configs(), Keys))
+    end;
+describe_configs_resource({_Type, _Name, _Keys} = Resource, _St) ->
+    %% Broker (4), broker-logger (8) and client-metrics configs are not modelled
+    %% at all: an empty answer with INVALID_REQUEST is the honest "I do not have
+    %% those".
+    configs_error(Resource, 42).
+
+topic_configs() ->
+    [{<<"cleanup.policy">>, <<"delete">>},
+     {<<"retention.ms">>,
+      integer_to_binary(application:get_env(broker_proto_kafka, retention_ms, 0))},
+     {<<"max.message.bytes">>,
+      integer_to_binary(application:get_env(broker_proto_kafka,
+                                            max_message_bytes, 1048576))},
+     {<<"min.insync.replicas">>, <<"1">>},
+     {<<"num.partitions">>,
+      integer_to_binary(length(broker_queue:partition_ids()))}].
+
+group_configs() ->
+    %% Offsets are kept until DeleteGroups removes the group, so there is no
+    %% retention window at all -- the field is reported so a client that asks
+    %% gets an answer, with the honest "unlimited" encoding Kafka uses.
+    [{<<"offsets.retention.minutes">>, <<"-1">>}].
+
+%% `null' configuration_keys means "everything"; a list is a filter and an
+%% unknown name is simply absent (Kafka's behaviour, not an error).
+filter_configs(Configs, undefined) ->
+    Configs;
+filter_configs(Configs, Keys) ->
+    [C || {Name, _} = C <- Configs, lists:member(Name, Keys)].
+
+configs_ok({Type, Name, _Keys}, Configs) ->
+    Encoded = [config_entry(Name0, Value0) || {Name0, Value0} <- Configs],
+    iolist_to_binary([<<0:16/signed>>,
+                      kafka_codec:nullable_string(undefined),
+                      <<Type:8/signed>>,
+                      kafka_codec:string(Name),
+                      kafka_codec:array(fun(X) -> X end, Encoded)]).
+
+configs_error({Type, Name, _Keys}, Code) ->
+    iolist_to_binary([<<Code:16/signed>>,
+                      kafka_codec:nullable_string(undefined),
+                      <<Type:8/signed>>,
+                      kafka_codec:string(Name),
+                      kafka_codec:array(fun(X) -> X end, [])]).
+
+%% v1 config entry: name, value, read_only, config_source, is_sensitive,
+%% synonyms. Source 4 = STATIC_BROKER_CONFIG (the app env is the only place
+%% these values live), and there are no synonyms to report.
+config_entry(Name, Value) ->
+    iolist_to_binary([kafka_codec:string(Name),
+                      kafka_codec:nullable_string(Value),
+                      <<0:8>>,                       % read_only = false
+                      <<4:8/signed>>,                % STATIC_BROKER_CONFIG
+                      <<0:8>>,                       % is_sensitive = false
+                      kafka_codec:array(fun synonym_entry/1, [])]).
+
+synonym_entry({Name, Value}) ->
+    iolist_to_binary([kafka_codec:string(Name),
+                      kafka_codec:nullable_string(Value)]).
+
 %%%_* FindCoordinator -----------------------------------------------------
 
 handle_find_coordinator(Corr, Body, St) ->
@@ -1577,8 +1793,10 @@ handle_join_group(Corr, Body, St) ->
     {InstanceId, R5} = kafka_codec:get_nullable_string(R4),
     {ProtocolType, R6} = kafka_codec:get_string(R5),
     {Protocols, _R7} = kafka_codec:get_array(fun get_protocol/1, R6),
+    ClientInfo = #{client_id => client_id_of(St),
+                   client_host => client_host(St)},
     case kafka_group:join(St#st.tenant, Group, MemberId, InstanceId, ProtocolType,
-                          Protocols, SessionMs, RebalanceMs) of
+                          Protocols, SessionMs, RebalanceMs, ClientInfo) of
         {ok, Reply} ->
             BodyOut = join_response(0, Reply),
             {noreply, send_noreply(Corr, BodyOut, remember_group(Group, Reply, St))};
@@ -1611,6 +1829,21 @@ get_protocol(Bin) ->
     {Name, R1} = kafka_codec:get_string(Bin),
     {Metadata, R2} = kafka_codec:get_bytes(R1),
     {{Name, Metadata}, R2}.
+
+%% K-11: the two member fields DescribeGroups reports besides the id. Both are
+%% informational; a missing one is an empty string, which is what Kafka sends.
+client_id_of(#st{client_id = undefined}) -> <<>>;
+client_id_of(#st{client_id = ClientId}) -> ClientId.
+
+client_host(#st{transport = Transport, socket = Socket}) ->
+    try Transport:peername(Socket) of
+        {ok, {Ip, Port}} ->
+            iolist_to_binary([inet:ntoa(Ip), ":", integer_to_list(Port)]);
+        _ ->
+            <<>>
+    catch
+        _:_ -> <<>>
+    end.
 
 join_response(ErrorCode, Reply) ->
     Members = maps:get(members, Reply, []),

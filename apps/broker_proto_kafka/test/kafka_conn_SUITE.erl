@@ -51,6 +51,13 @@ all() ->
      %% ListOffsets -2, Fetch's log_start_offset and OFFSET_OUT_OF_RANGE follow.
      delete_records_advances_the_logical_start,
      delete_records_clamps_offsets_to_the_log,
+     %% K-11 increment 1: read-only admin (ListGroups/DescribeGroups/
+     %% DescribeConfigs).
+     list_groups_lists_tenant_groups,
+     describe_groups_reports_members,
+     describe_groups_unknown_group_is_group_id_not_found,
+     describe_configs_reports_the_honoured_config,
+     describe_configs_group_reports_offsets_retention,
      idempotent_produce_deduplicates_a_retry,
      producer_epoch_fences_older_batches,
      empty_topic_fetch_is_empty,
@@ -145,6 +152,10 @@ init_per_testcase(Case, Config) ->
     %% commits go through the durable path. Written every case because
     %% `kafka_group_SUITE' turns it off for its standalone coordinator.
     ok = application:set_env(broker_proto_kafka, offset_persistence, true),
+    %% K-11: DescribeConfigs reports `retention.ms' from this env. Pin it so the
+    %% case does not inherit whatever `kafka_retention_SUITE' set earlier on the
+    %% shared CT node.
+    ok = application:set_env(broker_proto_kafka, retention_ms, 0),
     {ok, _} = application:ensure_all_started(broker_storage),
     ok = create_partitions(),
     {ok, _} = application:ensure_all_started(broker_proto_kafka),
@@ -314,6 +325,9 @@ api_versions_advertises_implemented_ranges(Config) ->
     ?assertEqual({2, 3}, proplists:get_value(13, Ranges)),   % LeaveGroup
     ?assertEqual({0, 0}, proplists:get_value(22, Ranges)),   % InitProducerID
     ?assertEqual({2, 2}, proplists:get_value(21, Ranges)),   % DeleteRecords
+    ?assertEqual({4, 4}, proplists:get_value(15, Ranges)),   % DescribeGroups
+    ?assertEqual({2, 2}, proplists:get_value(16, Ranges)),   % ListGroups
+    ?assertEqual({1, 1}, proplists:get_value(32, Ranges)),   % DescribeConfigs
     ?assertEqual({0, 3}, proplists:get_value(18, Ranges)),   % ApiVersions
     ok.
 
@@ -685,6 +699,102 @@ delete_records_clamps_offsets_to_the_log(Config) ->
     ?assertEqual({1, -1, 2, []}, fetch_reply(C, Topic, 0, 0)),
     {0, 3, 2, [Record]} = fetch_reply(C, Topic, 0, 2),
     ?assertEqual(<<"y">>, maps:get(value, Record)),
+    ok.
+
+%% K-11 increment 1: ListGroups only sees this tenant's groups, and an empty
+%% answer is `{0, []}' rather than an error -- the case a fresh node hits. A
+%% group with committed offsets but no live members stays visible (Empty):
+%% that is what a client that stopped consuming looks like, and it is why the
+%% offset log, not just the in-memory member map, is consulted.
+list_groups_lists_tenant_groups(Config) ->
+    C = connect(Config),
+    ?assertEqual({0, []}, list_groups(C)),
+    Group = <<"ct-admin-list">>,
+    Topic = <<"ct-admin-list-topic">>,
+    #{error := 79, member_id := NewId} = join_group(C, Group, <<>>, []),
+    #{error := 0, generation := Gen, member_id := MemberId} =
+        join_group(C, Group, NewId, []),
+    {0, _} = commit_offsets(C, Group, Gen, MemberId, [{Topic, [{0, 5, <<>>}]}]),
+    ?assertEqual({0, [{Group, <<"consumer">>}]}, list_groups(C)),
+    %% Last member gone: the members map drops the group, the committed offset
+    %% keeps it listed, with state Empty.
+    _ = leave_group(C, Group, [MemberId]),
+    ?assertEqual({0, [{Group, <<"consumer">>}]}, list_groups(C)),
+    [Described] = describe_groups(C, [Group]),
+    ?assertMatch(#{error := 0, group_id := Group, state := <<"Empty">>,
+                   members := []}, Described),
+    ok.
+
+%% K-11: DescribeGroups reports the member list with the client identity the
+%% connection carried (client_id from the request header, client_host from the
+%% socket), and the metadata/assignment bytes the members exchanged -- not a
+%% synthesis of them.
+describe_groups_reports_members(Config) ->
+    C = connect(Config),
+    Group = <<"ct-admin-describe">>,
+    Metadata = <<"member-metadata-bytes">>,
+    Protocols = [{<<"range">>, Metadata}],
+    #{error := 79, member_id := NewId} = join_group(C, Group, <<>>, Protocols),
+    #{error := 0, member_id := MemberId} = join_group(C, Group, NewId, Protocols),
+    [Described] = describe_groups(C, [Group]),
+    ?assertMatch(#{error := 0, group_id := Group, state := <<"Stable">>,
+                   protocol_type := <<"consumer">>, protocol := <<"range">>},
+                 Described),
+    [Member] = maps:get(members, Described),
+    ?assertEqual(MemberId, maps:get(member_id, Member)),
+    ?assertEqual(<<"ct">>, maps:get(client_id, Member)),
+    ?assert(byte_size(maps:get(client_host, Member)) > 0),
+    ?assertEqual(Metadata, maps:get(metadata, Member)),
+    %% No SyncGroup has run, so there is no assignment yet. Empty is the honest
+    %% answer; inventing one would be worse than useless.
+    ?assertEqual(<<>>, maps:get(assignment, Member)),
+    ok.
+
+%% Unknown group is GROUP_ID_NOT_FOUND (69), per group, so one bad name does not
+%% spoil the answer for the others.
+describe_groups_unknown_group_is_group_id_not_found(Config) ->
+    C = connect(Config),
+    Group = <<"ct-admin-known">>,
+    #{error := 79, member_id := NewId} = join_group(C, Group, <<>>, []),
+    #{error := 0} = join_group(C, Group, NewId, []),
+    [Known, Unknown] = describe_groups(C, [Group, <<"ct-admin-missing">>]),
+    ?assertEqual(0, maps:get(error, Known)),
+    ?assertMatch(#{error := 69, group_id := <<"ct-admin-missing">>,
+                   state := <<>>, members := []}, Unknown),
+    ok.
+
+%% K-11: DescribeConfigs reports what this adapter actually honours. Nothing is
+%% dynamic, so every value is static broker config (source 4) and a keys filter
+%% narrows the answer; a resource type this broker does not model answers
+%% INVALID_REQUEST with no configs.
+describe_configs_reports_the_honoured_config(Config) ->
+    C = connect(Config),
+    Topic = <<"ct-admin-config">>,
+    [#{error := 0, resource_type := 2, resource_name := Topic,
+       configs := Configs}] = describe_configs(C, [{2, Topic, undefined}]),
+    ?assertEqual(<<"delete">>, config_value(<<"cleanup.policy">>, Configs)),
+    ?assertEqual(<<"0">>, config_value(<<"retention.ms">>, Configs)),
+    ?assertEqual(<<"1">>, config_value(<<"min.insync.replicas">>, Configs)),
+    %% Every entry carries the static-broker source and is not sensitive.
+    ?assert(lists:all(fun({_N, _V, false, 4, false}) -> true; (_) -> false end,
+                      Configs)),
+    %% A filter returns only the named keys; an unknown key is simply absent.
+    [#{configs := Filtered}] =
+        describe_configs(C, [{2, Topic, [<<"retention.ms">>, <<"nope">>]}]),
+    ?assertEqual([<<"retention.ms">>], [N || {N, _, _, _, _} <- Filtered]),
+    %% Broker (4) configs are not modelled: INVALID_REQUEST, empty list.
+    [#{error := 42, configs := []}] = describe_configs(C, [{4, <<"1">>, undefined}]),
+    ok.
+
+%% Group config describe (resource type 32) uses the group-scoped admin rule,
+%% which is a different destination namespace than a topic's `kafka/<name>'
+%% pattern.
+describe_configs_group_reports_offsets_retention(Config) ->
+    C = connect(Config),
+    [#{error := 0, resource_type := 32, resource_name := <<"ct-admin-group">>,
+       configs := Configs}] =
+        describe_configs(C, [{32, <<"ct-admin-group">>, undefined}]),
+    ?assertEqual(<<"-1">>, config_value(<<"offsets.retention.minutes">>, Configs)),
     ok.
 
 %% K-05: an idempotent producer's retry must not duplicate. The batch header
@@ -1528,8 +1638,13 @@ wait_for_group_join(Pid, Tenant, Group, Member, Deadline) ->
     {messages, Messages} = process_info(Pid, messages),
     Now = erlang:monotonic_time(millisecond),
     case lists:any(
-           fun({'$gen_call', _, {join, {T, G}, M, _, _, _, _, _, _}}) ->
-                   T =:= Tenant andalso G =:= Group andalso M =:= Member;
+           fun({'$gen_call', _, Msg}) ->
+                   %% The join tuple grew a `client_info' field in K-11, so
+                   %% match on position rather than on the exact arity.
+                   is_tuple(Msg) andalso tuple_size(Msg) > 3 andalso
+                       element(1, Msg) =:= join andalso
+                       element(2, Msg) =:= {Tenant, Group} andalso
+                       element(3, Msg) =:= Member;
               (_) -> false
            end, Messages) of
         true -> ok;
@@ -1871,6 +1986,109 @@ parse_delete_records_partition(Bin) ->
     {Low, R2} = kafka_codec:get_int64(R1),
     {Error, R3} = kafka_codec:get_int16(R2),
     {{Partition, Low, Error}, R3}.
+
+%%%_* Admin: ListGroups / DescribeGroups / DescribeConfigs (K-11 inc 1) ---
+
+%% ListGroups v2 has no request fields.
+list_groups(C) ->
+    Resp = request(C, 16, 2, <<>>),
+    {Error, Groups} = parse_list_groups(Resp),
+    {Error, Groups}.
+
+parse_list_groups(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    {Error, R2} = kafka_codec:get_int16(R1),
+    {Entries, _R3} = kafka_codec:get_array(fun parse_listed_group/1, R2),
+    {Error, Entries}.
+
+parse_listed_group(Bin) ->
+    {Id, R1} = kafka_codec:get_string(Bin),
+    {ProtocolType, R2} = kafka_codec:get_string(R1),
+    {{Id, ProtocolType}, R2}.
+
+describe_groups(C, Names) ->
+    Resp = request(C, 15, 4, describe_groups_body(Names, false)),
+    {Groups, _Rest} = parse_describe_groups(Resp),
+    Groups.
+
+describe_groups_body(Names, IncludeAuthOps) ->
+    iolist_to_binary([kafka_codec:array(fun kafka_codec:string/1, Names),
+                      kafka_codec:bool(IncludeAuthOps)]).
+
+parse_describe_groups(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    kafka_codec:get_array(fun parse_described_group/1, R1).
+
+parse_described_group(Bin) ->
+    {Error, R1} = kafka_codec:get_int16(Bin),
+    {Id, R2} = kafka_codec:get_string(R1),
+    {State, R3} = kafka_codec:get_string(R2),
+    {ProtocolType, R4} = kafka_codec:get_string(R3),
+    {Protocol, R5} = kafka_codec:get_string(R4),
+    {Members, R6} = kafka_codec:get_array(fun parse_described_member/1, R5),
+    {_AuthorizedOps, R7} = kafka_codec:get_int32(R6),
+    {#{error => Error, group_id => Id, state => State,
+       protocol_type => ProtocolType, protocol => Protocol,
+       members => Members}, R7}.
+
+parse_described_member(Bin) ->
+    {Id, R1} = kafka_codec:get_string(Bin),
+    {InstanceId, R2} = kafka_codec:get_nullable_string(R1),
+    {ClientId, R3} = kafka_codec:get_string(R2),
+    {ClientHost, R4} = kafka_codec:get_string(R3),
+    {Metadata, R5} = kafka_codec:get_bytes(R4),
+    {Assignment, R6} = kafka_codec:get_bytes(R5),
+    {#{member_id => Id, instance_id => InstanceId, client_id => ClientId,
+       client_host => ClientHost, metadata => Metadata,
+       assignment => Assignment}, R6}.
+
+%% Resources are `{Type, Name, Keys}' where Keys is `undefined' (all) or a list.
+describe_configs(C, Resources) ->
+    Body = iolist_to_binary(
+             [kafka_codec:array(
+                fun({Type, Name, Keys}) ->
+                        iolist_to_binary(
+                          [kafka_codec:int8(Type),
+                           kafka_codec:string(Name),
+                           kafka_codec:nullable_array(
+                             fun kafka_codec:string/1, Keys)])
+                end, Resources)]),
+    Resp = request(C, 32, 1, Body),
+    {Results, _Rest} = parse_describe_configs(Resp),
+    Results.
+
+parse_describe_configs(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    kafka_codec:get_array(fun parse_configs_result/1, R1).
+
+parse_configs_result(Bin) ->
+    {Error, R1} = kafka_codec:get_int16(Bin),
+    {_ErrorMessage, R2} = kafka_codec:get_nullable_string(R1),
+    {Type, R3} = kafka_codec:get_int8(R2),
+    {Name, R4} = kafka_codec:get_string(R3),
+    {Configs, R5} = kafka_codec:get_array(fun parse_config_entry/1, R4),
+    {#{error => Error, resource_type => Type, resource_name => Name,
+       configs => Configs}, R5}.
+
+parse_config_entry(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Value, R2} = kafka_codec:get_nullable_string(R1),
+    {ReadOnly, R3} = kafka_codec:get_bool(R2),
+    {Source, R4} = kafka_codec:get_int8(R3),
+    {IsSensitive, R5} = kafka_codec:get_bool(R4),
+    {_Synonyms, R6} = kafka_codec:get_array(fun parse_config_synonym/1, R5),
+    {{Name, Value, ReadOnly, Source, IsSensitive}, R6}.
+
+parse_config_synonym(Bin) ->
+    {Name, R1} = kafka_codec:get_string(Bin),
+    {Value, R2} = kafka_codec:get_nullable_string(R1),
+    {{Name, Value}, R2}.
+
+config_value(Name, Configs) ->
+    case [V || {N, V, _, _, _} <- Configs, N =:= Name] of
+        [Value] -> Value;
+        [] -> missing
+    end.
 
 join_group(C, Group, MemberId, Protocols) ->
     Resp = request(C, 11, 5, join_group_body(Group, MemberId, Protocols)),
