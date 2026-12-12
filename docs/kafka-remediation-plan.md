@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 进行中**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）。K-12 起为剩余项。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。K-13 起为剩余项。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -188,11 +188,9 @@
 - **增量 1 的诚实边界**：ListGroups 广播 v2（最后一个非 flexible 版本），**线上没有组状态字段**（v4 才有且已 flexible），状态须由 DescribeGroups 取；DescribeGroups 只有 `Empty`/`Stable` 两态、`authorized_operations=-1`；DescribeConfigs 全是静态 broker 配置（`config_source=4`），Broker(4)/BrokerLogger(8) 回 42；组类资源用组自己的 destination 命名空间做 ACL（`kafka/#` 主题授权不连带变成组授权），拒绝回 30。
 - **增量 2 的诚实边界**：写类全部 v0，线上字段以 Apache Kafka 3.7 message JSON 为准修正（CreateTopics v0 无 `validate_only`/`throttle`/`topic_id`；DeleteTopics v0 无 `throttle`；AlterConfigs v0 无逐配置 `op`、应答无 configs；DeleteGroups v0 有 `throttle`；CreatePartitions v0 应答含 `error_message`）。CreateTopics 是目录注册不是存储分配；DeleteTopics 幂等且不删物理数据；CreatePartitions 只扩视图不增物理分区；每 topic 保留覆盖只在全局 `retention_ms > 0` 时生效。
 
-### `[ ]` K-12　静态成员（`group_instance_id` 作身份）
+### `[x]` K-12　静态成员（`group_instance_id` 作身份）
 - **文档判据**：KIP-394 静态成员；`pegasus` §7.2 的成员模型。
-- **现状**：`kafka_group.erl:270` 只在成员元数据里透传 `instance_id`，**不参与身份/去重**，重启后拿不到原分配。
-- **目标**：`group_instance_id` 非空时作为成员稳定身份，短暂离线不触发再平衡、重连沿用原 member。
-- **工作量**：M。
+- **现状（已修复）**：`group_instance.id` 非空时作为成员稳定身份（KIP-394）。`kafka_group` 新增静态重加入快路径：一个实例已被某成员持有时，重加入走快路径刷新该成员、沿用原 generation 与分配，不触发再平衡；**同实例换了新 member.id**（客户端重启、不持久化 coordinator 给的 id）时**就地接管**实例、把分配与 leader 一并迁移到新 id。实例归属冲突时**fencing 旧 id 并回 `FENCED_INSTANCE_ID(73)`**（parked JoinGroup 直接回、parked SyncGroup 经连接异步回）。**静态成员豁免 session 超时扫**（文档化权衡：死静态成员钉住其分配，直到被新 join 或显式 leave 移除）；**连接关闭不删除静态成员**（`close_member` 走 transient 路径跳过静态成员），**显式 LeaveGroup 仍删除**（permanent 路径）。JoinGroup v5 已带 `group.instance.id` 且 `?SUPPORTED` 已广播 JoinGroup 5，故为 wire 兼容、无版本变更。
 
 ### `[ ]` K-13　`isolation.level` / `read_committed`
 - **文档判据**：`kafka_design.md` §2.3.1；`pegasus` §7.4.3。
