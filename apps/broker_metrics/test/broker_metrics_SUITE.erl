@@ -29,7 +29,8 @@ all() ->
      no_high_cardinality_keys,
      report_line_is_single,
      session_replication_keys_registered,
-     session_takeover_keys_registered].
+     session_takeover_keys_registered,
+     kafka_consumer_lag_key_registered].
 
 -define(KEYS,
         [connections_current, connections_peak, auth_failures,
@@ -66,7 +67,9 @@ all() ->
          %% Plan 2 (spec 2026-11-22-session-state-replication-plan2-design §10):
          %% 接管侧四键，一结果一键（ADR-016 禁标签）。
          cluster_session_takeover_ok, cluster_session_takeover_stale_epoch,
-         cluster_session_takeover_no_replica, cluster_session_takeover_not_found]).
+         cluster_session_takeover_no_replica, cluster_session_takeover_not_found,
+         %% K-14: Kafka consumer lag (single scalar gauge, ADR-016 closed set).
+         kafka_consumer_lag_max]).
 
 init_per_suite(Config) ->
     %% No report loop during the suite: the single-line test starts its own.
@@ -140,6 +143,14 @@ session_takeover_keys_registered(_Config) ->
       end,
       [cluster_session_takeover_ok, cluster_session_takeover_stale_epoch,
        cluster_session_takeover_no_replica, cluster_session_takeover_not_found]).
+
+%% K-14: the Kafka consumer-lag gauge is a registered scalar gauge. The
+%% per-group detail is a Kafka-side query, not a label (ADR-016 §16.2).
+kafka_consumer_lag_key_registered(_Config) ->
+    ok = broker_metrics:init(),
+    ?assert(lists:member(kafka_consumer_lag_max, broker_metrics:keys())),
+    ?assertEqual(gauge, maps:get(kafka_consumer_lag_max,
+                                 broker_metrics:key_types())).
 
 %%%_* Write path -----------------------------------------------------------
 

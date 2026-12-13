@@ -81,6 +81,9 @@ all() ->
      %% K-13: isolation.level controls the stability fields of a Fetch answer.
      fetch_isolation_level_controls_stability_fields,
      fetch_read_committed_on_empty_log_reports_stable_zero,
+     %% K-14: consumer lag (per-group query + node-wide gauge).
+     consumer_lag_tracks_committed_vs_high_watermark,
+     consumer_lag_gauge_reports_the_worst_group,
      find_coordinator_points_here,
      consumer_group_join_sync_heartbeat,
      concurrent_member_syncs_keep_response_correlations,
@@ -174,6 +177,9 @@ init_per_testcase(Case, Config) ->
     %% case does not inherit whatever `kafka_retention_SUITE' set earlier on the
     %% shared CT node.
     ok = application:set_env(broker_proto_kafka, retention_ms, 0),
+    %% K-14: the lag reporter ticks quickly in this suite so the gauge test does
+    %% not wait the production 5 s.
+    ok = application:set_env(broker_proto_kafka, lag_report_interval_ms, 100),
     {ok, _} = application:ensure_all_started(broker_storage),
     ok = create_partitions(),
     {ok, _} = application:ensure_all_started(broker_proto_kafka),
@@ -961,6 +967,58 @@ fetch_read_committed_on_empty_log_reports_stable_zero(Config) ->
     #{high := 0, lso := 0, aborted := [], records := []} =
         fetch_isolation(C, <<"ct.isolation.empty">>, 0, 0, 1),
     ok.
+
+%% K-14: `kafka_group:lag/3' reports `high watermark - committed offset' per
+%% committed `{Topic, Partition}', and is scoped by tenant like every other
+%% group query.
+consumer_lag_tracks_committed_vs_high_watermark(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.lag">>,
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"a">>),
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"b">>),
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"c">>),
+    Group = <<"ct-lag-group">>,
+    Tenant = <<"t0">>,
+    ok = kafka_group:commit(Tenant, Group, -1, <<>>,
+                            [{Topic, 0, 1, <<>>}]),
+    ?assertMatch([#{topic := Topic, partition := 0, committed := 1,
+                    high := 3, lag := 2}],
+                 kafka_group:lag(Tenant, Group, [{Topic, [0]}])),
+    %% `all' returns the same single committed entry.
+    ?assertMatch([#{partition := 0, committed := 1, high := 3, lag := 2}],
+                 kafka_group:lag(Tenant, Group, all)),
+    %% A different tenant does not see this group's commit.
+    ?assertEqual([], kafka_group:lag(<<"t2">>, Group, all)),
+    ok.
+
+%% K-14: the node-wide `kafka_consumer_lag_max' gauge follows the worst lag
+%% across every committed partition. The reporter ticks every 100 ms here.
+consumer_lag_gauge_reports_the_worst_group(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.lag.gauge">>,
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"a">>),
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"b">>),
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"c">>),
+    Tenant = <<"t0">>,
+    %% Two groups at different lags; the gauge must report the worst (3).
+    ok = kafka_group:commit(Tenant, <<"ct-lag-a">>, -1, <<>>,
+                            [{Topic, 0, 0, <<>>}]),
+    ok = kafka_group:commit(Tenant, <<"ct-lag-b">>, -1, <<>>,
+                            [{Topic, 0, 2, <<>>}]),
+    wait_for_lag_gauge(3, 100),
+    ok.
+
+wait_for_lag_gauge(Expected, Tries) ->
+    Got = maps:get(kafka_consumer_lag_max, broker_metrics:snapshot(), undefined),
+    case Got of
+        Expected ->
+            ok;
+        _ when Tries =< 0 ->
+            ct:fail({lag_gauge, expected, Expected, got, Got});
+        _ ->
+            timer:sleep(50),
+            wait_for_lag_gauge(Expected, Tries - 1)
+    end.
 
 %% Like fetch/4 but with an explicit max_wait and min_bytes.
 fetch(C, Topic, Partition, Offset, MaxWait, MinBytes) ->

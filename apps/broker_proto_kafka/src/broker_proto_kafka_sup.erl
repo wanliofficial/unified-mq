@@ -44,7 +44,17 @@ init([]) ->
                shutdown => 5000,
                type => worker,
                modules => [kafka_topics]},
-    Children = [Group, Index, Retention, Topics |
+    %% K-14: consumer-lag reporter. It reads committed offsets from
+    %% `kafka_group' and high watermarks from `kafka_topic_index' (both started
+    %% above), then refreshes the scalar `kafka_consumer_lag_max' gauge. It only
+    %% observes: it never changes offsets, retention or delivery.
+    Lag = #{id => kafka_lag,
+            start => {kafka_lag, start_link, []},
+            restart => permanent,
+            shutdown => 5000,
+            type => worker,
+            modules => [kafka_lag]},
+    Children = [Group, Index, Retention, Topics, Lag |
                 [listener_spec(S) || S <- listeners()]],
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10}, Children}}.
 

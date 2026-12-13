@@ -484,4 +484,9 @@ key_specs() ->
      {cluster_session_takeover_ok, counter},
      {cluster_session_takeover_stale_epoch, counter},
      {cluster_session_takeover_no_replica, counter},
-     {cluster_session_takeover_not_found, counter}].
+     {cluster_session_takeover_not_found, counter},
+     %% K-14: Kafka consumer lag, one scalar gauge for the whole node (the worst
+     %% lag across every {Tenant, Group, Topic, Partition}). ADR-016 §16.2
+     %% forbids the per-group labelled metric the remediation plan first named;
+     %% the per-group detail lives in `kafka_group:lag/3', not in a label.
+     {kafka_consumer_lag_max, gauge}].

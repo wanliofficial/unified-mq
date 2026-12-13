@@ -30,7 +30,7 @@
 
 -export([start_link/0,
          join/9, sync/5, heartbeat/4, leave/3, close_member/3,
-         commit/5, fetch_offsets/3,
+         commit/5, fetch_offsets/3, lag/3, all_committed/0,
          list_groups/1, describe_groups/2, delete_group/2]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
@@ -98,6 +98,28 @@ commit(Tenant, Group, Generation, MemberId, Offsets) ->
 
 fetch_offsets(Tenant, Group, Topics) ->
     gen_server:call(?MODULE, {fetch_offsets, {Tenant, Group}, Topics}).
+
+%% @doc Consumer lag for one group, per committed `{Topic, Partition}' (K-14):
+%% `[#{topic, partition, committed, high, lag}]', where `lag = high - committed'
+%% (clamped at 0) and `high'/`lag' are `undefined' when the log's high watermark
+%% cannot be resolved (index warming or down). `Topics' is `all' or the same
+%% `[{Topic, [Partition]}]' shape `fetch_offsets/3' takes.
+%%
+%% The coordinator owns the committed offsets but not the log, so the high
+%% watermark (and the periodic node-wide gauge) is computed by `kafka_lag'. This
+%% keeps `kafka_group' a pure coordinator: the index calls happen in the caller,
+%% never inside the coordinator's message loop.
+-spec lag(Tenant :: binary(), Group :: binary(),
+          all | [{binary(), [integer()]}]) -> [map()].
+lag(Tenant, Group, Topics) ->
+    kafka_lag:lag(Tenant, Group, Topics).
+
+%% @doc Every committed offset on this node,
+%% `[{Tenant, Group, Topic, Partition, Offset}]'. Tenant-agnostic by
+%% construction: it backs the node-wide `kafka_consumer_lag_max' gauge.
+-spec all_committed() -> [{binary(), binary(), binary(), integer(), integer()}].
+all_committed() ->
+    gen_server:call(?MODULE, all_committed).
 
 %% @doc Every group of this tenant, as `#{id, protocol_type, protocol, state,
 %% members}' (K-11 ListGroups/DescribeGroups). Scoped by tenant for the same
@@ -232,6 +254,11 @@ handle_call({fetch_offsets, Group, Topics}, _From, State) ->
                   end, Topics)
         end,
     {reply, Reply, State};
+handle_call(all_committed, _From, State) ->
+    Entries = [{Tenant, Group, T, P, O}
+               || {{{Tenant, Group}, T, P}, {O, _M}}
+                      <- maps:to_list(maps:get(offsets, State))],
+    {reply, Entries, State};
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
 
