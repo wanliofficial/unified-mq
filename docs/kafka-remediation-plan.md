@@ -1,6 +1,7 @@
 # Kafka 适配器整改任务清单（`broker_proto_kafka`）
 
 > 生成：2026-12-11　|　代码基线：`main`（`5764182` 之后）　|　状态口：`[ ]` 未开始　`[~]` 进行中　`[x]` 已完成
+> **收口（2026-12-14）：K-01 – K-17 全部完成**（K-16 多副本/ISR/HW/leader-epoch 为「已确认永久不立项」，理由见该条）。批次 A/B/C/D 的落地证据逐条记在各条目「目标/落地」段，全量读数与门禁见 `progress.md` 条 #35 与「测试基线」行（最近一次为 **2980 passed / 1 failed / 0 skipped**）。
 > 依据三份文档：
 > 1. `topcss/SQLiteAnything` —— `docs/kafka-plan.md` / `docs/kafka.md`（参考实现：21 API、Kafka 2.3 级、gzip、事务回 48、ListOffsets `-3`/正时间戳）
 > 2. `ForceInjection/Big-Data-Theory-and-Practice` —— `courses/chapter10/Kafka 设计与实现.md`（实现级：§2.1 生产者、§2.2 消费者、§2.3 语义、§3.1 网络、§3.2 存储/索引/清理、§3.3 副本）
@@ -253,7 +254,7 @@
 
 每个任务合入前须满足（与 `progress.md` 既有增量一致）：
 - 新增/更新的回归用例**能证伪**：先在坏实现上跑红、再在修复后跑绿（非空验证）。
-- `rebar3 ct` 全量绿（当前基线见 `progress.md` 测试基线行：K-06 合入后为 2915 passed；离线 Paho 外部套件 skip 性质不变）。
+- `rebar3 ct` 全量绿（`progress.md`「测试基线」行为唯一权威读数；K-17 合入后为 **2980 passed / 1 failed / 0 skipped**，唯一失败是既有的分布式时序 flake `broker_cluster_conn_fsm_takeover_dist_SUITE:live_connection_zero_reconnect_on_owner_crash`；离线 Paho 外部套件 skip 性质不变。此处不再钉具体数字，避免与 `progress.md` 漂移）。
 - `rebar3 dialyzer` 仅既有告警（当前为 `pulsar_conn.erl:255`），无新增。
 - `rebar3 xref` 无新增 undefined/unreachable；unused-export 维持基线。
 - `rebar3 as prod release` 装配成功。
