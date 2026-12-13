@@ -50,7 +50,10 @@
          static_member_survives_session_timeout/1,
          fenced_static_member_parked_sync_gets_73/1,
          static_member_close_keeps_it_but_leave_removes_it/1,
-         static_member_leave_still_triggers_a_rebalance/1]).
+         static_member_leave_still_triggers_a_rebalance/1,
+         groups_spread_across_shards/1,
+         suspending_one_shard_stalls_only_its_groups/1,
+         list_and_describe_fan_out_across_shards/1]).
 
 -define(GROUP, <<"g1">>).
 -define(TENANT, <<"t1">>).
@@ -79,7 +82,10 @@ all() ->
      static_member_survives_session_timeout,
      fenced_static_member_parked_sync_gets_73,
      static_member_close_keeps_it_but_leave_removes_it,
-     static_member_leave_still_triggers_a_rebalance].
+     static_member_leave_still_triggers_a_rebalance,
+     groups_spread_across_shards,
+     suspending_one_shard_stalls_only_its_groups,
+     list_and_describe_fan_out_across_shards].
 
 init_per_testcase(_Case, Config) ->
     %% This suite starts the coordinator directly, without `broker_storage',
@@ -87,6 +93,14 @@ init_per_testcase(_Case, Config) ->
     %% covered by `kafka_conn_SUITE').
     _ = application:load(broker_proto_kafka),
     ok = application:set_env(broker_proto_kafka, offset_persistence, false),
+    %% K-17 test hook: `KAFKA_GROUP_SHARDS=1' reproduces the pre-sharding
+    %% (single-process, fully serial) behaviour so the shard tests below can be
+    %% run red. Unset, the coordinator uses its default shard count.
+    _ = case os:getenv("KAFKA_GROUP_SHARDS") of
+            false -> ok;
+            V -> application:set_env(broker_proto_kafka, group_shards,
+                                     list_to_integer(V))
+        end,
     {ok, Pid} = kafka_group:start_link(),
     unlink(Pid),
     [{group_pid, Pid} | Config].
@@ -470,7 +484,7 @@ no_common_assignor_is_inconsistent_group_protocol(_Config) ->
     ?assertEqual(<<"range">>, maps:get(protocol, J1)),
     ?assertEqual({error, 23}, wait_msg(m1_again, 2000)),
     ?assertEqual({error, 23}, wait_msg(m2, 2000)),
-    Groups = maps:get(groups, sys:get_state(kafka_group)),
+    Groups = group_state(?TENANT, ?GROUP),
     ?assertEqual(undefined,
                  maps:get(protocol, maps:get({?TENANT, ?GROUP}, Groups))),
     M1 ! stop,
@@ -598,8 +612,7 @@ fenced_static_member_parked_sync_gets_73(_Config) ->
     end),
     ?assert(is_pid(Waiter)),
     ok = wait_for(fun() ->
-        Grp = maps:get({?TENANT, ?GROUP},
-                       maps:get(groups, sys:get_state(kafka_group)), #{}),
+        Grp = maps:get({?TENANT, ?GROUP}, group_state(?TENANT, ?GROUP), #{}),
         maps:is_key(<<"m1">>, maps:get(sync_waiters, Grp, #{}))
     end, 2000),
     {ok, J2} = join_static(?GROUP, <<"m1b">>, <<"inst-1">>),
@@ -621,8 +634,7 @@ static_member_close_keeps_it_but_leave_removes_it(_Config) ->
     ?assertEqual([<<"m1">>],
                  [maps:get(id, M) || M <- maps:get(members, Alive)]),
     %% No rebalance opened: same generation, not rebalancing.
-    Grp = maps:get({?TENANT, ?GROUP},
-                   maps:get(groups, sys:get_state(kafka_group))),
+    Grp = maps:get({?TENANT, ?GROUP}, group_state(?TENANT, ?GROUP)),
     ?assertEqual(Gen, maps:get(generation, Grp)),
     ?assertEqual(false, maps:get(rebalancing, Grp)),
     %% An explicit leave does remove it (last member -> group dropped).
@@ -656,6 +668,15 @@ static_member_leave_still_triggers_a_rebalance(_Config) ->
     M2 ! stop.
 
 %%%_* Helpers ---------------------------------------------------------------
+
+%% K-17: the coordinator is a facade over N shards, so a group's internal state
+%% lives in the shard that owns it, not in the facade. Return that shard's
+%% `groups' map (the same shape the pre-K-17 single process kept).
+group_state(Tenant, Group) ->
+    Index = kafka_group:shard_index(Tenant, Group),
+    Shard = lists:nth(Index + 1, kafka_group:shards()),
+    #{groups := Groups} = sys:get_state(Shard),
+    Groups.
 
 %% Join a member and return its reply. For a single-member group the first
 %% join completes immediately. For a multi-member group the caller must
@@ -730,3 +751,109 @@ wait_for(Fun, TimeoutMs, Started) ->
                 false -> timer:sleep(100), wait_for(Fun, TimeoutMs, Started)
             end
     end.
+
+%%%_* K-17 sharding -------------------------------------------------------
+
+%% With more than one shard, joining groups must spread them across the shards
+%% by `erlang:phash2({Tenant, Group}, N)', and each shard must hold exactly the
+%% groups it owns -- no group duplicated onto a second shard, none missing.
+%% Run with `KAFKA_GROUP_SHARDS=1' this fails (everything is on one shard), which
+%% is the pre-K-17 behaviour the sharding replaces.
+groups_spread_across_shards(_Config) ->
+    Shards = kafka_group:shards(),
+    ?assert(length(Shards) >= 2),
+    Names = names_covering_all_shards(length(Shards)),
+    [{ok, _} = join_as(G, <<"m1">>, [{<<"roundrobin">>, <<>>}]) || G <- Names],
+    lists:foreach(
+      fun({Index, Shard}) ->
+              Owned = lists:sort([{?TENANT, G} || G <- Names,
+                                                   kafka_group:shard_index(?TENANT, G)
+                                                       =:= Index]),
+              #{groups := Groups} = sys:get_state(Shard),
+              ?assertEqual(Owned, lists:sort(maps:keys(Groups)))
+      end, lists:zip(lists:seq(0, length(Shards) - 1), Shards)),
+    [ok = kafka_group:leave(?TENANT, G, <<"m1">>) || G <- Names],
+    ok.
+
+%% The point of sharding: a group stalled on one shard must not stall a group on
+%% another. Suspend shard A (so a forwarded operation to it is never processed),
+%% then show that group B -- on a different shard -- still joins and commits,
+%% while group A's join stays parked; resuming A lets it complete. With a single
+%% shard there is nowhere for B to run, so B would stall too.
+suspending_one_shard_stalls_only_its_groups(_Config) ->
+    Shards = kafka_group:shards(),
+    ?assert(length(Shards) >= 2),
+    {A, B} = two_groups_different_shards(),
+    IndexA = kafka_group:shard_index(?TENANT, A),
+    IndexB = kafka_group:shard_index(?TENANT, B),
+    ?assertNotEqual(IndexA, IndexB),
+    ShardA = lists:nth(IndexA + 1, Shards),
+    Self = self(),
+    %% Suspend A first so the A join is queued (a cast) and never processed.
+    ok = sys:suspend(ShardA),
+    _Waiter = spawn(fun() ->
+        R = kafka_group:join(?TENANT, A, <<"m1">>, undefined, <<"consumer">>,
+                             [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
+        Self ! {a_join, R}
+    end),
+    %% Give the forward time to reach shard A's (suspended) mailbox.
+    timer:sleep(100),
+    %% Group B lives on a live shard: join + commit succeed while A is stalled.
+    {ok, _} = kafka_group:join(?TENANT, B, <<"m1">>, undefined, <<"consumer">>,
+                               [{<<"roundrobin">>, <<>>}], 10000, 5000, #{}),
+    ok = kafka_group:commit(?TENANT, B, -1, <<>>, [{<<"topic">>, 0, 1, <<>>}]),
+    ?assertEqual(false, has_msg(a_join)),
+    %% Resume: A's parked join now completes.
+    ok = sys:resume(ShardA),
+    {ok, _} = wait_msg(a_join, 2000),
+    ok.
+
+%% ListGroups/DescribeGroups fan out to every shard. Groups (live and
+%% offset-only) spread across shards must all be visible, and each DescribeGroups
+%% name must be answered by the shard that owns it -- keeping the requested
+%% order.
+list_and_describe_fan_out_across_shards(_Config) ->
+    Names = names_covering_all_shards(length(kafka_group:shards())),
+    %% Join each group, commit one offset as "no member", then leave so the group
+    %% has committed offsets but no live members (an offset-only, Empty group).
+    [begin
+         {ok, _} = join_as(G, <<"m1">>, [{<<"roundrobin">>, <<>>}]),
+         ok = kafka_group:commit(?TENANT, G, -1, <<>>, [{<<"topic">>, 0, 1, <<>>}]),
+         ok = kafka_group:leave(?TENANT, G, <<"m1">>)
+     end || G <- Names],
+    Listed = [maps:get(id, G) || G <- kafka_group:list_groups(?TENANT)],
+    ?assertEqual(lists:sort(Names),
+                 lists:sort([G || G <- Listed, lists:member(G, Names)])),
+    Described = kafka_group:describe_groups(?TENANT, Names),
+    ?assertEqual(length(Names), length(Described)),
+    ?assert(lists:all(fun({ok, #{state := <<"Empty">>}}) -> true;
+                         (_) -> false
+                      end, Described)),
+    ok.
+
+%% Group names that collectively hit every shard index (one per distinct shard).
+names_covering_all_shards(ShardCount) ->
+    cover_shards(1, ShardCount, #{}, []).
+
+cover_shards(_I, ShardCount, Seen, Acc) when map_size(Seen) >= ShardCount ->
+    Acc;
+cover_shards(I, ShardCount, Seen, Acc) ->
+    Name = <<"spread-", (integer_to_binary(I))/binary>>,
+    Index = kafka_group:shard_index(?TENANT, Name),
+    cover_shards(I + 1, ShardCount, Seen#{Index => true}, [Name | Acc]).
+
+%% Two group names owned by different shards. Callers assert there are >= 2
+%% shards first, so this always terminates.
+two_groups_different_shards() ->
+    two_groups_different_shards(1).
+
+two_groups_different_shards(N) ->
+    A = <<"shardtest-a-", (integer_to_binary(N))/binary>>,
+    B = <<"shardtest-b-", (integer_to_binary(N))/binary>>,
+    case kafka_group:shard_index(?TENANT, A) =/= kafka_group:shard_index(?TENANT, B) of
+        true -> {A, B};
+        false -> two_groups_different_shards(N + 1)
+    end.
+
+has_msg(Tag) ->
+    receive {Tag, _} -> true after 0 -> false end.

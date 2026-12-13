@@ -1941,10 +1941,20 @@ wait_for_group_join(Pid, Tenant, Group, Member, Deadline) ->
 wait_group_state(Tenant, Group, Field, Member) ->
     wait_group_state(Tenant, Group, Field, Member, 1000).
 
+%% K-17: a group's internal state (waiters, members, generation) lives in the
+%% shard that owns `{Tenant, Group}', not in the facade/router. The facade is
+%% never suspended while these tests poll for state, so a shard lookup here is
+%% safe.
+shard_groups(Tenant, Group) ->
+    Shards = kafka_group:shards(),
+    Index = erlang:phash2({Tenant, Group}, length(Shards)),
+    #{groups := Groups} = sys:get_state(lists:nth(Index + 1, Shards)),
+    Groups.
+
 wait_group_state(_Tenant, _Group, Field, Member, 0) ->
     exit({group_state_timeout, Field, Member});
 wait_group_state(Tenant, Group, Field, Member, Left) ->
-    Groups = maps:get(groups, sys:get_state(kafka_group)),
+    Groups = shard_groups(Tenant, Group),
     case maps:find({Tenant, Group}, Groups) of
         {ok, Grp} ->
             case maps:is_key(Member, maps:get(Field, Grp)) of
