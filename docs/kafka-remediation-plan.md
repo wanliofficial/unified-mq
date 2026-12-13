@@ -28,7 +28,7 @@
 | K-11 | Admin API（建/删主题、分区、删记录、配置、组内省） | 不全 | M–L | K-08/K-10 | D |
 | K-12 | 静态成员（`group_instance_id` 作身份） | 不全 | M | — | D |
 | K-13 | `isolation.level` / `read_committed` | 已落地 | M | K-02/K-05 | D |
-| K-14 | 消费 Lag / ISR / under-replicated 指标 | 不全 | M | — | D |
+| K-14 | 消费 Lag / ISR / under-replicated 指标 | 已落地 | M | — | D |
 | K-15 | 增量 Fetch 会话（`session_id`） | 不全 | M | K-07 | D |
 | K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项（已确认） |
 | K-17 | `kafka_group` 单进程串行 → 分片/多协调者 | 不全 | M | — | D |
@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。**K-14 已落地**（消费 lag：`kafka_group:lag/3` 按 `{Topic, Partition}` 出明细，`kafka_consumer_lag_max` 标量 gauge 报全节点最坏值；ISR/under-replicated 因单副本永久不适用，见 `docs/design/k14-kafka-consumer-lag.md`）。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -198,10 +198,13 @@
 - **依赖**：K-02 + K-05（无事务/幂等则 `read_committed` 无意义）。
 - **目标/落地（2026-12-13）**：线级 `isolation_level` 解析并按级别填稳定字段（设计 [`docs/design/k13-kafka-isolation-level.md`](design/k13-kafka-isolation-level.md)）。`read_uncommitted(0)`：LSO=`-1`、aborted=`null`（Kafka 对该级不作稳定承诺）；`read_committed(1)`：LSO=high watermark、aborted=`[]`（每笔已收记录即已提交，故可安全声明到水位、无中止事务）；错误应答仍用 `INVALID_LAST_STABLE_OFFSET(-1)`。两级别返回的记录逐条相同——隔离级别只改「承诺」不改「数据」。`ListOffsets v2+` 的 `isolation_level` 因无事务、LATEST=HW=LSO 语义等价，不改。
 
-### `[ ]` K-14　消费 Lag / ISR / under-replicated 指标
+### `[x]` K-14　消费 Lag / ISR / under-replicated 指标
 - **文档判据**：`pegasus` §10（消费滞后、失效分区告警）；`kafka_design.md` §4.3（监控告警）。
-- **现状**：无 `committed offset` 与 HW 的差值、无 ISR/under-replicated（单副本下后者暂无意义，但消费 Lag 可做）。
-- **目标**：`broker_metrics` 暴露每 `{Tenant, Group, Topic, Partition}` 的 lag。
+- **现状（已修复）**：原适配器只在协调器内存里保存提交位移，从不与日志末端相减，运维看不到组积压；ISR/under-replicated 在单副本下本就不适用（K-16）。
+- **目标/落地（2026-12-13）**：拆成两个面（设计 [`docs/design/k14-kafka-consumer-lag.md`](design/k14-kafka-consumer-lag.md)）。
+  - **明细查询**：`kafka_group:lag/3`（`all` 或 `[{Topic, [Partition]}]`）返回 `[#{topic, partition, committed, high, lag}]`，`lag = max(0, HW - committed)`；HW 取 `kafka_topic_index:count/2`，索引 warming 有限重试后报 `undefined` 而非假 0。查询在调用方进程跑，不进协调器消息循环（不放大 K-17 的串行）。
+  - **标量指标**：`kafka_consumer_lag_max`（gauge）是全节点最坏 lag，由 `kafka_lag` 每 `lag_report_interval_ms`（默认 5000）刷新。单键、无标签，符合 [ADR-016 §16.2](../adr/016-observability-minimal-set.md)——计划原文「每 `{Tenant, Group, Topic, Partition}` 进指标」会制造高基数标签，故维度落在查询 API 而非 label。
+  - **ISR / under-replicated 不做**：replication factor 恒为 1（K-16 永久不立项，§4.8 写死），没有副本可落后，恒 0 只会误导告警。
 - **工作量**：M。
 
 ### `[ ]` K-15　增量 Fetch 会话（`session_id`）
