@@ -31,7 +31,7 @@
 | K-14 | 消费 Lag / ISR / under-replicated 指标 | 已落地 | M | — | D |
 | K-15 | 增量 Fetch 会话（`session_id`） | 已落地 | M | K-07 | D |
 | K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项（已确认） |
-| K-17 | `kafka_group` 单进程串行 → 分片/多协调者 | 不全 | M | — | D |
+| K-17 | `kafka_group` 单进程串行 → 分片/多协调者 | 已落地 | M | — | D |
 
 **建议落地批次**：
 - **批次 A（一次迭代即可，均可脱离存储重构）**：K-01、K-02、K-03、K-04、K-09。目标是消除「文档可直接判错」的确定性缺陷。
@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。**K-14 已落地**（消费 lag：`kafka_group:lag/3` 按 `{Topic, Partition}` 出明细，`kafka_consumer_lag_max` 标量 gauge 报全节点最坏值；ISR/under-replicated 因单副本永久不适用，见 `docs/design/k14-kafka-consumer-lag.md`）。**K-15 已落地**（增量 Fetch 会话：每连接一会话 + epoch 协商 + 70/71 错误 + 上限降级，与 K-07 parked fetch 通过复用已 resolve plan 交互，见 `docs/design/k15-kafka-fetch-session.md`）。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。**K-14 已落地**（消费 lag：`kafka_group:lag/3` 按 `{Topic, Partition}` 出明细，`kafka_consumer_lag_max` 标量 gauge 报全节点最坏值；ISR/under-replicated 因单副本永久不适用，见 `docs/design/k14-kafka-consumer-lag.md`）。**K-15 已落地**（增量 Fetch 会话：每连接一会话 + epoch 协商 + 70/71 错误 + 上限降级，与 K-07 parked fetch 通过复用已 resolve plan 交互，见 `docs/design/k15-kafka-fetch-session.md`）。**K-17 已落地**（`kafka_group` 拆成门面 + N 个 `kafka_group_shard`：按 `phash2({Tenant,Group}, N)` 分片，按组操作带调用方 `From` 异步转发、被 park 的 JoinGroup park 在分片上不卡门面；位移日志门面独占打开、只回放一次、切片下发，仅门面 close；分片崩连带门面重启，丢失的只是内存组状态、位移不丢，见 `docs/design/k17-kafka-group-shards.md`）。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -223,10 +223,17 @@
 - **现状**：单 broker、HW=LSO=logStart=逻辑尾，无 ISR/leader 选举/`leader-epoch-checkpoint`。
 - **判定（2026-12-11 已确认）**：**超出本项目单节点定位，永久不立项**。已在 `docs/protocol-compatibility.md` §4.8 写死「replication factor 恒为 1，不支持多副本」。如未来要支持，工作量 XL。
 
-### `[ ]` K-17　`kafka_group` 单进程串行 → 分片
+### `[x]` K-17　`kafka_group` 单进程串行 → 分片
 - **证据**：`kafka_group` 是全局唯一 gen_server，所有租户/组的 Join/Sync/Heartbeat/Commit 串行。
 - **文档判据**：文档的 GroupCoordinator 为「每组一协调者」。
-- **目标**：按 `{Tenant, Group}` 分片到多个协调者进程，降低串行瓶颈。
+- **目标/落地（2026-12-13）**：按 `{Tenant, Group}` 分片到多个协调者进程（设计 [`docs/design/k17-kafka-group-shards.md`](design/k17-kafka-group-shards.md)）。
+  - **门面 + 路由器**：`kafka_group` 保留全部公开 API，内部拆成门面进程（持有位移日志句柄、N 个分片 pid、分片数）与 N 个 `kafka_group_shard` gen_server。每个分片只负责 `erlang:phash2({Tenant, Group}, N)` 落在它名下的键空间——成员、generation、assignment、join/sync waiter、rebalance/sweep 定时器、**以及自己那片已提交位移**。同组操作永远落同一分片，组内顺序/原子性不变；不同组可并行。
+  - **按组操作异步转发**：`gen_server:cast(Shard, {forward, From, Op})` 携带**调用方的 `From`**，门面 `handle_call` 一律 `{noreply, State}` 从不阻塞；分片处理完用 `gen_server:reply(From, Reply)` 直接回原始调用方。被 park 的 JoinGroup 就 park 在分片上，门面照常路由其它组——这是「一个组的再平衡不卡住别的组」的落点。
+  - **派发/查询阻塞扇出**：`list_groups`/`describe_groups`/`all_committed` 由门面向每个分片做阻塞 `gen_server:call` 再合并（罕见的管理读）；`describe_groups` 逐名路由到拥有它的分片、保持请求顺序。
+  - **位移日志独占打开、只回放一次、切片下发**：门面 `open+replay` 一次，按同一 `phash2` 切成 N 片随 `start_link(Index, N, Store, Slice)` 交给分片；append 由单进程 `wal_writer` 串行化，共享安全；**只有门面** `close/1`（分片关会把共享 writer 对所有分片关掉）。boot 成本整体 O(n)，非 O(n)×N。
+  - **崩溃语义**：分片 `start_link` 到门面、门面不 trap exit；分片崩→门面连带退出→supervisor（`permanent`）重启门面→重新回放、重启全部分片。丢的是内存组状态（与 K-17 前单进程崩溃一致），已提交位移不丢。
+  - **配置/内省**：`broker_proto_kafka.group_shards` 默认 4（<1 降级为 1）；`kafka_group:shards/0` 返回按索引排的分片 pid，`shard_index/2` 返回组的归属索引。
+  - **验证（先红后绿，`kafka_group_SUITE` +3 = 24→27）**：`groups_spread_across_shards`（组覆盖所有分片索引、每分片恰好持有路由到它的组键）、`suspending_one_shard_stalls_only_its_groups`（`sys:suspend` 一个分片后该组 join 停摆、另一分片上的组 join+commit 照常，resume 后恢复）、`list_and_describe_fan_out_across_shards`（跨分片 offset-only 组仍可见且 describe 正确）。`KAFKA_GROUP_SHARDS=1` 复刻单进程串行时前两例红在 `length(Shards) >= 2`，默认 4 时 27 例全绿；`kafka_conn_SUITE` 12 个组相关集成用例全绿。
 - **工作量**：M。
 
 ---
