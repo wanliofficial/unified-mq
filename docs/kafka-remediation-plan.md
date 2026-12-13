@@ -27,7 +27,7 @@
 | K-10 | 日志保留删除 + 压缩（retention / compaction） | 不全 | L | K-08 | D |
 | K-11 | Admin API（建/删主题、分区、删记录、配置、组内省） | 不全 | M–L | K-08/K-10 | D |
 | K-12 | 静态成员（`group_instance_id` 作身份） | 不全 | M | — | D |
-| K-13 | `isolation.level` / `read_committed` | 不全 | M | K-02/K-05 | D |
+| K-13 | `isolation.level` / `read_committed` | 已落地 | M | K-02/K-05 | D |
 | K-14 | 消费 Lag / ISR / under-replicated 指标 | 不全 | M | — | D |
 | K-15 | 增量 Fetch 会话（`session_id`） | 不全 | M | K-07 | D |
 | K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项（已确认） |
@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。K-13 起为剩余项。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -192,11 +192,11 @@
 - **文档判据**：KIP-394 静态成员；`pegasus` §7.2 的成员模型。
 - **现状（已修复）**：`group_instance.id` 非空时作为成员稳定身份（KIP-394）。`kafka_group` 新增静态重加入快路径：一个实例已被某成员持有时，重加入走快路径刷新该成员、沿用原 generation 与分配，不触发再平衡；**同实例换了新 member.id**（客户端重启、不持久化 coordinator 给的 id）时**就地接管**实例、把分配与 leader 一并迁移到新 id。实例归属冲突时**fencing 旧 id 并回 `FENCED_INSTANCE_ID(73)`**（parked JoinGroup 直接回、parked SyncGroup 经连接异步回）。**静态成员豁免 session 超时扫**（文档化权衡：死静态成员钉住其分配，直到被新 join 或显式 leave 移除）；**连接关闭不删除静态成员**（`close_member` 走 transient 路径跳过静态成员），**显式 LeaveGroup 仍删除**（permanent 路径）。JoinGroup v5 已带 `group.instance.id` 且 `?SUPPORTED` 已广播 JoinGroup 5，故为 wire 兼容、无版本变更。
 
-### `[ ]` K-13　`isolation.level` / `read_committed`
+### `[x]` K-13　`isolation.level` / `read_committed`
 - **文档判据**：`kafka_design.md` §2.3.1；`pegasus` §7.4.3。
-- **现状**：`handle_fetch:667` 丢弃 `_Isolation`，LSO 恒填 `Total`。
+- **现状（已修复）**：`handle_fetch` 原先丢弃 `_Isolation`、LSO 恒填 `Total`、`aborted_transactions` 恒 `null`。因 K-02 拒绝一切事务、K-05 仅幂等，本适配器从未产生未提交/中止数据，两个级别的数据集本就相同。
 - **依赖**：K-02 + K-05（无事务/幂等则 `read_committed` 无意义）。
-- **工作量**：M。
+- **目标/落地（2026-12-13）**：线级 `isolation_level` 解析并按级别填稳定字段（设计 [`docs/design/k13-kafka-isolation-level.md`](design/k13-kafka-isolation-level.md)）。`read_uncommitted(0)`：LSO=`-1`、aborted=`null`（Kafka 对该级不作稳定承诺）；`read_committed(1)`：LSO=high watermark、aborted=`[]`（每笔已收记录即已提交，故可安全声明到水位、无中止事务）；错误应答仍用 `INVALID_LAST_STABLE_OFFSET(-1)`。两级别返回的记录逐条相同——隔离级别只改「承诺」不改「数据」。`ListOffsets v2+` 的 `isolation_level` 因无事务、LATEST=HW=LSO 语义等价，不改。
 
 ### `[ ]` K-14　消费 Lag / ISR / under-replicated 指标
 - **文档判据**：`pegasus` §10（消费滞后、失效分区告警）；`kafka_design.md` §4.3（监控告警）。
