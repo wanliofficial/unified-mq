@@ -29,7 +29,7 @@
 | K-12 | 静态成员（`group_instance_id` 作身份） | 不全 | M | — | D |
 | K-13 | `isolation.level` / `read_committed` | 已落地 | M | K-02/K-05 | D |
 | K-14 | 消费 Lag / ISR / under-replicated 指标 | 已落地 | M | — | D |
-| K-15 | 增量 Fetch 会话（`session_id`） | 不全 | M | K-07 | D |
+| K-15 | 增量 Fetch 会话（`session_id`） | 已落地 | M | K-07 | D |
 | K-16 | 多副本 / ISR / HW / leader-epoch（超单节点） | 边界 | XL | K-08 | 不立项（已确认） |
 | K-17 | `kafka_group` 单进程串行 → 分片/多协调者 | 不全 | M | — | D |
 
@@ -39,7 +39,7 @@
 - **批次 C（存储重构，大工程，K-10 的前置）**：K-08。
 - **批次 D（按业务需要排期）**：其余 P2。
 
-**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。**K-14 已落地**（消费 lag：`kafka_group:lag/3` 按 `{Topic, Partition}` 出明细，`kafka_consumer_lag_max` 标量 gauge 报全节点最坏值；ISR/under-replicated 因单副本永久不适用，见 `docs/design/k14-kafka-consumer-lag.md`）。四份遗留决策均已有结论（§6）。
+**当前状态（2026-12-13）**：**批次 A 已全部落地**（K-01、K-02、K-03、K-04、K-09）；**批次 B 已全部落地**（K-05 幂等去重、K-06 位移持久化、K-07 Fetch 长轮询）；**批次 C 已全部落地**：K-08 已落地（逻辑 offset 索引），K-10 已落地（保留原语 + 索引基准持久化 + `wal_gc` 钩子 + 保留驱动 + 协议面 `DeleteRecords(21)`/`log_start_offset`/ListOffsets `-2`，`b0bba30`）；**K-11 已全部落地**（增量 1 只读 Admin：`ListGroups(16)`/`DescribeGroups(15)`/`DescribeConfigs(32)`；增量 2 写类 Admin：`CreateTopics(19)`/`DeleteTopics(20)`/`CreatePartitions(37)`/`DeleteGroups(42)`/`AlterConfigs(33)`，全部 v0 + `kafka_topics` 持久化注册表 + 每 topic 保留覆盖）；**K-12 已落地**（静态成员 / KIP-394：`group_instance.id` 作稳定身份，短暂断开不触发再平衡、重连沿用原 member + 分配；`kafka_group` 静态重加入快路径 + 实例归属 fencing + 静态成员豁免 session 超时 + 连接关闭不删除静态成员 + 显式 leave 仍删除）。**K-13 已落地**（`isolation.level` 线级支持：Fetch 应答按级别填 LSO 与 `aborted_transactions`——`read_uncommitted(0)` LSO=-1 + 空 aborted 列表、`read_committed(1)` LSO=HW + 空 aborted 列表；无事务故两级别数据一致，见 `docs/design/k13-kafka-isolation-level.md`）。**K-14 已落地**（消费 lag：`kafka_group:lag/3` 按 `{Topic, Partition}` 出明细，`kafka_consumer_lag_max` 标量 gauge 报全节点最坏值；ISR/under-replicated 因单副本永久不适用，见 `docs/design/k14-kafka-consumer-lag.md`）。**K-15 已落地**（增量 Fetch 会话：每连接一会话 + epoch 协商 + 70/71 错误 + 上限降级，与 K-07 parked fetch 通过复用已 resolve plan 交互，见 `docs/design/k15-kafka-fetch-session.md`）。四份遗留决策均已有结论（§6）。
 
 ---
 
@@ -144,7 +144,7 @@
 - **修复方向**：延迟查询需在消息 append 时被唤醒——可挂接 `broker_subscription` 的投递信号或定期 tick；注意**不能**破坏同连接请求的 FIFO（历史教训见 `docs/todo.md` 2026-12-08 十一更新：异步化 JoinGroup 曾触发 `CorrelationIdMismatchException`）。
 - **验收**：新用例——空分区上 `MaxWait=500ms` 的 Fetch 在收到 Produce 后 ~立即返回，未收到时约 500ms 返回；`MinBytes`=1 行为正确。
 - **工作量/依赖**：M–L / 无。
-- **落地（2026-12-11，批次 B）**：`handle_fetch/5` 先按 `max_wait`/`min_bytes` 判 `Ready`（`min_bytes =< 0`、字节数已够、或有分区错误，均立即应答；`max_wait` 上限 `?FETCH_MAX_WAIT_MS = 30000`）。否则 `park_fetch/5` 挂起：① **不 rearm 套接字读取**（`on_data/2` 返回 `{parked, St}` 且不再 `{active, once}`），因此挂起期间不会派发后续请求，**响应顺序仍是请求顺序**——正是 Java `NetworkClient` 的 `inFlightRequests` 所依赖的 FIFO；代价是一条被挂起的连接在 `max_wait` 内被占用（生产者不 Fetch，消费者一次只取一组分区，可接受）。② 唤醒走**连接级一条** `broker_subscription` 客户端（`<<"kafka-fetch-", Unique>>`，`attach(..., Persist=false)`，每个取到的 destination 一个 filter），收到 `{broker_deliver, ClientId, ...}` 即重判；③ 截止用 `{fetch_timeout, ClientId}` 定时器，唤醒后原 `Deadline` 沿用（虚假唤醒不重置计时）；④ 唤醒时重判：仍不满足 `min_bytes` 则保持挂起（沿用同一 deadline），满足/到期则组装应答，并 `resume_input/1` 续解析套接字里已缓冲的尾部请求。批字节口径用 `take_entries/4` 已选记录的 `value` 大小 + 64 估算。回归用例：`kafka_conn_SUITE:fetch_wakes_when_a_record_arrives`（空日志挂起→另一连接 Produce→~0.17s 内返回该记录，远早于 30s）、`fetch_times_out_at_max_wait_when_min_bytes_unmet`（空日志 `min_bytes`=1MiB、`max_wait`=200ms→~200ms 后回空）、`fetch_min_bytes_gate_returns_immediately_when_met`（日志已有记录且满足 `min_bytes`→不挂起，立即返回）。把 `Ready` 临时改成恒真后前两例分别红在 `High`（0≠1）与 `Elapsed >= 150`（立即返回）。**边界**：无增量 Fetch 会话（`session_id` 恒 0，属 K-15）；`max_wait` 超过 30s 被钳到 30s。
+- **落地（2026-12-11，批次 B）**：`handle_fetch/5` 先按 `max_wait`/`min_bytes` 判 `Ready`（`min_bytes =< 0`、字节数已够、或有分区错误，均立即应答；`max_wait` 上限 `?FETCH_MAX_WAIT_MS = 30000`）。否则 `park_fetch/5` 挂起：① **不 rearm 套接字读取**（`on_data/2` 返回 `{parked, St}` 且不再 `{active, once}`），因此挂起期间不会派发后续请求，**响应顺序仍是请求顺序**——正是 Java `NetworkClient` 的 `inFlightRequests` 所依赖的 FIFO；代价是一条被挂起的连接在 `max_wait` 内被占用（生产者不 Fetch，消费者一次只取一组分区，可接受）。② 唤醒走**连接级一条** `broker_subscription` 客户端（`<<"kafka-fetch-", Unique>>`，`attach(..., Persist=false)`，每个取到的 destination 一个 filter），收到 `{broker_deliver, ClientId, ...}` 即重判；③ 截止用 `{fetch_timeout, ClientId}` 定时器，唤醒后原 `Deadline` 沿用（虚假唤醒不重置计时）；④ 唤醒时重判：仍不满足 `min_bytes` 则保持挂起（沿用同一 deadline），满足/到期则组装应答，并 `resume_input/1` 续解析套接字里已缓冲的尾部请求。批字节口径用 `take_entries/4` 已选记录的 `value` 大小 + 64 估算。回归用例：`kafka_conn_SUITE:fetch_wakes_when_a_record_arrives`（空日志挂起→另一连接 Produce→~0.17s 内返回该记录，远早于 30s）、`fetch_times_out_at_max_wait_when_min_bytes_unmet`（空日志 `min_bytes`=1MiB、`max_wait`=200ms→~200ms 后回空）、`fetch_min_bytes_gate_returns_immediately_when_met`（日志已有记录且满足 `min_bytes`→不挂起，立即返回）。把 `Ready` 临时改成恒真后前两例分别红在 `High`（0≠1）与 `Elapsed >= 150`（立即返回）。**边界**：会话级 K-15 已落地（parked fetch 复用已 resolve 的 plan、不重放增量）；`max_wait` 超过 30s 被钳到 30s。
 
 ### `[x]` K-08　存储索引：Fetch 由 O(n) 全扫改索引定位；offset 稳定化
 - **类型**：不全（文档核心机制缺失），是 K-10/K-11 的前置。
@@ -207,10 +207,15 @@
   - **ISR / under-replicated 不做**：replication factor 恒为 1（K-16 永久不立项，§4.8 写死），没有副本可落后，恒 0 只会误导告警。
 - **工作量**：M。
 
-### `[ ]` K-15　增量 Fetch 会话（`session_id`）
-- **文档判据**：Fetch v11 的会话语义；参考 `kafka.md` 的 Fetch 11。
-- **现状**：`handle_fetch:668` 丢弃 `_SessionId/_SessionEpoch/_Forgotten`，`session_id` 恒 0（sessionless，已声明）。
-- **目标**：按需实现增量会话，减少重复分区元数据；依赖 K-07 的延迟路径。
+### `[x]` K-15　增量 Fetch 会话（`session_id`）
+- **文档判据**：Fetch v11 的会话语义；参考 `kafka.md` 的 Fetch 11；KIP-227。
+- **现状（已修复）**：`handle_fetch` 原先丢弃 `_SessionId/_SessionEpoch/_Forgotten`，`session_id` 恒 0（sessionless，已声明）。
+- **目标/落地（2026-12-13）**：按连接协商增量 Fetch 会话（设计 [`docs/design/k15-kafka-fetch-session.md`](design/k15-kafka-fetch-session.md)）。
+  - **每连接一会话**：`#st.fetch_session` 记 `#{id, epoch, partitions}`；epoch 规则照 KIP-227——`-1`（FINAL）会话less 应答并清会话，`0`（INITIAL）+ id 0 建会话，正 epoch 增量（`topics` 覆盖/新增、`forgotten` 移除），应答始终是全量会话分区。
+  - **会话错误**：`FETCH_SESSION_ID_NOT_FOUND(70)` / `INVALID_FETCH_SESSION_EPOCH(71)`，顶层 error 非 0 时回空 topics、不 park，客户端复位后退回全量请求。
+  - **容量降级**：单会话分区数超 `max_fetch_session_partitions`（默认 10000）时会话less 应答并丢弃会话，绝不回错误分区集合。
+  - **与 K-07 交互**：parked fetch 复用已 resolve 的 `plan`（不含原始请求体），唤醒直接 `continue_fetch/5`，不会重放增量、不会重复消费 epoch。
+  - **验证**：新增 3 例 CT（增量往返 / 70·71·-1 / 上限降级，回滚到 HEAD 全红）；sarama 13 例 + 官方 `kafka-clients` 3.7.1 全套 12 例实跑通过。
 - **工作量**：M。
 
 ### `[x]` K-16　多副本 / ISR / HW / leader-epoch（超单节点）——**已确认永久不立项**
