@@ -73,6 +73,19 @@
 %% most this long.
 -define(FETCH_MAX_WAIT_MS, 30000).
 
+%% K-15 (KIP-227): Fetch session epochs and the two session errors. INITIAL is
+%% the epoch of the request that starts a session; FINAL means "no session"
+%% (and, with a non-zero id, closes it). The broker expects each incremental
+%% request one epoch past the last one it accepted.
+-define(FETCH_INITIAL_EPOCH, 0).
+-define(FETCH_FINAL_EPOCH, -1).
+-define(FETCH_SESSION_ID_NOT_FOUND, 70).
+-define(INVALID_FETCH_SESSION_EPOCH, 71).
+%% One connection's session can add at most this many partitions. Past the cap
+%% the broker answers sessionless (the client then sends full requests), so
+%% memory stays bounded without ever answering a wrong partition set.
+-define(DEFAULT_MAX_FETCH_SESSION_PARTITIONS, 10000).
+
 %% K-10: same bound for the one admin call that may wait on a cold index.
 -define(ADMIN_MAX_WAIT_MS, 30000).
 
@@ -125,6 +138,11 @@
     %% dispatched) so the response order stays the request order, and a
     %% wake-up subscription or the deadline resumes it.
     pending_fetch = undefined :: undefined | map(),
+    %% K-15 incremental fetch session. At most one per connection (Kafka's
+    %% session is a property of the connection). Stores the id, the last epoch
+    %% the client used, and the `{Topic, Partition} => {FetchOffset, MaxBytes}'
+    %% set the client asked for; incremental requests carry only the delta.
+    fetch_session = undefined :: undefined | map(),
     %% K-07 wake-up subscription shared by every parked Fetch on this
     %% connection: one client id, one router filter per destination fetched.
     fetch_watch = undefined :: undefined | map(),
@@ -961,83 +979,256 @@ produce_error_tail(_Version) ->
 %%%_* Fetch ---------------------------------------------------------------
 
 handle_fetch(Corr, Body, St) ->
-    handle_fetch(Corr, Body, St, undefined, false).
+    handle_fetch(Corr, Body, St, false).
 
 %% K-07 delayed operation (`max_wait' / `min_bytes'). `Deadline' is the
 %% monotonic millisecond by which the reply must be sent even if `min_bytes'
 %% was never reached: it is minted on the first attempt and reused by every
 %% wake-up, so a spurious wake does not restart the wait. `Force' answers now.
-%%
 %% While parked, the connection stops reading the socket (see `on_data/2'),
 %% so responses stay in request order -- the same FIFO the Java client's
 %% `inFlightRequests' requires. The price is that a pipelined request behind a
 %% parked Fetch waits up to `max_wait'; clients that pipeline (producers) do
 %% not send Fetch, and a consumer fetches one partition set at a time.
-handle_fetch(Corr, Body, St, Deadline0, Force0) ->
+%% First arrival of a request: parse it, resolve its fetch session (K-15) and
+%% answer now or park. A parked re-evaluation never comes back here -- `wake_fetch'
+%% resumes the stored plan through `continue_fetch/5' directly, so the session
+%% epoch is not replayed.
+handle_fetch(Corr, Body, St, Force0) ->
+    Req = parse_fetch(Body),
+    {Resolution, St1} = resolve_fetch_session(Req, St),
+    continue_fetch(Corr, #{req => Req, resolution => Resolution},
+                   St1, undefined, Force0).
+
+%% Answer the request now, or park it waiting for `min_bytes'. `Resolution'
+%% is a map with `session_id' (what the response reports), `error' (top-level
+%% session error, 0 for success) and `topics' (the effective partition set:
+%% the request's own set for a sessionless/initial request, the whole session
+%% for an incremental one).
+continue_fetch(Corr, #{req := Req, resolution := Resolution}, St, Deadline0,
+               Force0) ->
+    #{max_wait := MaxWait, min_bytes := MinBytes, max_bytes := MaxBytes,
+      isolation := Isolation} = Req,
+    #{session_id := SessionIdOut, error := TopError} = Resolution,
+    case TopError of
+        0 ->
+            #{topics := Topics} = Resolution,
+            Evaluated =
+                [begin
+                     {Name, Parts} = Topic,
+                     PartitionResults =
+                         [fetch_partition(Name, P, MaxBytes, Isolation, St)
+                          || P <- Parts],
+                     Encoded = [Bin || {Bin, _Info} <- PartitionResults],
+                     {iolist_to_binary(
+                        [kafka_codec:string(Name),
+                         kafka_codec:array(fun(X) -> X end, Encoded)]),
+                      [Info || {_Bin, Info} <- PartitionResults]}
+                 end || Topic <- Topics],
+            Infos = lists:append([I || {_Bin, I} <- Evaluated]),
+            Bytes = lists:sum([maps:get(bytes, I) || I <- Infos]),
+            HasError = lists:any(fun(#{error := Code}) -> Code =/= 0 end, Infos),
+            Now = erlang:monotonic_time(millisecond),
+            Wait = max(0, min(MaxWait, ?FETCH_MAX_WAIT_MS)),
+            Deadline = case Deadline0 of
+                           undefined -> Now + Wait;
+                           _ -> Deadline0
+                       end,
+            %% `min_bytes = 0' means "do not wait", exactly as Kafka reads it.
+            %% An error (unknown partition, OFFSET_OUT_OF_RANGE, ACL denial) is
+            %% a definitive answer and must not park either.
+            Ready = Force0 orelse Now >= Deadline orelse HasError
+                    orelse MinBytes =< 0 orelse Bytes >= MinBytes,
+            case Ready of
+                true ->
+                    send_fetch_response(
+                      Corr, SessionIdOut, 0, [B || {B, _} <- Evaluated], St);
+                false ->
+                    park_fetch(Corr, #{req => Req, resolution => Resolution},
+                               Deadline, Topics, St)
+            end;
+        _ ->
+            %% A session error answers at once with no partition data; the
+            %% client resets its session and retries with a full request.
+            send_fetch_response(Corr, SessionIdOut, TopError, [], St)
+    end.
+
+send_fetch_response(Corr, SessionIdOut, Error, EncodedTopics, St) ->
+    BodyOut = iolist_to_binary(
+                [<<0:32/signed>>,                  % throttle
+                 <<Error:16/signed>>,              % error: top level
+                 <<SessionIdOut:32/signed>>,       % K-15 session id
+                 kafka_codec:array(fun(X) -> X end, EncodedTopics)]),
+    send_response(Corr, BodyOut, St).
+
+%%%_* K-15 incremental fetch sessions --------------------------------------
+
+%% Parse the v11 Fetch body. Sessions were added in v7; we advertise v11 only,
+%% so every client sends the four session fields.
+parse_fetch(Body) ->
     {_ReplicaId, R1} = kafka_codec:get_int32(Body),
     {MaxWait, R2} = kafka_codec:get_int32(R1),
     {MinBytes, R3} = kafka_codec:get_int32(R2),
     {MaxBytes, R4} = kafka_codec:get_int32(R3),
-    %% K-13: `isolation_level' 0 = read_uncommitted, 1 = read_committed. With
-    %% no transaction support (K-02) the record set is identical for both; only
-    %% the stability fields of each partition answer differ, and they are filled
-    %% in `fetch_partition/5'.
     {Isolation, R5} = kafka_codec:get_int8(R4),
-    {_SessionId, R6} = kafka_codec:get_int32(R5),
-    {_SessionEpoch, R7} = kafka_codec:get_int32(R6),
+    {SessionId, R6} = kafka_codec:get_int32(R5),
+    {SessionEpoch, R7} = kafka_codec:get_int32(R6),
     {Topics, R8} = kafka_codec:get_array(fun get_fetch_topic/1, R7),
-    {_Forgotten, R9} = kafka_codec:get_array(fun get_forgotten/1, R8),
+    {Forgotten, R9} = kafka_codec:get_array(fun get_forgotten/1, R8),
     {_Rack, _R10} = kafka_codec:get_string(R9),
-    Evaluated =
-        [begin
-             {Name, Parts} = Topic,
-             PartitionResults =
-                 [fetch_partition(Name, P, MaxBytes, Isolation, St)
-                  || P <- Parts],
-             Encoded = [Bin || {Bin, _Info} <- PartitionResults],
-             {iolist_to_binary(
-                [kafka_codec:string(Name),
-                 kafka_codec:array(fun(X) -> X end, Encoded)]),
-              [Info || {_Bin, Info} <- PartitionResults]}
-         end || Topic <- Topics],
-    Infos = lists:append([I || {_Bin, I} <- Evaluated]),
-    Bytes = lists:sum([maps:get(bytes, I) || I <- Infos]),
-    HasError = lists:any(fun(#{error := Code}) -> Code =/= 0 end, Infos),
-    Now = erlang:monotonic_time(millisecond),
-    Wait = max(0, min(MaxWait, ?FETCH_MAX_WAIT_MS)),
-    Deadline = case Deadline0 of
-                   undefined -> Now + Wait;
-                   _ -> Deadline0
-               end,
-    %% `min_bytes = 0' means "do not wait", exactly as Kafka reads it. An
-    %% error (unknown partition, OFFSET_OUT_OF_RANGE, ACL denial) is a
-    %% definitive answer and must not park either.
-    Ready = Force0 orelse Now >= Deadline orelse HasError
-            orelse MinBytes =< 0 orelse Bytes >= MinBytes,
-    case Ready of
-        true ->
-            BodyOut = iolist_to_binary(
-                        [<<0:32/signed>>,            % throttle
-                         <<0:16/signed>>,            % error: NONE (top level)
-                         <<0:32/signed>>,            % session id: sessionless
-                         kafka_codec:array(fun(X) -> X end,
-                                           [B || {B, _} <- Evaluated])]),
-            send_response(Corr, BodyOut, St);
+    #{max_wait => MaxWait, min_bytes => MinBytes, max_bytes => MaxBytes,
+      isolation => Isolation, session_id => SessionId,
+      session_epoch => SessionEpoch, topics => Topics, forgotten => Forgotten}.
+
+%% Resolve one request against the connection's session (KIP-227):
+%%   * `session_epoch = -1' (FINAL_EPOCH): sessionless, or an explicit close
+%%     when `session_id' is non-zero. Use the request's own partitions and
+%%     drop whatever session this connection had.
+%%   * `session_epoch = 0' (INITIAL_EPOCH) with `session_id = 0': start a new
+%%     session; its partitions are the request's list. A non-zero id here is a
+%%     protocol error, since a new session cannot also name an old one.
+%%   * a positive epoch: incremental. It must name the live session and be
+%%     exactly one past the last epoch the client used; `topics' add/update
+%%     partitions and `forgotten' remove them. The effective set is the whole
+%%     session, which is what makes the response correct even when the request
+%%     lists nothing.
+resolve_fetch_session(#{session_epoch := ?FETCH_FINAL_EPOCH,
+                        session_id := SessionId,
+                        topics := Topics},
+                      St) ->
+    _ = SessionId,
+    {#{session_id => 0, error => 0, topics => normalize_topics(Topics)},
+     St#st{fetch_session = undefined}};
+resolve_fetch_session(#{session_epoch := ?FETCH_INITIAL_EPOCH,
+                        session_id := 0,
+                        topics := Topics,
+                        forgotten := Forgotten},
+                      St) ->
+    case Forgotten of
+        [] -> new_fetch_session(Topics, St);
+        _ -> {session_error(?INVALID_FETCH_SESSION_EPOCH, 0), St}
+    end;
+resolve_fetch_session(#{session_epoch := ?FETCH_INITIAL_EPOCH,
+                        session_id := SessionId},
+                      St) ->
+    {session_error(?INVALID_FETCH_SESSION_EPOCH, SessionId), St};
+resolve_fetch_session(#{session_epoch := Epoch, session_id := SessionId,
+                        topics := Topics, forgotten := Forgotten},
+                      #st{fetch_session = Session} = St)
+  when Epoch > 0, is_map(Session) ->
+    LastEpoch = maps:get(epoch, Session),
+    case {maps:get(id, Session), Epoch} of
+        {SessionId, Expected} when Expected =:= LastEpoch + 1 ->
+            incremental_fetch_session(Session, Epoch, Topics, Forgotten, St);
+        {SessionId, _Stale} ->
+            {session_error(?INVALID_FETCH_SESSION_EPOCH, SessionId), St};
+        {_Other, _} ->
+            {session_error(?FETCH_SESSION_ID_NOT_FOUND, SessionId), St}
+    end;
+resolve_fetch_session(#{session_epoch := Epoch, session_id := SessionId},
+                      St) when Epoch > 0 ->
+    {session_error(?FETCH_SESSION_ID_NOT_FOUND, SessionId), St};
+resolve_fetch_session(#{session_id := SessionId}, St) ->
+    {session_error(?INVALID_FETCH_SESSION_EPOCH, SessionId), St}.
+
+new_fetch_session(Topics, St) ->
+    Partitions = topics_to_map(Topics),
+    case maps:size(Partitions) =< fetch_session_limit() of
         false ->
-            park_fetch(Corr, Body, Deadline, Topics, St)
+            %% No slot for this many partitions: answer sessionless and let the
+            %% client fall back to full requests, as Kafka does when its
+            %% session cache is full. Never a wrong number, just no session.
+            {#{session_id => 0, error => 0, topics => normalize_topics(Topics)},
+             St#st{fetch_session = undefined}};
+        true ->
+            SessionId = new_fetch_session_id(),
+            Session = #{id => SessionId, epoch => ?FETCH_INITIAL_EPOCH,
+                        partitions => Partitions},
+            {#{session_id => SessionId, error => 0,
+               topics => map_to_topics(Partitions)},
+             St#st{fetch_session = Session}}
     end.
 
-%% A parked Fetch: remember the request, arm the deadline, and make sure this
-%% connection is subscribed to every destination it is waiting on so a publish
-%% wakes it up before `max_wait' expires.
-park_fetch(Corr, Body, Deadline, Topics, St) ->
+incremental_fetch_session(Session, Epoch, Topics, Forgotten, St) ->
+    Partitions0 = maps:get(partitions, Session),
+    Partitions1 = lists:foldl(
+                    fun({Topic, Parts}, Acc) ->
+                            lists:foldl(
+                              fun(Partition, Acc1) ->
+                                      maps:remove({Topic, Partition}, Acc1)
+                              end, Acc, Parts)
+                    end, Partitions0, Forgotten),
+    Partitions2 = lists:foldl(
+                    fun({Topic, Parts}, Acc) ->
+                            lists:foldl(
+                              fun({Partition, Offset, MaxBytes}, Acc1) ->
+                                      maps:put({Topic, Partition},
+                                               {Offset, MaxBytes}, Acc1)
+                              end, Acc, Parts)
+                    end, Partitions1, Topics),
+    case maps:size(Partitions2) =< fetch_session_limit() of
+        false ->
+            {#{session_id => 0, error => 0, topics => normalize_topics(Topics)},
+             St#st{fetch_session = undefined}};
+        true ->
+            Session1 = Session#{epoch => Epoch, partitions => Partitions2},
+            {#{session_id => maps:get(id, Session),
+               error => 0, topics => map_to_topics(Partitions2)},
+             St#st{fetch_session = Session1}}
+    end.
+
+session_error(Code, SessionId) ->
+    #{session_id => SessionId, error => Code, topics => []}.
+
+fetch_session_limit() ->
+    application:get_env(broker_proto_kafka, max_fetch_session_partitions,
+                        ?DEFAULT_MAX_FETCH_SESSION_PARTITIONS).
+
+%% A per-connection id only has to be unique among this connection's own
+%% sessions, but it must fit a signed int32 and must not be Kafka's
+%% `INVALID_SESSION_ID' (0).
+new_fetch_session_id() ->
+    (erlang:unique_integer([positive, monotonic]) rem 16#7FFFFFFF) + 1.
+
+normalize_topics(Topics) ->
+    map_to_topics(topics_to_map(Topics)).
+
+topics_to_map(Topics) ->
+    lists:foldl(
+      fun({Topic, Parts}, Acc) ->
+              lists:foldl(
+                fun({Partition, Offset, MaxBytes}, Acc1) ->
+                        maps:put({Topic, Partition}, {Offset, MaxBytes}, Acc1)
+                end, Acc, Parts)
+      end, #{}, Topics).
+
+map_to_topics(Partitions) ->
+    Sorted = lists:sort(maps:to_list(Partitions)),
+    Grouped = lists:foldl(
+                fun({{Topic, Partition}, {Offset, MaxBytes}}, Acc) ->
+                        case lists:keyfind(Topic, 1, Acc) of
+                            false ->
+                                [{Topic, [{Partition, Offset, MaxBytes}]} | Acc];
+                            {Topic, Ps} ->
+                                lists:keyreplace(
+                                  Topic, 1, Acc,
+                                  {Topic, [{Partition, Offset, MaxBytes} | Ps]})
+                        end
+                end, [], Sorted),
+    [{Topic, lists:sort(Ps)} || {Topic, Ps} <- lists:reverse(Grouped)].
+
+%% A parked Fetch: remember the request and its resolved session (the epoch is
+%% not replayed on wake), arm the deadline, and make sure this connection is
+%% subscribed to every destination it is waiting on so a publish wakes it up
+%% before `max_wait' expires.
+park_fetch(Corr, Plan, Deadline, Topics, St) ->
     {ClientId, Watch} = ensure_fetch_watch(Topics, St),
     Now = erlang:monotonic_time(millisecond),
     Timer = erlang:send_after(max(0, Deadline - Now), self(),
                               {fetch_timeout, ClientId}),
     {parked,
      St#st{fetch_watch = Watch,
-           pending_fetch = #{corr => Corr, body => Body, client_id => ClientId,
+           pending_fetch = #{corr => Corr, plan => Plan, client_id => ClientId,
                              deadline => Deadline, timer => Timer}}}.
 
 %% One wake-up subscription per connection, created on the first parked Fetch
@@ -1075,11 +1266,10 @@ ensure_fetch_watch(Topics, #st{fetch_watch = Watch0, tenant = Tenant} = St) ->
 %% may immediately park again with the same deadline) and then resume any
 %% request that was waiting behind it in the socket buffer.
 wake_fetch(#st{pending_fetch = Pending} = St) ->
-    #{corr := Corr, body := Body, deadline := Deadline, timer := Timer} =
-        Pending,
+    #{corr := Corr, plan := Plan, deadline := Deadline, timer := Timer} = Pending,
     _ = erlang:cancel_timer(Timer),
     St1 = St#st{pending_fetch = undefined},
-    case handle_fetch(Corr, Body, St1, Deadline, false) of
+    case continue_fetch(Corr, Plan, St1, Deadline, false) of
         {parked, St2} -> {noreply, St2};
         {noreply, St2} -> resume_input(St2)
     end.

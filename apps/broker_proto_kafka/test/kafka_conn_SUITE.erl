@@ -84,6 +84,10 @@ all() ->
      %% K-14: consumer lag (per-group query + node-wide gauge).
      consumer_lag_tracks_committed_vs_high_watermark,
      consumer_lag_gauge_reports_the_worst_group,
+     %% K-15: incremental fetch sessions (KIP-227).
+     fetch_session_incremental_delta_round_trip,
+     fetch_session_errors_and_sessionless_fallback,
+     fetch_session_partition_cap_falls_back_to_sessionless,
      find_coordinator_points_here,
      consumer_group_join_sync_heartbeat,
      concurrent_member_syncs_keep_response_correlations,
@@ -1020,6 +1024,105 @@ wait_for_lag_gauge(Expected, Tries) ->
             wait_for_lag_gauge(Expected, Tries - 1)
     end.
 
+%% K-15: the first request starts a session; later requests send only the
+%% delta (added partitions in `topics', removed ones in `forgotten'), and the
+%% response still carries every partition in the session. The unchanged
+%% partition's offset comes from the session, not from the request.
+fetch_session_incremental_delta_round_trip(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.session">>,
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"a">>),
+    {0, _} = produce_one(C, Topic, 1, undefined, <<"b">>),
+    Resp0 = fetch_session(C, [{Topic, [{0, 0}]}], [], 0, 0),
+    #{error := 0, session := Session0, topics := Topics0} = Resp0,
+    ?assertNotEqual(0, Session0),
+    #{0 := P0} = partitions_by_id(Topics0),
+    ?assertMatch([#{offset := 0, value := <<"a">>}], maps:get(records, P0)),
+    %% Add partition 1, send no offset for partition 0: the session supplies it.
+    Resp1 = fetch_session(C, [{Topic, [{1, 0}]}], [], Session0, 1),
+    #{error := 0, session := Session1, topics := Topics1} = Resp1,
+    ?assertEqual(Session0, Session1),
+    #{0 := P1a, 1 := P1b} = partitions_by_id(Topics1),
+    ?assertMatch([#{value := <<"a">>}], maps:get(records, P1a)),
+    ?assertMatch([#{value := <<"b">>}], maps:get(records, P1b)),
+    %% No delta at all: the whole session is still answered.
+    Resp2 = fetch_session(C, [], [], Session0, 2),
+    #{error := 0, session := Session0, topics := Topics2} = Resp2,
+    ?assertEqual([0, 1], lists:sort(maps:keys(partitions_by_id(Topics2)))),
+    %% Forget partition 0: only partition 1 remains in the session.
+    Resp3 = fetch_session(C, [], [{Topic, [0]}], Session0, 3),
+    #{error := 0, session := Session0, topics := Topics3} = Resp3,
+    ?assertEqual([1], maps:keys(partitions_by_id(Topics3))),
+    ok.
+
+%% K-15: session protocol errors are the two Kafka codes -- unknown id (70)
+%% and a skipped/foreign epoch (71) -- and an epoch of -1 keeps the client
+%% sessionless (id 0), which is the pre-session behaviour.
+fetch_session_errors_and_sessionless_fallback(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.session.err">>,
+    {0, _} = produce_one(C, Topic, 0, undefined, <<"a">>),
+    %% No session with id 42 was ever created.
+    #{error := 70, session := 42, topics := []} =
+        fetch_session(C, [{Topic, [{0, 0}]}], [], 42, 1),
+    %% Sessionless request: answer with id 0 and the request's own partitions.
+    #{error := 0, session := 0, topics := Topics} =
+        fetch_session(C, [{Topic, [{0, 0}]}], [], 0, -1),
+    #{0 := P} = partitions_by_id(Topics),
+    ?assertMatch([#{value := <<"a">>}], maps:get(records, P)),
+    %% Start a session, then skip an epoch (2 instead of 1).
+    #{error := 0, session := Id} =
+        fetch_session(C, [{Topic, [{0, 0}]}], [], 0, 0),
+    ?assertNotEqual(0, Id),
+    #{error := 71, session := Id} =
+        fetch_session(C, [{Topic, [{0, 0}]}], [], Id, 2),
+    %% A final epoch with the live id closes the session: id 0 again.
+    #{error := 0, session := 0} =
+        fetch_session(C, [{Topic, [{0, 0}]}], [], Id, -1),
+    ok.
+
+%% K-15: a session that would exceed the partition cap is not created; the
+%% broker answers sessionless so the client falls back to full requests. The
+%% cap can also evict a live session on an incremental add.
+fetch_session_partition_cap_falls_back_to_sessionless(Config) ->
+    Old = application:get_env(broker_proto_kafka, max_fetch_session_partitions),
+    try
+        ok = application:set_env(broker_proto_kafka,
+                                 max_fetch_session_partitions, 1),
+        C = connect(Config),
+        Topic = <<"ct.session.cap">>,
+        {0, _} = produce_one(C, Topic, 0, undefined, <<"a">>),
+        {0, _} = produce_one(C, Topic, 1, undefined, <<"b">>),
+        %% One partition fits: a real session is created.
+        #{error := 0, session := Id} =
+            fetch_session(C, [{Topic, [{0, 0}]}], [], 0, 0),
+        ?assertNotEqual(0, Id),
+        %% Adding a second partition exceeds the cap: sessionless answer and
+        %% the session is dropped.
+        #{error := 0, session := 0} =
+            fetch_session(C, [{Topic, [{1, 0}]}], [], Id, 1),
+        ok
+    after
+        case Old of
+            {ok, V} ->
+                _ = application:set_env(
+                      broker_proto_kafka, max_fetch_session_partitions, V);
+            undefined ->
+                _ = application:unset_env(
+                      broker_proto_kafka, max_fetch_session_partitions)
+        end
+    end.
+
+%% `#{Partition => PartitionMap}' for one response's topics. Responses can
+%% list several topics; the id is unique within a topic, so tests here use one.
+partitions_by_id(Topics) ->
+    lists:foldl(
+      fun(#{partitions := Parts}, Acc) ->
+              lists:foldl(
+                fun(#{partition := P} = M, Acc1) -> maps:put(P, M, Acc1) end,
+                Acc, Parts)
+      end, #{}, Topics).
+
 %% Like fetch/4 but with an explicit max_wait and min_bytes.
 fetch(C, Topic, Partition, Offset, MaxWait, MinBytes) ->
     Resp = request(C, 1, 11,
@@ -1040,6 +1143,14 @@ fetch_isolation(C, Topic, Partition, Offset, Isolation) ->
         parse_fetch(Resp),
     ?assertEqual(0, Error),
     #{high => High, lso => Lso, aborted => Aborted, records => Records}.
+
+%% K-15: raw Fetch v11 with explicit session fields and the request's
+%% topic/forgotten lists. Returns the top-level error, the response session id
+%% and the decoded topic list.
+fetch_session(C, Topics, Forgotten, SessionId, Epoch) ->
+    Resp = request(C, 1, 11,
+                   fetch_session_body(Topics, Forgotten, SessionId, Epoch)),
+    parse_fetch_full(Resp).
 
 %% Read the reply to a Fetch that was sent with `send_request/4' (i.e. the
 %% request and its response are read in separate steps, needed to interpose
@@ -2078,6 +2189,40 @@ fetch_body_opts(Topic, Partition, Offset, MaxWait, MinBytes, Isolation) ->
        kafka_codec:array(fun(X) -> X end, []),     % forgotten
        kafka_codec:string(<<>>)]).                 % rack id
 
+%% K-15 Fetch v11 body: `Topics' are the partitions to add/update (the whole
+%% set for an initial request, just the delta for an incremental one) and
+%% `Forgotten' the partitions to drop.
+fetch_session_body(Topics, Forgotten, SessionId, Epoch) ->
+    iolist_to_binary(
+      [kafka_codec:int32(-1),                      % replica id
+       kafka_codec:int32(100),                     % max wait
+       kafka_codec:int32(1),                       % min bytes
+       kafka_codec:int32(1048576),                 % max bytes
+       kafka_codec:int8(0),                        % isolation: uncommitted
+       kafka_codec:int32(SessionId),               % session id
+       kafka_codec:int32(Epoch),                   % session epoch
+       kafka_codec:array(fun encode_fetch_topic/1, Topics),
+       kafka_codec:array(fun encode_forgotten_topic/1, Forgotten),
+       kafka_codec:string(<<>>)]).                 % rack id
+
+encode_fetch_topic({Topic, Parts}) ->
+    iolist_to_binary(
+      [kafka_codec:string(Topic),
+       kafka_codec:array(
+         fun({Partition, Offset}) ->
+                 iolist_to_binary(
+                   [kafka_codec:int32(Partition),
+                    kafka_codec:int32(-1),
+                    kafka_codec:int64(Offset),
+                    kafka_codec:int64(-1),
+                    kafka_codec:int32(1048576)])
+         end, Parts)]).
+
+encode_forgotten_topic({Topic, Partitions}) ->
+    iolist_to_binary(
+      [kafka_codec:string(Topic),
+       kafka_codec:array(fun kafka_codec:int32/1, Partitions)]).
+
 list_offsets_body(Topic, Partition) ->
     list_offsets_body_at(Topic, Partition, [-2, -1]).
 
@@ -2801,11 +2946,16 @@ parse_produce_partition_v7(Bin) ->
     {#{partition => Partition, error => Error, base_offset => Base}, R5}.
 
 parse_fetch(Bin) ->
-    {_Throttle, R1} = kafka_codec:get_int32(Bin),
-    {_Error, R2} = kafka_codec:get_int16(R1),
-    {_Session, R3} = kafka_codec:get_int32(R2),
-    {Topics, _R4} = kafka_codec:get_array(fun parse_fetch_topic/1, R3),
+    #{topics := Topics} = parse_fetch_full(Bin),
     {ok, Topics}.
+
+%% K-15: keep the top-level error and response session id, not just topics.
+parse_fetch_full(Bin) ->
+    {_Throttle, R1} = kafka_codec:get_int32(Bin),
+    {Error, R2} = kafka_codec:get_int16(R1),
+    {Session, R3} = kafka_codec:get_int32(R2),
+    {Topics, _R4} = kafka_codec:get_array(fun parse_fetch_topic/1, R3),
+    #{error => Error, session => Session, topics => Topics}.
 
 parse_fetch_topic(Bin) ->
     {Name, R1} = kafka_codec:get_string(Bin),
