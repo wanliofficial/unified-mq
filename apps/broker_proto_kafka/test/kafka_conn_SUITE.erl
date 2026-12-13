@@ -78,6 +78,9 @@ all() ->
      fetch_wakes_when_a_record_arrives,
      fetch_times_out_at_max_wait_when_min_bytes_unmet,
      fetch_min_bytes_gate_returns_immediately_when_met,
+     %% K-13: isolation.level controls the stability fields of a Fetch answer.
+     fetch_isolation_level_controls_stability_fields,
+     fetch_read_committed_on_empty_log_reports_stable_zero,
      find_coordinator_points_here,
      consumer_group_join_sync_heartbeat,
      concurrent_member_syncs_keep_response_correlations,
@@ -928,6 +931,37 @@ fetch_min_bytes_gate_returns_immediately_when_met(Config) ->
     ?assert(Elapsed < 500),
     ok.
 
+%% K-13: `isolation_level' is parsed, not ignored. A `read_uncommitted' (0)
+%% Fetch reports no stability information (LSO -1, null aborted list); a
+%% `read_committed' (1) Fetch reports every accepted record as stable (LSO =
+%% high watermark, empty aborted list) and returns exactly the same records.
+%% Before the fix both levels got LSO = high watermark and a null aborted list.
+fetch_isolation_level_controls_stability_fields(Config) ->
+    C = connect(Config),
+    Topic = <<"ct.isolation">>,
+    {0, 0} = produce_one(C, Topic, 0, undefined, <<"a">>),
+    {0, 1} = produce_one(C, Topic, 0, undefined, <<"b">>),
+    Uncommitted = fetch_isolation(C, Topic, 0, 0, 0),
+    Committed = fetch_isolation(C, Topic, 0, 0, 1),
+    ?assertMatch(#{high := 2, lso := -1, aborted := undefined,
+                   records := [_, _]}, Uncommitted),
+    ?assertMatch(#{high := 2, lso := 2, aborted := [],
+                   records := [_, _]}, Committed),
+    %% The isolation level changes only the promises, never the data.
+    ?assertEqual(maps:get(records, Uncommitted), maps:get(records, Committed)),
+    ?assertEqual([<<"a">>, <<"b">>],
+                 [maps:get(value, R) || R <- maps:get(records, Committed)]),
+    ok.
+
+%% K-13: a `read_committed' Fetch over an empty partition reports a stable
+%% offset of 0 (the log end) and an empty aborted list, so the consumer sees a
+%% defined boundary rather than -1.
+fetch_read_committed_on_empty_log_reports_stable_zero(Config) ->
+    C = connect(Config),
+    #{high := 0, lso := 0, aborted := [], records := []} =
+        fetch_isolation(C, <<"ct.isolation.empty">>, 0, 0, 1),
+    ok.
+
 %% Like fetch/4 but with an explicit max_wait and min_bytes.
 fetch(C, Topic, Partition, Offset, MaxWait, MinBytes) ->
     Resp = request(C, 1, 11,
@@ -936,6 +970,18 @@ fetch(C, Topic, Partition, Offset, MaxWait, MinBytes) ->
                              records := Records}]}]} = parse_fetch(Resp),
     ?assertEqual(0, Error),
     {High, Records}.
+
+%% Fetch with an explicit `isolation_level' (0 read_uncommitted, 1
+%% read_committed). Returns the partition fields the stability contract lives
+%% in: `high', `lso', `aborted' and `records'.
+fetch_isolation(C, Topic, Partition, Offset, Isolation) ->
+    Resp = request(C, 1, 11,
+                   fetch_body_isolation(Topic, Partition, Offset, Isolation)),
+    {ok, [#{partitions := [#{error := Error, high := High, lso := Lso,
+                             aborted := Aborted, records := Records}]}]} =
+        parse_fetch(Resp),
+    ?assertEqual(0, Error),
+    #{high => High, lso => Lso, aborted => Aborted, records => Records}.
 
 %% Read the reply to a Fetch that was sent with `send_request/4' (i.e. the
 %% request and its response are read in separate steps, needed to interpose
@@ -1938,15 +1984,23 @@ fetch_reply(C, Topic, Partition, Offset) ->
 fetch_body(Topic, Partition, Offset) ->
     fetch_body_opts(Topic, Partition, Offset, 100, 1).
 
+%% Fetch with an explicit `isolation_level' (0 read_uncommitted, 1
+%% read_committed) and everything else at its default.
+fetch_body_isolation(Topic, Partition, Offset, Isolation) ->
+    fetch_body_opts(Topic, Partition, Offset, 100, 1, Isolation).
+
 %% Same as `fetch_body/3' but with an explicit `max_wait' (ms) and
 %% `min_bytes', so a test can drive the delayed-operation behaviour.
 fetch_body_opts(Topic, Partition, Offset, MaxWait, MinBytes) ->
+    fetch_body_opts(Topic, Partition, Offset, MaxWait, MinBytes, 0).
+
+fetch_body_opts(Topic, Partition, Offset, MaxWait, MinBytes, Isolation) ->
     iolist_to_binary(
       [kafka_codec:int32(-1),                      % replica id
        kafka_codec:int32(MaxWait),                 % max wait
        kafka_codec:int32(MinBytes),                % min bytes
        kafka_codec:int32(1048576),                 % max bytes
-       kafka_codec:int8(0),                        % isolation
+       kafka_codec:int8(Isolation),                % isolation
        kafka_codec:int32(0),                       % session id
        kafka_codec:int32(0),                       % session epoch
        kafka_codec:array(
@@ -2704,9 +2758,9 @@ parse_fetch_partition(Bin) ->
     {Partition, R1} = kafka_codec:get_int32(Bin),
     {Error, R2} = kafka_codec:get_int16(R1),
     {High, R3} = kafka_codec:get_int64(R2),
-    {_Lso, R4} = kafka_codec:get_int64(R3),
+    {Lso, R4} = kafka_codec:get_int64(R3),
     {LogStart, R5} = kafka_codec:get_int64(R4),
-    {_Aborted, R6} = kafka_codec:get_nullable_array(fun parse_aborted/1, R5),
+    {Aborted, R6} = kafka_codec:get_nullable_array(fun parse_aborted/1, R5),
     {_Preferred, R7} = kafka_codec:get_int32(R6),
     {BatchBytes, R8} = kafka_codec:get_nullable_bytes(R7),
     Records = case kafka_codec:decode_record_batches(BatchBytes) of
@@ -2717,8 +2771,8 @@ parse_fetch_partition(Bin) ->
                   {error, _} ->
                       []
               end,
-    {#{partition => Partition, error => Error, high => High,
-       log_start => LogStart, records => Records}, R8}.
+    {#{partition => Partition, error => Error, high => High, lso => Lso,
+       log_start => LogStart, aborted => Aborted, records => Records}, R8}.
 
 parse_aborted(Bin) ->
     {ProducerId, R1} = kafka_codec:get_int64(Bin),

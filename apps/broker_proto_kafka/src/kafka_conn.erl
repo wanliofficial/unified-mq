@@ -978,7 +978,11 @@ handle_fetch(Corr, Body, St, Deadline0, Force0) ->
     {MaxWait, R2} = kafka_codec:get_int32(R1),
     {MinBytes, R3} = kafka_codec:get_int32(R2),
     {MaxBytes, R4} = kafka_codec:get_int32(R3),
-    {_Isolation, R5} = kafka_codec:get_int8(R4),
+    %% K-13: `isolation_level' 0 = read_uncommitted, 1 = read_committed. With
+    %% no transaction support (K-02) the record set is identical for both; only
+    %% the stability fields of each partition answer differ, and they are filled
+    %% in `fetch_partition/5'.
+    {Isolation, R5} = kafka_codec:get_int8(R4),
     {_SessionId, R6} = kafka_codec:get_int32(R5),
     {_SessionEpoch, R7} = kafka_codec:get_int32(R6),
     {Topics, R8} = kafka_codec:get_array(fun get_fetch_topic/1, R7),
@@ -988,7 +992,8 @@ handle_fetch(Corr, Body, St, Deadline0, Force0) ->
         [begin
              {Name, Parts} = Topic,
              PartitionResults =
-                 [fetch_partition(Name, P, MaxBytes, St) || P <- Parts],
+                 [fetch_partition(Name, P, MaxBytes, Isolation, St)
+                  || P <- Parts],
              Encoded = [Bin || {Bin, _Info} <- PartitionResults],
              {iolist_to_binary(
                 [kafka_codec:string(Name),
@@ -1131,7 +1136,8 @@ get_forgotten(Bin) ->
 %% carries the facts `handle_fetch/5' needs to decide whether the request can
 %% be answered now: `bytes' (the record payload budget `take_entries/4' uses)
 %% and `error' (0 or a Kafka error code; an error answers immediately).
-fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
+fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, Isolation,
+                St) ->
     case acl_consume_allowed(Topic, St) of
         false ->
             deny_consume(Topic, St),
@@ -1168,9 +1174,11 @@ fetch_partition(Topic, {Partition, FetchOffset, MaxBytes}, RequestMax, St) ->
                             {iolist_to_binary(
                                [<<Partition:32/signed, 0:16/signed>>,
                                 <<Total:64/signed>>,          % shared high watermark B
-                                <<Total:64/signed>>,          % last stable offset
+                                <<(last_stable_offset(Total, Isolation)):64/signed>>,
                                 <<LogStart:64/signed>>,       % log start offset
-                                kafka_codec:nullable_array(fun(X) -> X end, undefined),
+                                kafka_codec:nullable_array(
+                                  fun(X) -> X end,
+                                  aborted_transactions(Isolation)),
                                 <<-1:32/signed>>,             % preferred read replica
                                 kafka_codec:nullable_bytes(Batch)]),
                              #{bytes => Bytes, error => 0}};
@@ -1390,6 +1398,19 @@ fetch_error(Partition, Code, LogStart) ->
         <<-1:32/signed>>,
         kafka_codec:nullable_bytes(undefined)]),
      #{bytes => 0, error => Code}}.
+
+%% K-13 (`isolation.level'): the only wire difference between the two levels is
+%% how much the broker promises about transaction stability. This adapter
+%% refuses transactions outright (K-02) and every accepted record is already
+%% committed, so a `read_committed' (1) read may safely report the high
+%% watermark as the last stable offset and an empty aborted list. A
+%% `read_uncommitted' (0, or any malformed value) read is promised nothing:
+%% LSO `-1' and a null aborted list, exactly Kafka's fill for that level.
+last_stable_offset(HighWatermark, 1) -> HighWatermark;
+last_stable_offset(_HighWatermark, _Isolation) -> -1.
+
+aborted_transactions(1) -> [];
+aborted_transactions(_Isolation) -> undefined.
 
 %%%_* ListOffsets ---------------------------------------------------------
 
